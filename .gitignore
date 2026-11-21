@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Molecule runtime
+.molecule/
+
+# Local environment files
+*.env
+
+# Test evidence
+evidence/

@@ -1,0 +1,6 @@
+---
+- name: Apply the SteadyHarden SSH baseline
+  hosts: all
+  become: true
+  roles:
+    - role: steadyharden.ssh_baseline

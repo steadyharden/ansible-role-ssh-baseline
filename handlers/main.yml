@@ -1,0 +1,3 @@
+---
+# Handlers for steadyharden.ssh_baseline.
+# Stub for task A1; the restart and daemon-reload handlers land in task A5.

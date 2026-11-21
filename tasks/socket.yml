@@ -1,0 +1,3 @@
+---
+# ssh.socket handling (disable socket activation before config changes).
+# Stub for task A1; implemented in task A4.
