@@ -50,17 +50,19 @@
         - PROXMOX_TOKEN_SECRET
 
     - name: Assert the static IP block is sane and covers every platform
+      # The address offset comes from the clone VMID, not the loop index:
+      # --platform-name filters molecule_yml.platforms to one entry, so an
+      # index-based offset would hand every single-platform run FIRST+0.
       ansible.builtin.assert:
         that:
           - sshb_first <= sshb_last
           - sshb_last - sshb_first < 10
-          - sshb_first + loop_idx <= sshb_last
+          - sshb_first + (item.vmid - sshb_vmid_guard_min) <= sshb_last
         fail_msg: >-
           Static IP block {{ sshb_net }}.{{ sshb_first }}-{{ sshb_last }}
           (at most 10 addresses) does not cover platform {{ item.name }}.
       loop: "{{ molecule_yml.platforms }}"
       loop_control:
-        index_var: loop_idx
         label: "{{ item.name }}"
 
     - name: Build the platform definitions
@@ -69,12 +71,11 @@
           {{ sshb_platforms | default([]) + [{
             'name': item.name,
             'vmid': item.vmid,
-            'address': sshb_net ~ '.' ~ (sshb_first + loop_idx),
+            'address': sshb_net ~ '.' ~ (sshb_first + (item.vmid - sshb_vmid_guard_min)),
             'template': lookup('ansible.builtin.env', 'SHB_TEST_TEMPLATE_' ~ (item.name | upper)) | int
           }] }}
       loop: "{{ molecule_yml.platforms }}"
       loop_control:
-        index_var: loop_idx
         label: "{{ item.name }}"
 
     - name: Clone the template into the test pool

@@ -55,6 +55,8 @@ molecule test -s proxmox
 molecule destroy -s proxmox
 ```
 
-Each platform `i` (in `molecule.yml` order) gets clone VMID `SHB_TEST_VMID_MIN+i` and the
-static address `SHB_TEST_FIRST+i`; `create.yml` and `destroy.yml` assert the
-VMID stays inside the SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX guard range before touching anything.
+Each platform's clone VMID doubles as its static IP offset: the address is
+`SHB_TEST_FIRST + (vmid - SHB_TEST_VMID_MIN)`, so single-platform runs
+(`--platform-name`) always get their own address. `create.yml` and
+`destroy.yml` assert the VMID stays inside the SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX guard range
+before touching anything.

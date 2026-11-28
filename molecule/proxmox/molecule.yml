@@ -26,9 +26,10 @@ driver:
   managed: true
 
 platforms:
-  # The order defines both the static IP (SHB_TEST_FIRST + index) and the
-  # clone VMID below; the committed SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX range is a safety guard, not a
-  # lab-specific value. Select one platform with `--platform-name u2404`.
+  # The clone VMID below doubles as the static IP offset: each platform gets
+  # SHB_TEST_FIRST + (vmid - SHB_TEST_VMID_MIN). Deriving it from the explicit VMID keeps
+  # single-platform runs (--platform-name) on their own address. The
+  # committed SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX range is a safety guard, not a lab-specific value.
   - name: u2404
     vmid: "${SHB_TEST_VMID_U2404}"
   - name: u2604
