@@ -1,0 +1,103 @@
+---
+# Negative tests for steadyharden.ssh_baseline (build-plan task A7, owner
+# additions), wired into the scenario test_sequence as the `side_effect` step
+# (molecule only runs its own subcommands; side_effect is the standard hook
+# for an extra playbook) so they run AFTER prepare and BEFORE the positive
+# converge. Each test feeds the role an input that must make it fail, then
+# asserts on the exact failure message; every failure happens in assert.yml or
+# preflight.yml, before the role changes anything on the host.
+#
+# Test 3 simulates an unsupported distro by overriding the distribution facts
+# with set_fact; the role's own assert is never edited.
+
+- name: Negative tests
+  hosts: all
+  become: true
+  tasks:
+    - name: Test 1 — empty sshb_admin_users must fail with the clear message
+      block:
+        - name: Apply the role with an empty sshb_admin_users
+          ansible.builtin.include_role:
+            name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+          vars:
+            sshb_admin_users: []
+      rescue:
+        - name: Record the expected failure
+          ansible.builtin.set_fact:
+            sshb_negative_test1_failed: true
+
+        - name: Assert the failure message
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_result | to_json is search("sshb_admin_users is empty")
+            fail_msg: >-
+              Unexpected failure message:
+              {{ ansible_failed_result | to_json | truncate(400) }}
+
+    - name: Assert test 1 actually failed instead of passing silently
+      ansible.builtin.assert:
+        that:
+          - sshb_negative_test1_failed | default(false) | bool
+        fail_msg: "The role unexpectedly succeeded with sshb_admin_users: []"
+
+    - name: Test 2 — an admin user with no authorized_keys must fail
+      block:
+        - name: Create an admin user without any authorized_keys
+          ansible.builtin.user:
+            name: nokeyuser
+            shell: /bin/bash
+            create_home: true
+
+        - name: Apply the role with a keyless admin user
+          ansible.builtin.include_role:
+            name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+          vars:
+            sshb_admin_users: [nokeyuser]
+      rescue:
+        - name: Record the expected failure
+          ansible.builtin.set_fact:
+            sshb_negative_test2_failed: true
+
+        - name: Assert the failure message
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_result | to_json is search("Add a key for nokeyuser first\.")
+            fail_msg: >-
+              Unexpected failure message:
+              {{ ansible_failed_result | to_json | truncate(400) }}
+
+    - name: Assert test 2 actually failed instead of passing silently
+      ansible.builtin.assert:
+        that:
+          - sshb_negative_test2_failed | default(false) | bool
+        fail_msg: "The role unexpectedly succeeded with a keyless admin user"
+
+    - name: Test 3 — an unsupported OS must fail the OS assert
+      block:
+        - name: Simulate an unsupported operating system
+          ansible.builtin.set_fact:
+            ansible_distribution: "FreeBSD"
+            ansible_distribution_version: "13.2"
+            ansible_distribution_major_version: "13"
+
+        - name: Apply the role on the simulated OS
+          ansible.builtin.include_role:
+            name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+      rescue:
+        - name: Record the expected failure
+          ansible.builtin.set_fact:
+            sshb_negative_test3_failed: true
+
+        - name: Assert the failure message
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_result | to_json is search("Unsupported OS")
+            fail_msg: >-
+              Unexpected failure message:
+              {{ ansible_failed_result | to_json | truncate(400) }}
+
+    - name: Assert test 3 actually failed instead of passing silently
+      ansible.builtin.assert:
+        that:
+          - sshb_negative_test3_failed | default(false) | bool
+        fail_msg: "The role unexpectedly succeeded on an unsupported OS"

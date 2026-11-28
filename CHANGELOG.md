@@ -61,6 +61,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   carries the "Managed by steadyharden.ssh_baseline" header (as a
   `managed_by` key in the JSON fact). `tasks/main.yml` now ends with a
   handler flush.
+- Docker Molecule scenario (task A7): `molecule/default` converges the role
+  on a privileged systemd container (`geerlingguy/docker-
+  ${MOLECULE_DISTRO:-ubuntu2404}-ansible`, ready for the A8 matrix over
+  ubuntu2404, ubuntu2604, debian12, debian13 and rockylinux9) with
+  `sshb_admin_users: [molecule]` and `sshb_socket_activation: keep`.
+  `prepare.yml` creates the admin user with a throwaway test-only key
+  generated inside the container. `verify.yml` checks the effective `sshd -T`
+  settings, the fail2ban sshd jail, security-only update origins, and the
+  backup/rollback/fact artifacts; the fresh-login and socket-switch proofs
+  stay in the Proxmox scenarios (A9/A10) and are marked skipped there with a
+  comment. A new `side_effect.yml` runs as the scenario's `side_effect` step
+  before the converge and proves the three refusal messages: empty
+  `sshb_admin_users`, an admin user without a key, and an unsupported OS
+  (simulated by overriding the distribution facts).
 
 ### Fixed
 

@@ -1,0 +1,134 @@
+---
+# Verification for steadyharden.ssh_baseline (build-plan task A7).
+# Everything here runs inside the Docker container over the docker connection.
+# What a container CANNOT prove, and where it is proven instead:
+#   - a brand-new SSH login over the network behind the armed rollback timer
+#     (the dead man's switch): molecule/proxmox verify (A9) logs in over SSH
+#     and again after a reboot; molecule/proxmox-rollback (A10) proves the
+#     armed timer restores a broken sshd config in about 3 minutes.
+#   - the ssh.socket -> ssh.service switch and single-listener result: the
+#     default scenario keeps `sshb_socket_activation: keep`; A9 covers the
+#     switch on a real Ubuntu 24.04 VM.
+
+- name: Verify
+  hosts: all
+  become: true
+  tasks:
+    - name: Dump the effective sshd configuration
+      ansible.builtin.command: sshd -T
+      register: sshb_effective_config
+      changed_when: false
+
+    - name: Assert password authentication is disabled
+      ansible.builtin.assert:
+        that:
+          - sshb_effective_config.stdout is search("(?m)^passwordauthentication no$")
+
+    - name: Assert root login is denied
+      ansible.builtin.assert:
+        that:
+          - sshb_effective_config.stdout is search("(?m)^permitrootlogin no$")
+
+    - name: Check the fail2ban sshd jail
+      ansible.builtin.command: fail2ban-client status sshd
+      register: sshb_fail2ban_status
+      changed_when: false
+      failed_when: sshb_fail2ban_status.rc != 0
+
+    - name: Assert security-only unattended-upgrade origins on Debian and Ubuntu
+      when: ansible_os_family == "Debian"
+      block:
+        - name: Dump the APT configuration
+          ansible.builtin.command: apt-config dump
+          register: sshb_apt_config
+          changed_when: false
+
+        - name: Assert a security origin is configured
+          # apt-config dump shows the origins unexpanded (as APT stores them).
+          ansible.builtin.assert:
+            that:
+              - sshb_apt_config.stdout is search('"\${distro_id}:\${distro_codename}-security"')
+
+        - name: Assert no non-security origin slipped in
+          ansible.builtin.assert:
+            that:
+              - sshb_apt_config.stdout is not search('"\${distro_id}:\${distro_codename}-updates"')
+
+    - name: Assert dnf-automatic applies security updates on the RedHat family
+      when: ansible_os_family == "RedHat"
+      block:
+        - name: Read the dnf-automatic configuration
+          ansible.builtin.slurp:
+            src: /etc/dnf/automatic.conf
+          register: sshb_dnf_automatic
+
+        - name: Assert security-only upgrades are applied
+          ansible.builtin.assert:
+            that:
+              - sshb_dnf_automatic.content | b64decode is search("(?m)^upgrade_type\s*=\s*security")
+              - sshb_dnf_automatic.content | b64decode is search("(?m)^apply_updates\s*=\s*yes")
+
+    - name: Assert the sshd drop-in is in place
+      ansible.builtin.stat:
+        path: /etc/ssh/sshd_config.d/00-steadyharden.conf
+      register: sshb_dropin_stat
+
+    - name: Assert the drop-in exists
+      ansible.builtin.assert:
+        that:
+          - sshb_dropin_stat.stat.exists
+
+    - name: Read the LATEST backup pointer
+      ansible.builtin.slurp:
+        path: /var/backups/steadyharden/ssh/LATEST
+      register: sshb_latest
+
+    - name: Assert the LATEST backup directory is complete
+      ansible.builtin.stat:
+        path: "{{ (sshb_latest.content | b64decode | trim) }}/sshd_config"
+      register: sshb_latest_config_stat
+
+    - name: Assert the backup contains the sshd configuration
+      ansible.builtin.assert:
+        that:
+          - sshb_latest_config_stat.stat.exists
+
+    - name: Assert the rollback script is installed root-only
+      ansible.builtin.stat:
+        path: /usr/local/sbin/sshb-rollback
+      register: sshb_rollback_stat
+
+    - name: Assert the rollback script mode
+      ansible.builtin.assert:
+        that:
+          - sshb_rollback_stat.stat.exists
+          - sshb_rollback_stat.stat.mode == "0700"
+
+    - name: Read the steadyharden_ssh local fact
+      ansible.builtin.slurp:
+        src: /etc/ansible/facts.d/steadyharden_ssh.fact
+      register: sshb_fact_file
+
+    - name: Assert the local fact carries the role version
+      ansible.builtin.assert:
+        that:
+          - (sshb_fact_file.content | b64decode | from_json).role_version == "0.1.0"
+
+    - name: Fresh SSH login over the network behind the dead man's switch
+      # Not provable here: the Docker driver connects over docker exec, so
+      # apply.yml's wait_for_connection never exercises real sshd logins.
+      # Covered by the Proxmox scenarios: molecule/proxmox (A9) opens a real
+      # SSH session and another after reboot; molecule/proxmox-rollback (A10)
+      # proves the armed timer self-restores a broken configuration.
+      when: ansible_connection is not search("docker")
+      ansible.builtin.command: ssh -o BatchMode=yes -i /home/molecule/.ssh/id_ed25519 molecule@127.0.0.1 true
+      changed_when: false
+
+    - name: Socket activation switched to the service with one listener
+      # Not exercised here: this scenario runs with sshb_socket_activation:
+      # keep. The switch, its rollback, and the single-listener check run in
+      # the Proxmox scenario on a real Ubuntu 24.04 VM (molecule/proxmox, A9;
+      # rollback path in molecule/proxmox-rollback, A10).
+      when: ansible_connection is not search("docker")
+      ansible.builtin.command: ss -ltnp
+      changed_when: false

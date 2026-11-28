@@ -1,0 +1,58 @@
+---
+# Molecule Docker scenario for steadyharden.ssh_baseline (build-plan task A7).
+# The role converges on a privileged systemd container and is checked for
+# idempotence; the negative tests in negative.yml run before the converge.
+
+dependency:
+  name: galaxy
+
+driver:
+  name: docker
+
+platforms:
+  # MOLECULE_DISTRO selects the image so task A8 can loop over the matrix:
+  #   ubuntu2404  -> geerlingguy/docker-ubuntu2404-ansible:latest
+  #   ubuntu2604  -> geerlingguy/docker-ubuntu2604-ansible:latest
+  #   debian12    -> geerlingguy/docker-debian12-ansible:latest
+  #   debian13    -> geerlingguy/docker-debian13-ansible:latest
+  #   rockylinux9 -> geerlingguy/docker-rockylinux9-ansible:latest
+  # ASSUMPTION: upstream publishes only the `latest` tag (checked 2026-11-27),
+  # so there is no versioned pin to use.
+  - name: instance
+    image: "geerlingguy/docker-${MOLECULE_DISTRO:-ubuntu2404}-ansible:latest"
+    command: ""
+    privileged: true
+    cgroupns_mode: host
+    volumes:
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
+    pre_build_image: true
+
+provisioner:
+  name: ansible
+  inventory:
+    host_vars:
+      instance:
+        sshb_admin_users:
+          - molecule
+        # Containers cannot prove the real socket switch and fresh-login
+        # path; that is the Proxmox scenarios' job (A9/A10). Keeping the
+        # socket state untouched also keeps the container idempotent.
+        sshb_socket_activation: keep
+
+verifier:
+  name: ansible
+
+scenario:
+  test_sequence:
+    - dependency
+    - destroy
+    - syntax
+    - create
+    - prepare
+    # Negative tests (side_effect.yml): refuse empty admin users, keyless
+    # admin users, and unsupported OSes, before the positive converge.
+    - side_effect
+    - converge
+    - idempotence
+    - verify
+    - destroy

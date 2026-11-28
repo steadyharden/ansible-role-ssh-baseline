@@ -1,0 +1,81 @@
+---
+# Prepare the container for steadyharden.ssh_baseline.
+# Creates the admin user `molecule` with a throwaway test-only public key
+# generated INSIDE the container. Never use a key from the Ansible host; the
+# container and this key are destroyed together at scenario teardown.
+
+- name: Prepare
+  hosts: all
+  become: true
+  tasks:
+    # The geerlingguy test images ship no OpenSSH at all, while the role's
+    # preflight expects a working sshd (`sshd -t`). Installing it here mimics
+    # a real server that already runs SSH; package names differ per family.
+    - name: Install OpenSSH server and client on Debian and Ubuntu
+      ansible.builtin.apt:
+        name:
+          - openssh-server
+          - openssh-client
+        state: present
+        update_cache: true
+      when: ansible_os_family == "Debian"
+
+    - name: Install OpenSSH server and client on the RedHat family
+      ansible.builtin.dnf:
+        name:
+          - openssh-server
+          - openssh-clients
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: Create any missing sshd host keys
+      ansible.builtin.command: ssh-keygen -A
+      register: sshb_hostkeys
+      changed_when: sshb_hostkeys.stdout | length > 0
+
+    - name: Create the sshd privilege separation directory
+      # sshd -t requires /run/sshd; a real server gets it at boot (tmpfiles),
+      # but this container was never booted with openssh installed.
+      ansible.builtin.file:
+        path: /run/sshd
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Generate a throwaway test keypair inside the container
+      ansible.builtin.command: ssh-keygen -t ed25519 -N "" -f /tmp/sshb-test-key -C molecule-test
+      args:
+        creates: /tmp/sshb-test-key
+
+    - name: Read the throwaway public key
+      ansible.builtin.slurp:
+        src: /tmp/sshb-test-key.pub
+      register: sshb_test_pubkey
+
+    - name: Remove the throwaway private key
+      ansible.builtin.file:
+        path: /tmp/sshb-test-key
+        state: absent
+
+    - name: Create the molecule admin user
+      ansible.builtin.user:
+        name: molecule
+        shell: /bin/bash
+        create_home: true
+
+    - name: Create the molecule user's .ssh directory
+      ansible.builtin.file:
+        path: /home/molecule/.ssh
+        state: directory
+        owner: molecule
+        group: molecule
+        mode: "0700"
+
+    - name: Install the throwaway public key as authorized_keys
+      ansible.builtin.copy:
+        dest: /home/molecule/.ssh/authorized_keys
+        content: "{{ sshb_test_pubkey.content | b64decode }}"
+        owner: molecule
+        group: molecule
+        mode: "0600"
