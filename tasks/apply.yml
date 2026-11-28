@@ -1,3 +1,61 @@
 ---
-# Dead man's switch: arm rollback, flush handlers, fresh-login check, disarm.
-# Stub for task A1; implemented in task A5.
+# The dead man's switch (build-plan task A5).
+# Order: install the rollback script, arm a systemd-run timer, flush the
+# pending ssh restart, then prove that a brand-new SSH login works. Only a
+# working fresh login disarms the timer; any failure leaves it armed, and the
+# host restores its pre-change sshd configuration when the timer fires.
+# The switch is armed only when this run changed the sshd drop-in or switched
+# socket activation, so an unchanged run arms nothing and stays at changed=0.
+
+- name: Install the rollback script
+  ansible.builtin.template:
+    src: sshb-rollback.sh.j2
+    dest: /usr/local/sbin/sshb-rollback
+    owner: root
+    group: root
+    mode: "0700"
+
+# sshb_ssh_socket_enabled was probed in preflight, before socket.yml ran: if
+# ssh.socket was enabled then and activation is 'disable', socket.yml switched
+# the host to ssh.service during this run.
+- name: Decide whether the dead man's switch is needed
+  ansible.builtin.set_fact:
+    sshb_rollback_needed: >-
+      {{ (sshb_sshd_dropin is defined and sshb_sshd_dropin.changed)
+         or (sshb_ssh_socket_enabled | default(false) | bool
+             and sshb_socket_activation == 'disable') }}
+
+- name: Prove a fresh login works behind the armed rollback timer
+  when:
+    - sshb_rollback_needed | bool
+    - not ansible_check_mode
+  block:
+    # Arm before flushing handlers: if arming fails, sshd is not restarted
+    # and the running configuration is still the old, working one. A leftover
+    # timer from an interrupted earlier run makes systemd-run fail here; the
+    # play then stops and that old timer stays armed as the safety net.
+    - name: Arm the rollback timer
+      ansible.builtin.command: >-
+        systemd-run --unit=sshb-rollback
+        --description="SteadyHarden ssh baseline rollback"
+        --on-active={{ sshb_rollback_seconds }}
+        /usr/local/sbin/sshb-rollback
+      changed_when: true
+
+    - name: Flush handlers so sshd restarts with the new configuration
+      ansible.builtin.meta: flush_handlers
+
+    - name: Drop the current connection
+      ansible.builtin.meta: reset_connection
+
+    - name: Wait for a brand-new SSH login to work
+      ansible.builtin.wait_for_connection:
+        timeout: 60
+
+    # Reached only when the fresh login worked. If the timer already fired
+    # (restoring the old configuration), stopping it fails and the play
+    # reports that instead of claiming success for a config no longer live.
+    - name: Disarm the rollback timer
+      ansible.builtin.systemd_service:
+        name: sshb-rollback.timer
+        state: stopped

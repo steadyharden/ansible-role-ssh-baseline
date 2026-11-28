@@ -15,6 +15,7 @@
         group: root
         mode: "0644"
         validate: sshd -t -f %s
+      register: sshb_sshd_dropin
       notify: restart ssh
 
     - name: Validate the complete sshd configuration

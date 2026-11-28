@@ -1,3 +1,20 @@
 ---
 # Handlers for steadyharden.ssh_baseline.
-# Stub for task A1; the restart and daemon-reload handlers land in task A5.
+# The names are lowercase on purpose: tasks/sshd.yml (and fail2ban.yml in
+# task A6) notify these handlers by this exact string, and apply.yml flushes
+# them behind the dead man's switch. Renaming a handler breaks the notify,
+# so name[casing] is skipped on each of them.
+
+- name: restart ssh  # noqa: name[casing] -- must match the notify string in tasks/sshd.yml
+  ansible.builtin.systemd_service:
+    name: "{{ sshb_service }}.service"
+    state: restarted
+
+- name: restart fail2ban  # noqa: name[casing] -- notified by name from tasks/fail2ban.yml (task A6)
+  ansible.builtin.systemd_service:
+    name: fail2ban.service
+    state: restarted
+
+- name: daemon-reload  # noqa: name[casing] -- notified by name from later tasks
+  ansible.builtin.systemd_service:
+    daemon_reload: true

@@ -33,3 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   settings, `sshb_extra_options` as `Key value` lines, and explicit
   cipher/MAC lists for `sshb_crypto: modern` on Debian/Ubuntu only (never on
   the RedHat family).
+- Dead man's switch and handlers (task A5): `tasks/apply.yml` installs
+  `/usr/local/sbin/sshb-rollback` (mode 0700), arms a `systemd-run`
+  rollback timer for `sshb_rollback_seconds`, flushes the pending ssh
+  restart, and disarms only after a brand-new SSH login succeeds
+  (`meta: reset_connection` plus `wait_for_connection`). The switch is
+  armed only when the sshd drop-in or the socket-activation state changed,
+  so an unchanged run stays at `changed=0`. New template
+  `sshb-rollback.sh.j2` restores the `LATEST` backup, re-validates with
+  `sshd -t`, and restarts the per-distro service (`ssh`/`sshd`), refusing
+  to restart into a configuration that fails validation. New handlers:
+  `restart ssh`, `restart fail2ban`, and `daemon-reload`.

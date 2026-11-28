@@ -1,3 +1,76 @@
 #!/bin/bash
-# Placeholder for the dead man's switch rollback script.
-# Implemented in task A5; the final script must pass bash -n.
+# Managed by steadyharden.ssh_baseline v0.1.0. Do not edit; see README.
+#
+# Dead man's switch rollback for the SteadyHarden SSH baseline. tasks/apply.yml
+# arms this script as sshb-rollback.timer via systemd-run for
+# {{ sshb_rollback_seconds }} seconds. If no fresh SSH login proves the new
+# sshd configuration in time, this script restores the LATEST backup and
+# restarts the ssh service. Output lands in the journal:
+#   journalctl -u sshb-rollback.service
+
+set -u
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+sshd_config="{{ sshb_sshd_config }}"
+sshd_config_d="{{ sshb_sshd_config_d }}"
+backup_root="{{ sshb_backup_root }}"
+service="{{ sshb_service }}"
+latest_file="${backup_root}/LATEST"
+
+log() {
+  echo "sshb-rollback: $*"
+}
+
+if [[ ! -f "${latest_file}" ]]; then
+  log "ERROR: ${latest_file} is missing; nothing restored, nothing restarted."
+  exit 1
+fi
+
+latest="$(tr -d '[:space:]' < "${latest_file}")"
+
+# Restore only from a timestamped directory directly below backup_root; the
+# timestamp starts with the year (YYYY...), which also rules out '..'.
+case "${latest}" in
+  "${backup_root}"/2*) ;;
+  *)
+    log "ERROR: LATEST points at '${latest}', not a backup under ${backup_root}; refusing to restore."
+    exit 1
+    ;;
+esac
+
+if [[ ! -f "${latest}/sshd_config" || ! -d "${latest}/sshd_config.d" ]]; then
+  log "ERROR: backup ${latest} is incomplete; refusing to restore."
+  exit 1
+fi
+
+log "restoring the sshd configuration from ${latest}"
+
+if ! cp -a "${latest}/sshd_config" "${sshd_config}"; then
+  log "ERROR: could not restore ${sshd_config}; not restarting ${service}."
+  exit 1
+fi
+
+# Replace the drop-in directory wholesale so files added since the backup
+# (for example a broken 00-steadyharden.conf) disappear again.
+if ! rm -rf "${sshd_config_d:?}"; then
+  log "ERROR: could not clear ${sshd_config_d}; not restarting ${service}."
+  exit 1
+fi
+if ! cp -a "${latest}/sshd_config.d" "${sshd_config_d}"; then
+  log "ERROR: could not restore ${sshd_config_d}; not restarting ${service}."
+  exit 1
+fi
+
+# Never restart into a configuration that does not parse: a failed start
+# would leave the host with no sshd at all.
+if ! sshd -t; then
+  log "ERROR: the restored configuration fails 'sshd -t'; NOT restarting ${service}. Manual repair needed."
+  exit 1
+fi
+
+if ! systemctl restart "${service}.service"; then
+  log "ERROR: systemctl restart ${service} failed."
+  exit 1
+fi
+
+log "rollback complete: the pre-change sshd configuration is active again."
