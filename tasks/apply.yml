@@ -1,23 +1,18 @@
 ---
-# The dead man's switch (build-plan task A5).
-# Order: install the rollback script, arm a systemd-run timer, flush the
-# pending ssh restart, then prove that a brand-new SSH login works. Only a
-# working fresh login disarms the timer; any failure leaves it armed, and the
-# host restores its pre-change sshd configuration when the timer fires.
+# The dead man's switch (build-plan task A5, gap fix A5-fix).
+# Arming happens exactly once per run, tracked by the sshb_rollback_armed
+# fact:
+#   - socket.yml arms BEFORE the ssh.socket -> ssh.service switch, because
+#     stopping the socket is itself hazardous (A5-fix);
+#   - this file arms when only the sshd drop-in changed (no socket switch).
+# Whichever path armed, the block below then flushes the pending ssh restart
+# and proves that a brand-new SSH login works; only that disarms the timer.
+# Any failure between arming and disarming leaves the timer armed, and the
+# host restores its pre-change state when the timer fires - including a
+# socket switch, via the socket-switched marker in the backup directory.
 # The switch is armed only when this run changed the sshd drop-in or switched
 # socket activation, so an unchanged run arms nothing and stays at changed=0.
 
-- name: Install the rollback script
-  ansible.builtin.template:
-    src: sshb-rollback.sh.j2
-    dest: /usr/local/sbin/sshb-rollback
-    owner: root
-    group: root
-    mode: "0700"
-
-# sshb_ssh_socket_enabled was probed in preflight, before socket.yml ran: if
-# ssh.socket was enabled then and activation is 'disable', socket.yml switched
-# the host to ssh.service during this run.
 - name: Decide whether the dead man's switch is needed
   ansible.builtin.set_fact:
     sshb_rollback_needed: >-
@@ -25,15 +20,17 @@
          or (sshb_ssh_socket_enabled | default(false) | bool
              and sshb_socket_activation == 'disable') }}
 
-- name: Prove a fresh login works behind the armed rollback timer
+# Drop-in-only change: the socket switch did not run, so nothing has armed
+# the timer yet. Arm before flushing handlers: if arming fails, sshd is not
+# restarted and the running configuration is still the old, working one. A
+# leftover timer from an interrupted earlier run makes systemd-run fail here;
+# the play then stops and that old timer stays armed as the safety net.
+- name: Arm the rollback timer when the socket switch did not
   when:
     - sshb_rollback_needed | bool
+    - not (sshb_rollback_armed | default(false) | bool)
     - not ansible_check_mode
   block:
-    # Arm before flushing handlers: if arming fails, sshd is not restarted
-    # and the running configuration is still the old, working one. A leftover
-    # timer from an interrupted earlier run makes systemd-run fail here; the
-    # play then stops and that old timer stays armed as the safety net.
     - name: Arm the rollback timer
       ansible.builtin.command: >-
         systemd-run --unit=sshb-rollback
@@ -42,6 +39,13 @@
         /usr/local/sbin/sshb-rollback
       changed_when: true
 
+    - name: Remember that the rollback timer is armed
+      ansible.builtin.set_fact:
+        sshb_rollback_armed: true
+
+- name: Prove a fresh login works behind the armed rollback timer
+  when: sshb_rollback_armed | default(false) | bool
+  block:
     - name: Flush handlers so sshd restarts with the new configuration
       ansible.builtin.meta: flush_handlers
 

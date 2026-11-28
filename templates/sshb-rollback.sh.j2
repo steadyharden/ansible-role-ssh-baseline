@@ -1,11 +1,21 @@
 #!/bin/bash
 # Managed by steadyharden.ssh_baseline v0.1.0. Do not edit; see README.
 #
-# Dead man's switch rollback for the SteadyHarden SSH baseline. tasks/apply.yml
-# arms this script as sshb-rollback.timer via systemd-run for
-# {{ sshb_rollback_seconds }} seconds. If no fresh SSH login proves the new
-# sshd configuration in time, this script restores the LATEST backup and
-# restarts the ssh service. Output lands in the journal:
+# Dead man's switch rollback for the SteadyHarden SSH baseline. The role arms
+# this script as sshb-rollback.timer via systemd-run for
+# {{ sshb_rollback_seconds }} seconds (before the ssh.socket switch in
+# tasks/socket.yml, or before the sshd restart in tasks/apply.yml). If no
+# fresh SSH login proves the new state in time, this script restores the
+# LATEST backup and restarts the ssh service.
+#
+# When the armed run also switched ssh.socket activation to the plain
+# service, the backup directory carries a 'socket-switched' marker and this
+# script reverts the switch instead of the plain restart: it restores the
+# backed-up socket drop-ins and links, reloads systemd, stops and disables
+# {{ sshb_service }}.service, then enables and starts {{ sshb_service }}.socket
+# and verifies it is active. The revert only applies where that socket unit
+# exists (Ubuntu 24.04+); the marker is never written elsewhere.
+# Output lands in the journal:
 #   journalctl -u sshb-rollback.service
 
 set -u
@@ -16,6 +26,7 @@ sshd_config_d="{{ sshb_sshd_config_d }}"
 backup_root="{{ sshb_backup_root }}"
 service="{{ sshb_service }}"
 latest_file="${backup_root}/LATEST"
+marker_name="socket-switched"
 
 log() {
   echo "sshb-rollback: $*"
@@ -62,10 +73,55 @@ if ! cp -a "${latest}/sshd_config.d" "${sshd_config_d}"; then
 fi
 
 # Never restart into a configuration that does not parse: a failed start
-# would leave the host with no sshd at all.
+# would leave the host with no sshd at all. This guards BOTH restart paths
+# below (the plain service restart and the socket-switch revert).
 if ! sshd -t; then
   log "ERROR: the restored configuration fails 'sshd -t'; NOT restarting ${service}. Manual repair needed."
   exit 1
+fi
+
+if [[ -f "${latest}/${marker_name}" ]]; then
+  log "backup ${latest} switched ${service}.socket activation; reverting the switch"
+
+  # cp -a --parents preserved the paths below the backup's socket/ folder.
+  if [[ -d "${latest}/socket/etc/systemd/system" ]]; then
+    if ! cp -a "${latest}/socket/etc/systemd/system/." /etc/systemd/system/; then
+      log "ERROR: could not restore the ${service}.socket drop-ins and links from ${latest}/socket; continuing with the unit switch."
+    fi
+  else
+    log "no ${service}.socket drop-ins or links in the backup; nothing to restore there"
+  fi
+
+  if ! systemctl daemon-reload; then
+    log "ERROR: systemctl daemon-reload failed; not switching the SSH listener back."
+    exit 1
+  fi
+
+  # Port {{ sshb_port }} can have only one owner: stop the service first, then
+  # bind the socket again immediately after, so port {{ sshb_port }} is
+  # without a listener only for the moment between the two commands.
+  if ! systemctl stop "${service}.service"; then
+    log "ERROR: could not stop ${service}.service; ${service}.socket cannot take port {{ sshb_port }}."
+    exit 1
+  fi
+  if ! systemctl disable "${service}.service"; then
+    log "WARN: could not disable ${service}.service; continuing."
+  fi
+  if ! systemctl enable "${service}.socket"; then
+    log "ERROR: could not enable ${service}.socket."
+    exit 1
+  fi
+  if ! systemctl start "${service}.socket"; then
+    log "ERROR: could not start ${service}.socket."
+    exit 1
+  fi
+  if ! systemctl is-active "${service}.socket" >/dev/null; then
+    log "ERROR: ${service}.socket is not active after the revert."
+    exit 1
+  fi
+
+  log "rollback complete: sshd configuration restored and ${service}.socket activation is back."
+  exit 0
 fi
 
 if ! systemctl restart "${service}.service"; then

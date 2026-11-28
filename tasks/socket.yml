@@ -16,12 +16,116 @@
 # sshb_socket_activation == 'disable'. On Debian/Rocky/Alma ssh.socket is not
 # enabled, so this whole block is skipped there. Established SSH sessions
 # survive the switch: stopping ssh.socket only removes the listener.
+#
+# A5-fix: the dead man's switch is armed at the TOP of this block, before any
+# unit is touched, because stopping ssh.socket is itself hazardous. The block
+# first backs up every file it removes into a socket/ subfolder of the current
+# backup directory and drops a 'socket-switched' marker there (before the
+# removal, so a play dying mid-switch still gets the full revert). The marker
+# tells sshb-rollback to restore the drop-ins and links, daemon-reload, stop
+# and disable ssh.service, and enable and start ssh.socket again.
+# ASSUMPTION (A5-fix): a switch is "performed" from the moment its backup and
+# marker exist; writing the marker after the switch would leave no way to
+# revert a host where the play died at the service-start step.
 
 - name: Switch from ssh.socket activation to the ssh service
   when:
     - sshb_ssh_socket_enabled | bool
     - sshb_socket_activation == "disable"
   block:
+    # backup.yml skips a new snapshot when the live sshd configuration already
+    # matches LATEST (for example a host where only the socket state is
+    # wrong). The rollback script, however, restores only what LATEST points
+    # at and requires a complete backup, so this run then takes one itself
+    # before adding the socket artifacts.
+    - name: Remember the backup directory this run uses
+      ansible.builtin.set_fact:
+        sshb_backup_dir: "{{ sshb_backup_root }}/{{ ansible_date_time.iso8601_basic_short }}"
+
+    - name: Take the complete backup backup.yml skipped
+      when: not sshb_backup_needed | bool
+      block:
+        - name: Create the timestamped backup directory
+          ansible.builtin.file:
+            path: "{{ sshb_backup_dir }}"
+            state: directory
+            mode: "0700"
+          changed_when: false
+
+        - name: Back up sshd_config into it
+          ansible.builtin.copy:
+            src: "{{ sshb_sshd_config }}"
+            dest: "{{ sshb_backup_dir }}/sshd_config"
+            remote_src: true
+            mode: preserve
+          changed_when: false
+
+        - name: Back up the sshd_config.d directory into it
+          ansible.builtin.copy:
+            src: "{{ sshb_sshd_config_d }}/"
+            dest: "{{ sshb_backup_dir }}/sshd_config.d/"
+            remote_src: true
+            mode: preserve
+          changed_when: false
+
+        - name: Point LATEST at the new backup
+          ansible.builtin.copy:
+            content: "{{ sshb_backup_dir }}\n"
+            dest: "{{ sshb_backup_root }}/LATEST"
+            mode: "0644"
+          changed_when: false
+
+    - name: Create the socket backup subfolder
+      ansible.builtin.file:
+        path: "{{ sshb_backup_dir }}/socket"
+        state: directory
+        mode: "0700"
+      changed_when: false
+
+    # The copy module cannot preserve the ssh.service.requires/ssh.socket
+    # symlink in a remote-to-remote copy, so cp -a keeps modes and links.
+    # removes: skips paths that do not exist on this host, so an unchanged
+    # host backs up nothing here.
+    - name: Back up the ssh.socket drop-ins and links before removal
+      ansible.builtin.command: "cp -a --parents {{ item }} {{ sshb_backup_dir }}/socket/"
+      args:
+        removes: "{{ item }}"
+      loop:
+        - "/etc/systemd/system/{{ sshb_service }}.socket.d"
+        - "/etc/systemd/system/{{ sshb_service }}.service.requires/{{ sshb_service }}.socket"
+      loop_control:
+        label: "{{ item }}"
+      changed_when: false
+      check_mode: false
+
+    - name: Mark the backup as a socket-switching run
+      ansible.builtin.copy:
+        content: >-
+          {{ sshb_service }}.socket was switched to {{ sshb_service }}.service by
+          this run; sshb-rollback reverts the switch.
+        dest: "{{ sshb_backup_dir }}/socket-switched"
+        mode: "0644"
+      changed_when: false
+
+    # Arm before touching any unit: if stopping the socket or starting the
+    # service goes wrong, the timer restores the backed-up state, socket
+    # switch included. A leftover timer from an interrupted earlier run makes
+    # systemd-run fail here; the play then stops and that old timer stays
+    # armed as the safety net.
+    - name: Arm the rollback timer before the socket switch
+      ansible.builtin.command: >-
+        systemd-run --unit=sshb-rollback
+        --description="SteadyHarden ssh baseline rollback"
+        --on-active={{ sshb_rollback_seconds }}
+        /usr/local/sbin/sshb-rollback
+      changed_when: true
+      when: not ansible_check_mode
+
+    - name: Remember that the rollback timer is armed
+      ansible.builtin.set_fact:
+        sshb_rollback_armed: true
+      when: not ansible_check_mode
+
     - name: Reload systemd before touching the ssh units
       ansible.builtin.systemd_service:
         daemon_reload: true

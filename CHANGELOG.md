@@ -33,10 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   settings, `sshb_extra_options` as `Key value` lines, and explicit
   cipher/MAC lists for `sshb_crypto: modern` on Debian/Ubuntu only (never on
   the RedHat family).
-- Dead man's switch and handlers (task A5): `tasks/apply.yml` installs
-  `/usr/local/sbin/sshb-rollback` (mode 0700), arms a `systemd-run`
-  rollback timer for `sshb_rollback_seconds`, flushes the pending ssh
-  restart, and disarms only after a brand-new SSH login succeeds
+- Dead man's switch and handlers (task A5): `tasks/apply.yml` arms a
+  `systemd-run` rollback timer for `sshb_rollback_seconds`, flushes the
+  pending ssh restart, and disarms only after a brand-new SSH login succeeds
   (`meta: reset_connection` plus `wait_for_connection`). The switch is
   armed only when the sshd drop-in or the socket-activation state changed,
   so an unchanged run stays at `changed=0`. New template
@@ -44,3 +43,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sshd -t`, and restarts the per-distro service (`ssh`/`sshd`), refusing
   to restart into a configuration that fails validation. New handlers:
   `restart ssh`, `restart fail2ban`, and `daemon-reload`.
+
+### Fixed
+
+- Arm the dead man's switch before the socket switch (task A5-fix): the
+  rollback timer is now armed in `tasks/socket.yml` before
+  `ssh.socket` is stopped, and the socket files it removes (socket drop-ins
+  and the `ssh.service.requires/ssh.socket` link) are backed up first into
+  a `socket/` subfolder of the current backup directory with a
+  `socket-switched` marker. `sshb-rollback` reads that marker and reverts
+  the switch (restore drop-ins, `daemon-reload`, stop and disable
+  `ssh.service`, enable and start `ssh.socket`, verify it is active) instead
+  of doing a plain restart, so a host that loses SSH during the switch
+  self-restores its socket activation. The script install moved to
+  `tasks/main.yml` so it precedes both arming sites, and a
+  `sshb_rollback_armed` fact guarantees the timer is armed at most once per
+  run.

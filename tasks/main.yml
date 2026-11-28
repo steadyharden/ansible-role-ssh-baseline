@@ -1,9 +1,10 @@
 ---
 # Entry point for steadyharden.ssh_baseline.
 # Order: refuse unsafe targets, back up, then change. The dead man's switch
-# in apply.yml proves a fresh login works before the role reports success.
-# Includes whose files are still stubs (socket, sshd, apply, fail2ban,
-# updates_*, fact) are no-ops until their tasks land.
+# (armed in socket.yml before a socket switch, or in apply.yml before the sshd
+# restart) proves a fresh login works before the role reports success.
+# Includes whose files are still stubs (fail2ban, updates_*, fact) are no-ops
+# until their tasks land.
 
 - name: Assert the target is supported and variables are sane
   ansible.builtin.include_tasks: assert.yml
@@ -19,6 +20,17 @@
 
 - name: Back up the current sshd configuration
   ansible.builtin.include_tasks: backup.yml
+
+# The rollback script must be on disk before anything can arm the timer:
+# socket.yml arms it before the ssh.socket switch, apply.yml before the
+# sshd restart. Installing here keeps a single install site for both paths.
+- name: Install the rollback script
+  ansible.builtin.template:
+    src: sshb-rollback.sh.j2
+    dest: /usr/local/sbin/sshb-rollback
+    owner: root
+    group: root
+    mode: "0700"
 
 - name: Handle ssh socket activation
   ansible.builtin.include_tasks: socket.yml
