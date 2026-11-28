@@ -1,6 +1,6 @@
 ---
 # GitHub Actions CI for steadyharden.ssh_baseline (build-plan task A11).
-# Lint, the 5-image Molecule Docker matrix, and a Galaxy release on v* tags.
+# Lint, the 7-image Molecule Docker matrix, and a Galaxy release on v* tags.
 # DOCKER_HOST is intentionally not set: jobs use the runner's local Docker
 # socket. No Proxmox jobs and no self-hosted runner on this public repo.
 name: CI
@@ -42,11 +42,22 @@ jobs:
   molecule:
     runs-on: ubuntu-latest
     strategy:
-      # ASSUMPTION: let all 5 distros finish even when one fails, so a
+      # ASSUMPTION: let all 7 distros finish even when one fails, so a
       # failure report shows the full distro picture.
       fail-fast: false
       matrix:
-        distro: [ubuntu2404, ubuntu2604, debian12, debian13, rockylinux9]
+        # scenario defaults to the default scenario; almalinux10 has its own
+        # scenario because there is no geerlingguy AlmaLinux 10 image (see
+        # molecule/almalinux10/molecule.yml).
+        include:
+          - distro: ubuntu2404
+          - distro: ubuntu2604
+          - distro: debian12
+          - distro: debian13
+          - distro: rockylinux9
+          - distro: rockylinux10
+          - distro: almalinux10
+            scenario: almalinux10
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
@@ -61,8 +72,10 @@ jobs:
 
       - name: Run Molecule tests
         env:
+          # Unused by the almalinux10 scenario, whose molecule.yml pins the
+          # official almalinux:10 image.
           MOLECULE_DISTRO: ${{ matrix.distro }}
-        run: molecule test
+        run: molecule test -s "${{ matrix.scenario || 'default' }}"
 
   release:
     # ASSUMPTION: only release after lint and the full matrix are green.
