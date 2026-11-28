@@ -9,18 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Ubuntu socket switch race: the socket-triggered `ssh.service` keeps the
-  listener file descriptors it inherited from systemd, and a later
-  `restart` can lose track of that sshd ("Found left-over process …
-  remains running after unit stopped"); the old listener then holds port
-  22 and the new sshd dies with "Address already in use", failing the
-  converge and leaving the host without a clean SSH service. `socket.yml`
-  now restarts `ssh.service` standalone immediately after the socket stop
-  (behind the already-armed rollback timer), and when the stop phase did
-  not reap the socket-triggered sshd, the leftover listener is killed by
-  pid (session processes do not hold the listening socket) and the start
-  is retried once. Captured in the journal on Ubuntu 24.04 (task A9);
-  no safeguard was weakened.
+- Ubuntu socket switch race: stopping `ssh.socket` first made systemd
+  deactivate `ssh.service` without reaping the socket-triggered sshd
+  (journal: "Found left-over process … remains running after unit
+  stopped"); the orphaned listener then held port 22 and the handler
+  restart died with "Address already in use". `socket.yml` now stops the
+  service BEFORE the socket (an explicit stop signals the main process
+  correctly, journal: "Received signal 15; terminating"), starts a clean
+  standalone unit, and if an orphaned listener still holds the port, kills
+  it by pid (session processes do not hold the listening socket),
+  recreates `/run/sshd` (systemd's RuntimeDirectory cleanup can have
+  removed it, which breaks every later `sshd -t`), and retries the start
+  once. Captured in the journal on Ubuntu 24.04 (task A9); no safeguard
+  was weakened.
 - `sshb_extra_options` rendered a broken drop-in: the Jinja for-loop tag
   stripped the newline after `AllowAgentForwarding`, so the first extra
   option was concatenated onto it (for example `AllowAgentForwarding

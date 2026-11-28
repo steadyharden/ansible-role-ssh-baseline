@@ -130,6 +130,18 @@
       ansible.builtin.systemd_service:
         daemon_reload: true
 
+    # Stop the service BEFORE the socket. Stopping the socket first makes
+    # systemd deactivate the service without reaping the socket-triggered
+    # sshd (journal: "Found left-over process ... remains running after unit
+    # stopped"); the orphaned listener then holds the port and a later
+    # service start dies with "Address already in use" (captured on Ubuntu
+    # 24.04, task A9). An explicit service stop signals the main process
+    # correctly (journal: "Received signal 15; terminating").
+    - name: Stop the ssh service before the socket
+      ansible.builtin.systemd_service:
+        name: "{{ sshb_service }}.service"
+        state: stopped
+
     - name: Disable and stop ssh.socket
       ansible.builtin.systemd_service:
         name: "{{ sshb_service }}.socket"
@@ -156,24 +168,20 @@
       ansible.builtin.systemd_service:
         daemon_reload: true
 
-    # The socket-triggered ssh.service instance keeps running with the
-    # listener file descriptors inherited from systemd, so a plain "start"
-    # is a no-op and the unit stays in that state. A later "restart" can
-    # then lose track of the socket-triggered sshd (journal: "Found
-    # left-over process ... remains running after unit stopped"): the old
-    # sshd keeps the port and the new one dies with "Address already in
-    # use" (captured on Ubuntu 24.04, task A9). Restart here, right after
-    # the socket stop and behind the armed timer, so the unit is a clean
-    # standalone service before any config change.
-    - name: Enable and restart the ssh service standalone
+    # The service was stopped cleanly above, before the socket, so this
+    # start creates a fresh standalone unit with no inherited listener file
+    # descriptors - unlike a restart of the socket-triggered unit, which
+    # can lose track of that sshd and leave it holding the port (captured
+    # on Ubuntu 24.04, task A9).
+    - name: Enable and start the ssh service standalone
       ansible.builtin.systemd_service:
         name: "{{ sshb_service }}.service"
         enabled: true
-        state: restarted
+        state: started
       register: sshb_service_start
       failed_when: false
 
-    - name: Read the ssh service log after a failed restart
+    - name: Read the ssh service log after a failed start
       ansible.builtin.command: "journalctl -u {{ sshb_service }}.service -n 50 --no-pager"
       register: sshb_service_start_log
       changed_when: false
@@ -181,11 +189,12 @@
       failed_when: false
       when: sshb_service_start.failed
 
-    # When systemd's stop did not reap the socket-triggered sshd, the old
-    # listener holds the port and the restart failed with "Address already
-    # in use": kill the leftover sshd listener by pid (session processes do
-    # not hold the listening socket, so they are untouched) and start the
-    # service again exactly once.
+    # If the port is still held ("Address already in use"), an orphaned
+    # socket-triggered sshd survived anyway: kill the leftover listener by
+    # pid (session processes do not hold the listening socket, so they are
+    # untouched), recreate the privilege separation directory (systemd's
+    # RuntimeDirectory cleanup can have removed it while the orphan was
+    # around, which breaks every later 'sshd -t' too), and start once more.
     - name: Kill the leftover listener and retry the service start once
       when:
         - sshb_service_start.failed
@@ -203,6 +212,14 @@
           loop: "{{ sshb_leftover_listeners.stdout | regex_findall('\\(\"sshd\",pid=(\\d+)') }}"
           loop_control:
             label: "pid {{ item }}"
+
+        - name: Recreate the privilege separation directory
+          ansible.builtin.file:
+            path: /run/sshd
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
 
         - name: Start the ssh service again
           ansible.builtin.systemd_service:
