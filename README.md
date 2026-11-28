@@ -1,8 +1,9 @@
 # SteadyHarden SSH Baseline
 
 `steadyharden.ssh_baseline` is an Ansible role that applies a safe,
-lockout-proof SSH baseline to Ubuntu, Debian, and Enterprise Linux 9 and 10
-servers: sshd hardening, fail2ban, and security-only automatic updates.
+lockout-proof SSH baseline to Ubuntu, Debian, Enterprise Linux 9 and 10,
+and Amazon Linux 2023 servers: sshd hardening, fail2ban, and
+security-only automatic updates.
 
 <!-- Badges are added once the repository is public and CI has run; until
 then they would show false or broken status.
@@ -43,7 +44,11 @@ fresh-login check fails, the host puts its old configuration back on its own.
   *before* changing any configuration — the rollback covers this switch too.
 - **Distro-aware.** Service names, fail2ban backends, and update mechanisms
   are handled per OS family. On Rocky/Alma, ciphers and MACs stay with
-  crypto-policies.
+  crypto-policies; Amazon Linux 2023 has no crypto-policies and keeps the
+  stock sshd defaults. On Amazon Linux 2023, fail2ban comes from the stock
+  amazonlinux repository — the role skips the EPEL step there and never
+  adds third-party repos (set `sshb_fail2ban_enabled: false` to opt out of
+  fail2ban entirely).
 - **Idempotent.** A second run reports `changed=0`, so the role is safe to
   run from cron or CI.
 - **Check-mode safe.** Run with `--check --diff` to preview every change.
@@ -52,7 +57,7 @@ fresh-login check fails, the host puts its old configuration back on its own.
 
 - Ansible core 2.16 or newer on the control node.
 - Supported targets: Ubuntu 24.04 and 26.04, Debian 12 and 13,
-  Rocky Linux 9 and 10 / AlmaLinux 9 and 10.
+  Rocky Linux 9 and 10 / AlmaLinux 9 and 10, Amazon Linux 2023.
 - Root or `become` privileges on the target.
 - Each admin user already exists on the target with an SSH key in
   `~/.ssh/authorized_keys`.
@@ -153,6 +158,7 @@ and make no claim.
 | Rocky Linux 9 | ✓ | | |
 | Rocky Linux 10 | ✓ ² | | |
 | AlmaLinux 10 | ✓ ² | | |
+| Amazon Linux 2023 | ✓ ³ | | |
 
 - Docker results are local `molecule test` runs: converge, idempotence
   (`changed=0`), and verify, including the refusal (negative) tests.
@@ -162,6 +168,10 @@ and make no claim.
   official EL 10 x86_64 images require an x86-64-v3 CPU. AlmaLinux 10 runs
   in its own scenario on the official `almalinux:10` image (no geerlingguy
   build exists).
+- ³ Amazon Linux 2023 runs in its own scenario on a local build from the
+  official `amazonlinux:2023` image (the base ships no systemd or sudo),
+  also on arm64. fail2ban comes from the stock amazonlinux repository;
+  the EPEL step is skipped there.
 - The GitHub Actions workflow exists but has not run yet, and the Proxmox
   VM scenarios have not been run yet — those cells stay blank until
   confirmed. AlmaLinux 9 is an EL 9 target but has no confirmed run yet.

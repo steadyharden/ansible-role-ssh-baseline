@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Amazon Linux 2023 support: the OS assert accepts `Amazon` with major
+  version `2023`, and the Galaxy metadata lists the Amazon platform
+  (`all`, because Galaxy's platform list has no 2023 entry; the assert
+  enforces the real scope). AL2023 reports `os_family: RedHat` and ships
+  dnf 4.14, so dnf-automatic keeps the EL package name,
+  `/etc/dnf/automatic.conf`, and `dnf-automatic.timer`. Its stock
+  amazonlinux repository carries fail2ban 1.1.0 and fail2ban-systemd, so
+  the EPEL install is skipped there and no third-party repo is added.
+  AL2023 has no crypto-policies; the role still never writes Ciphers/MACs
+  on the RedHat family. OpenSSH is 9.9p1 with the same layout as EL 10.
+  A new `molecule/amazonlinux2023` scenario builds a local image from the
+  official `amazonlinux:2023` base (which ships neither systemd nor sudo;
+  Dockerfile.j2 adds both) and reuses the default scenario's playbooks.
+  The CI Molecule matrix grows to 8 images.
 - EL 10 support (Rocky Linux 10 and AlmaLinux 10 only; EL 10 support work):
   the OS assert and the Galaxy metadata now accept EL 10, and the CI
   Molecule matrix gains `rockylinux10` and `almalinux10`. Rocky 10 uses
