@@ -1,20 +1,25 @@
 ---
-# RedHat-family (Rocky/Alma 9) variables for steadyharden.ssh_baseline.
+# RedHat-family (Rocky/Alma 9 and 10) variables for steadyharden.ssh_baseline.
 # ASSUMPTION: the A2 spec names the values but not the variable names; they follow the sshb_ prefix convention.
 
 # sshd service name on EL.
 sshb_service: sshd
-# Packages installed by the role.
+# Packages installed by the role. EL 10 still ships DNF 4 (verified on the
+# Rocky 10.3 and AlmaLinux 10.3 container images: dnf 4.20, and no dnf5
+# packages in the EL 10 repos), so dnf-automatic keeps the same package name,
+# /etc/dnf/automatic.conf, and dnf-automatic.timer on EL 9 and EL 10.
+# ASSUMPTION: the x86_64 EL 10 repos match the aarch64 ones checked.
 sshb_packages:
   - openssh-server
   - dnf-automatic
-# ASSUMPTION: fail2ban and its systemd backend ship in EPEL on EL 9, so they are kept as a separate list.
+# fail2ban and its systemd backend ship in EPEL (EPEL 10 carries fail2ban
+# 1.1.0 without needing CRB), so they are kept as a separate list.
 sshb_fail2ban_packages:
   - fail2ban
   - fail2ban-systemd
 # fail2ban logging backend on EL (the fail2ban-systemd package provides it).
 sshb_fail2ban_backend: systemd
-# ASSUMPTION: same sshd paths as Debian/Ubuntu, needed by backup and the drop-in template on EL 9.
+# ASSUMPTION: same sshd paths as Debian/Ubuntu, needed by backup and the drop-in template on EL.
 sshb_sshd_config: /etc/ssh/sshd_config
 # sshd drop-in config directory for the 00-steadyharden.conf template.
 sshb_sshd_config_d: /etc/ssh/sshd_config.d

@@ -16,11 +16,11 @@
       - >-
         (ansible_facts['distribution'] == "Ubuntu" and ansible_facts['distribution_version'] in ["24.04", "26.04"]) or
         (ansible_facts['distribution'] == "Debian" and ansible_facts['distribution_major_version'] in ["12", "13"]) or
-        (ansible_facts['distribution'] in ["Rocky", "AlmaLinux"] and ansible_facts['distribution_major_version'] == "9")
+        (ansible_facts['distribution'] in ["Rocky", "AlmaLinux"] and ansible_facts['distribution_major_version'] in ["9", "10"])
     fail_msg: >-
       Unsupported OS: {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}.
       steadyharden.ssh_baseline supports Ubuntu 24.04 and 26.04, Debian 12 and 13,
-      and Rocky Linux or AlmaLinux 9. Nothing was changed.
+      and Rocky Linux or AlmaLinux 9 or 10. Nothing was changed.
     success_msg: "Supported OS: {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}."
 
 - name: Assert sshb_admin_users is a non-empty list

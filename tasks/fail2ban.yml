@@ -9,9 +9,10 @@
 - name: Configure fail2ban
   when: sshb_fail2ban_enabled | bool
   block:
-    # ASSUMPTION: on EL 9 epel-release is installable from the stock repos.
-    # If the A8 container matrix shows fail2ban pulling packages from CRB,
-    # enabling CRB becomes a follow-up here.
+    # epel-release ships in the stock repos on EL 9 and EL 10. EPEL 10
+    # carries fail2ban 1.1.0, and the install pulls only from
+    # baseos/appstream/extras/epel (verified on Rocky 10.3 and AlmaLinux
+    # 10.3), so CRB is not required and the role does not enable it.
     - name: Install the EPEL release on the RedHat family
       ansible.builtin.dnf:
         name: epel-release
