@@ -1,3 +1,51 @@
 ---
-# fail2ban jail and service for steadyharden.ssh_baseline.
-# Stub for task A1; implemented in task A6.
+# fail2ban jail and service for steadyharden.ssh_baseline (build-plan task A6).
+# The jail reads from the journal via the systemd backend, so no logpath is
+# needed and it works on every supported distro. On the RedHat family the
+# packages live in EPEL: epel-release ships in the distro repos, and
+# sshb_fail2ban_packages (vars/RedHat.yml) carries fail2ban plus its systemd
+# backend package.
+
+- name: Configure fail2ban
+  when: sshb_fail2ban_enabled | bool
+  block:
+    # ASSUMPTION: on EL 9 epel-release is installable from the stock repos.
+    # If the A8 container matrix shows fail2ban pulling packages from CRB,
+    # enabling CRB becomes a follow-up here.
+    - name: Install the EPEL release on the RedHat family
+      ansible.builtin.dnf:
+        name: epel-release
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: Install the fail2ban packages on the RedHat family
+      ansible.builtin.dnf:
+        name: "{{ sshb_fail2ban_packages }}"
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: Write the steadyharden fail2ban jail
+      ansible.builtin.template:
+        src: jail.d-steadyharden.local.j2
+        dest: /etc/fail2ban/jail.d/steadyharden.local
+        owner: root
+        group: root
+        mode: "0644"
+      notify: restart fail2ban
+
+    - name: Enable and start the fail2ban service
+      ansible.builtin.systemd_service:
+        name: fail2ban.service
+        enabled: true
+        state: started
+
+    # The jail lands on disk before the service starts above, so a fresh
+    # install already runs it; later jail edits restart fail2ban through the
+    # handler at the end of the role. Under --check the jail may not exist
+    # yet (first run), so the rc check only hard-fails on real runs.
+    - name: Check that the fail2ban sshd jail is active
+      ansible.builtin.command: fail2ban-client status sshd
+      register: sshb_fail2ban_status
+      changed_when: false
+      check_mode: false
+      failed_when: (not ansible_check_mode) and sshb_fail2ban_status.rc != 0

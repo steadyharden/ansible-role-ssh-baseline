@@ -12,6 +12,8 @@ sshb_packages:
 sshb_fail2ban_packages:
   - fail2ban
   - fail2ban-systemd
+# fail2ban logging backend on EL (the fail2ban-systemd package provides it).
+sshb_fail2ban_backend: systemd
 # ASSUMPTION: same sshd paths as Debian/Ubuntu, needed by backup and the drop-in template on EL 9.
 sshb_sshd_config: /etc/ssh/sshd_config
 # sshd drop-in config directory for the 00-steadyharden.conf template.

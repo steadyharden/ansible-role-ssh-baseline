@@ -1,1 +1,19 @@
-// Managed by steadyharden.ssh_baseline. Placeholder; rendered by tasks/updates_debian.yml in task A6.
+// Managed by steadyharden.ssh_baseline v0.1.0. Do not edit; see README.
+// Unattended upgrades for steadyharden.ssh_baseline. The #clear directives
+// reset the origin lists: APT merges list-valued options across all files in
+// apt.conf.d, so without them origins from other packages would add up on top
+// of the security-only set below instead of being replaced by it.
+#clear Unattended-Upgrade::Origins-Pattern;
+#clear Unattended-Upgrade::Allowed-Origins;
+
+// ${distro_id} and ${distro_codename} expand per distro (Ubuntu:noble-security,
+// Debian:bookworm-security, ...).
+Unattended-Upgrade::Allowed-Origins {
+        "${distro_id}:${distro_codename}-security";
+{%- if not (sshb_auto_updates_security_only | bool) %}
+        "${distro_id}:${distro_codename}-updates";
+{%- endif %}
+};
+
+Unattended-Upgrade::Automatic-Reboot "{{ sshb_auto_reboot | bool | ternary('true', 'false') }}";
+Unattended-Upgrade::Automatic-Reboot-Time "{{ sshb_auto_reboot_time }}";

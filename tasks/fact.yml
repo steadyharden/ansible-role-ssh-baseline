@@ -1,4 +1,74 @@
 ---
-# Local fact /etc/ansible/facts.d/steadyharden_ssh.fact (role version, date,
-# settings hash). Stub for task A3; implemented in task A6. An include of a
-# comment-only file is a no-op, so tasks/main.yml already lists it.
+# Write /etc/ansible/facts.d/steadyharden_ssh.fact recording what this role
+# applied: the role version, the configuration date, and a hash of the
+# settings that shape the managed files.
+# ASSUMPTION (build-plan A6): the date is written only when the settings hash
+# changes. An unchanged configuration renders the identical file, so the
+# second run reports changed=0; a settings change stamps a new date. The
+# file is JSON (Ansible local facts are parsed as JSON), so the managed-by
+# marker travels in the managed_by key rather than a comment.
+
+- name: Build the settings structure hashed into the fact
+  ansible.builtin.set_fact:
+    sshb_fact_settings:
+      admin_users: "{{ sshb_admin_users }}"
+      port: "{{ sshb_port }}"
+      permit_root_login: "{{ sshb_permit_root_login }}"
+      password_authentication: "{{ sshb_password_authentication }}"
+      kbd_interactive_authentication: "{{ sshb_kbd_interactive_authentication }}"
+      max_auth_tries: "{{ sshb_max_auth_tries }}"
+      login_grace_time: "{{ sshb_login_grace_time }}"
+      client_alive_interval: "{{ sshb_client_alive_interval }}"
+      client_alive_count_max: "{{ sshb_client_alive_count_max }}"
+      allow_groups: "{{ sshb_allow_groups }}"
+      x11_forwarding: "{{ sshb_x11_forwarding }}"
+      allow_tcp_forwarding: "{{ sshb_allow_tcp_forwarding }}"
+      allow_agent_forwarding: "{{ sshb_allow_agent_forwarding }}"
+      crypto: "{{ sshb_crypto }}"
+      extra_options: "{{ sshb_extra_options }}"
+      socket_activation: "{{ sshb_socket_activation }}"
+      fail2ban_enabled: "{{ sshb_fail2ban_enabled }}"
+      fail2ban_bantime: "{{ sshb_fail2ban_bantime }}"
+      fail2ban_findtime: "{{ sshb_fail2ban_findtime }}"
+      fail2ban_maxretry: "{{ sshb_fail2ban_maxretry }}"
+      fail2ban_ignoreip: "{{ sshb_fail2ban_ignoreip }}"
+      auto_updates_enabled: "{{ sshb_auto_updates_enabled }}"
+      auto_updates_security_only: "{{ sshb_auto_updates_security_only }}"
+      auto_reboot: "{{ sshb_auto_reboot }}"
+      auto_reboot_time: "{{ sshb_auto_reboot_time }}"
+
+# to_json sorts keys, so the hash is stable across runs and hosts.
+- name: Hash the fact settings
+  ansible.builtin.set_fact:
+    sshb_fact_settings_hash: "{{ sshb_fact_settings | to_json | ansible.builtin.hash('sha256') }}"
+
+- name: Read the fact file written by an earlier run
+  ansible.builtin.slurp:
+    path: /etc/ansible/facts.d/steadyharden_ssh.fact
+  register: sshb_fact_existing
+  failed_when: false
+  check_mode: false
+
+- name: Parse the fact file written by an earlier run
+  ansible.builtin.set_fact:
+    sshb_fact_existing_data: >-
+      {{ (sshb_fact_existing.content | b64decode | from_json)
+         if sshb_fact_existing.content is defined else {} }}
+
+- name: Keep the configured date when the settings hash is unchanged
+  ansible.builtin.set_fact:
+    sshb_fact_date: "{{ sshb_fact_existing_data.configured_at | default(ansible_date_time.iso8601) }}"
+  when: sshb_fact_existing_data.settings_sha256 | default('') == sshb_fact_settings_hash
+
+- name: Stamp a fresh date when the settings changed
+  ansible.builtin.set_fact:
+    sshb_fact_date: "{{ ansible_date_time.iso8601 }}"
+  when: sshb_fact_existing_data.settings_sha256 | default('') != sshb_fact_settings_hash
+
+- name: Write the steadyharden_ssh local fact
+  ansible.builtin.template:
+    src: steadyharden_ssh.fact.j2
+    dest: /etc/ansible/facts.d/steadyharden_ssh.fact
+    owner: root
+    group: root
+    mode: "0644"

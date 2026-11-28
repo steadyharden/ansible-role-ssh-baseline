@@ -1,1 +1,11 @@
-# Managed by steadyharden.ssh_baseline. Placeholder; rendered by tasks/fail2ban.yml in task A6.
+# Managed by steadyharden.ssh_baseline v0.1.0. Do not edit; see README.
+# fail2ban jail for steadyharden.ssh_baseline. The systemd backend reads from
+# the journal, so no logpath is needed.
+[sshd]
+enabled = true
+backend = {{ sshb_fail2ban_backend }}
+port = {{ sshb_port }}
+ignoreip = {{ sshb_fail2ban_ignoreip | join(' ') }}
+bantime = {{ sshb_fail2ban_bantime }}
+findtime = {{ sshb_fail2ban_findtime }}
+maxretry = {{ sshb_fail2ban_maxretry }}

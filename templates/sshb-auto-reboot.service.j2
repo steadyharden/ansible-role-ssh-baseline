@@ -1,0 +1,10 @@
+# Managed by steadyharden.ssh_baseline v0.1.0. Do not edit; see README.
+# SteadyHarden auto-reboot: reboots the host when installed updates require
+# it (needs-restarting -r exits 1 when a reboot is needed, so the || branch
+# fires systemctl reboot only then). Runs from sshb-auto-reboot.timer.
+[Unit]
+Description=SteadyHarden reboot when updates require it
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'needs-restarting -r || systemctl reboot'

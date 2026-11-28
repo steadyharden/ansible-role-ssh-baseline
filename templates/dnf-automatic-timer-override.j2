@@ -1,0 +1,12 @@
+# Managed by steadyharden.ssh_baseline v0.1.0. Do not edit; see README.
+# Schedule for dnf-automatic: run daily well before the optional auto-reboot
+# window, so security updates land before the reboot check. The empty
+# OnCalendar first resets the list, because OnCalendar entries accumulate
+# across a unit and its drop-ins.
+# ASSUMPTION: 02:00 daily with a 30-minute randomized delay; the build plan
+# names the drop-in but not a concrete time.
+[Timer]
+OnCalendar=
+OnCalendar=*-*-* 02:00:00
+RandomizedDelaySec=30m
+Persistent=true

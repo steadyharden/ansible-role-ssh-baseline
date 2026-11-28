@@ -1,3 +1,82 @@
 ---
-# Security-only automatic updates on Rocky/Alma (dnf-automatic).
-# Stub for task A1; implemented in task A6.
+# Security-only automatic updates on Rocky/Alma (build-plan task A6):
+# dnf-automatic with upgrade_type = security and apply_updates = yes, run
+# daily from a timer drop-in whose OnCalendar resets the packaged schedule.
+# When sshb_auto_reboot is on, a second timer runs
+# 'needs-restarting -r || systemctl reboot' at sshb_auto_reboot_time, so a
+# host reboots for new kernels or libraries only when something needs it.
+
+- name: Configure dnf-automatic on the RedHat family
+  when: sshb_auto_updates_enabled | bool
+  block:
+    - name: Write the dnf-automatic configuration
+      ansible.builtin.template:
+        src: dnf-automatic-override.conf.j2
+        dest: /etc/dnf/automatic.conf
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Write the dnf-automatic timer drop-in
+      ansible.builtin.template:
+        src: dnf-automatic-timer-override.j2
+        dest: /etc/systemd/system/dnf-automatic.timer.d/steadyharden.conf
+        owner: root
+        group: root
+        mode: "0644"
+      register: sshb_dnf_timer_dropin
+
+    # A guarded reload (instead of the daemon-reload handler, which fires no
+    # earlier than the end-of-role flush, after the enable/start below) so
+    # the units see the drop-in in the same run. It fires only when a unit
+    # file changed, keeping unchanged runs at changed=0.
+    # noqa next line: no-handler -- the reload must run before the timer
+    # enable/start below; a handler would only fire at play end, after the
+    # timer already started with the old schedule.
+    - name: Reload systemd after a timer drop-in change  # noqa: no-handler
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: sshb_dnf_timer_dropin.changed
+
+    - name: Enable and start the dnf-automatic timer
+      ansible.builtin.systemd_service:
+        name: dnf-automatic.timer
+        enabled: true
+        state: started
+
+- name: Configure the automatic reboot on the RedHat family
+  when:
+    - sshb_auto_updates_enabled | bool
+    - sshb_auto_reboot | bool
+  block:
+    - name: Write the steadyharden auto-reboot service
+      ansible.builtin.template:
+        src: sshb-auto-reboot.service.j2
+        dest: /etc/systemd/system/sshb-auto-reboot.service
+        owner: root
+        group: root
+        mode: "0644"
+      register: sshb_auto_reboot_service
+
+    - name: Write the steadyharden auto-reboot timer
+      ansible.builtin.template:
+        src: sshb-auto-reboot.timer.j2
+        dest: /etc/systemd/system/sshb-auto-reboot.timer
+        owner: root
+        group: root
+        mode: "0644"
+      register: sshb_auto_reboot_timer
+
+    # noqa next line: no-handler -- the reload must run before the timer
+    # enable/start below; a handler would only fire at play end, after the
+    # timer already started with the old unit.
+    - name: Reload systemd after an auto-reboot unit change  # noqa: no-handler
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: sshb_auto_reboot_service.changed or sshb_auto_reboot_timer.changed
+
+    - name: Enable and start the steadyharden auto-reboot timer
+      ansible.builtin.systemd_service:
+        name: sshb-auto-reboot.timer
+        enabled: true
+        state: started

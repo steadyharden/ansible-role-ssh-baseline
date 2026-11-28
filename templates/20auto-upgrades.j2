@@ -1,1 +1,5 @@
-// Managed by steadyharden.ssh_baseline. Placeholder; rendered by tasks/updates_debian.yml in task A6.
+// Managed by steadyharden.ssh_baseline v0.1.0. Do not edit; see README.
+// APT periodic configuration for steadyharden.ssh_baseline: refresh package
+// lists and run unattended upgrades daily.
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";

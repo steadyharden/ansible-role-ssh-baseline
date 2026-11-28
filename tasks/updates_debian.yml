@@ -1,3 +1,28 @@
 ---
-# Security-only automatic updates on Debian/Ubuntu.
-# Stub for task A1; implemented in task A6.
+# Security-only automatic updates on Debian/Ubuntu (build-plan task A6):
+# daily package lists plus daily unattended upgrades, restricted to the
+# distro's security origins. The 52steadyharden file starts with #clear
+# directives because APT merges list-valued options across every file in
+# apt.conf.d; without the clear, origins picked up from other packages would
+# add to the security-only set instead of being replaced.
+# unattended-upgrades reads its configuration when the daily job runs, so no
+# service restart is needed after writing these files.
+
+- name: Configure unattended upgrades on Debian and Ubuntu
+  when: sshb_auto_updates_enabled | bool
+  block:
+    - name: Write the APT periodic configuration
+      ansible.builtin.template:
+        src: 20auto-upgrades.j2
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Write the steadyharden unattended-upgrades configuration
+      ansible.builtin.template:
+        src: 52steadyharden-unattended-upgrades.j2
+        dest: /etc/apt/apt.conf.d/52steadyharden-unattended-upgrades
+        owner: root
+        group: root
+        mode: "0644"

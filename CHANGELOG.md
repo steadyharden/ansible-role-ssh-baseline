@@ -43,6 +43,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sshd -t`, and restarts the per-distro service (`ssh`/`sshd`), refusing
   to restart into a configuration that fails validation. New handlers:
   `restart ssh`, `restart fail2ban`, and `daemon-reload`.
+- fail2ban, automatic updates, and local fact (task A6): new
+  `tasks/fail2ban.yml` writes `/etc/fail2ban/jail.d/steadyharden.local`
+  (new template, systemd journal backend) and enables the service,
+  installing `epel-release` and the fail2ban packages on the RedHat family;
+  `tasks/updates_debian.yml` writes `/etc/apt/apt.conf.d/20auto-upgrades`
+  and `52steadyharden-unattended-upgrades` (new templates) with `#clear`
+  directives so APT origin lists do not add up across files, security-only
+  origins, and `Automatic-Reboot`/`Automatic-Reboot-Time`;
+  `tasks/updates_redhat.yml` writes `/etc/dnf/automatic.conf` (new
+  template; security upgrades applied), a dnf-automatic timer drop-in, and,
+  when `sshb_auto_reboot` is on, an auto-reboot service and timer running
+  `needs-restarting -r || systemctl reboot` at `sshb_auto_reboot_time`;
+  `tasks/fact.yml` writes `/etc/ansible/facts.d/steadyharden_ssh.fact` with
+  the role version, a settings hash, and a date that changes only when the
+  settings hash does, keeping the fact idempotent. Every managed file
+  carries the "Managed by steadyharden.ssh_baseline" header (as a
+  `managed_by` key in the JSON fact). `tasks/main.yml` now ends with a
+  handler flush.
 
 ### Fixed
 

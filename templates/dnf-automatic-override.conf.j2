@@ -1,1 +1,19 @@
-# Managed by steadyharden.ssh_baseline. Placeholder; rendered by tasks/updates_redhat.yml in task A6.
+# Managed by steadyharden.ssh_baseline v0.1.0. Do not edit; see README.
+# dnf-automatic configuration for steadyharden.ssh_baseline: apply security
+# updates automatically (all updates when sshb_auto_updates_security_only is
+# false). The remaining sections keep the distro defaults.
+
+[commands]
+upgrade_type = {{ sshb_auto_updates_security_only | bool | ternary('security', 'default') }}
+apply_updates = yes
+
+[emitters]
+emit_via = stdio
+
+[email]
+email_from = root@localhost
+email_to = root
+email_host = localhost
+
+[command]
+command = /bin/true

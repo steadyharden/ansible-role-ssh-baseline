@@ -1,0 +1,13 @@
+# Managed by steadyharden.ssh_baseline v0.1.0. Do not edit; see README.
+# SteadyHarden auto-reboot timer: runs sshb-auto-reboot.service daily at
+# sshb_auto_reboot_time (the per-host minute spreads reboots across the
+# fleet). Persistent catches a missed run after downtime.
+[Unit]
+Description=SteadyHarden daily auto-reboot check
+
+[Timer]
+OnCalendar=*-*-* {{ sshb_auto_reboot_time }}:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

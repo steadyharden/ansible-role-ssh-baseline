@@ -3,8 +3,6 @@
 # Order: refuse unsafe targets, back up, then change. The dead man's switch
 # (armed in socket.yml before a socket switch, or in apply.yml before the sshd
 # restart) proves a fresh login works before the role reports success.
-# Includes whose files are still stubs (fail2ban, updates_*, fact) are no-ops
-# until their tasks land.
 
 - name: Assert the target is supported and variables are sane
   ansible.builtin.include_tasks: assert.yml
@@ -54,3 +52,9 @@
 
 - name: Write the steadyharden_ssh local fact
   ansible.builtin.include_tasks: fact.yml
+
+# Run handlers notified by the fail2ban and updates tasks (restart fail2ban,
+# daemon-reload) before the play moves on. apply.yml already flushed the ssh
+# restart behind the dead man's switch; a flush here is a no-op then.
+- name: Flush role handlers
+  ansible.builtin.meta: flush_handlers
