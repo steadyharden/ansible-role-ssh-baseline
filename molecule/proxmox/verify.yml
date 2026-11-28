@@ -9,6 +9,9 @@
     sshb_verify_ssh_opts: >-
       -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
       -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
+    # sshb_port is a role default and is not visible outside the role; the
+    # scenario never overrides it, so mirror the default here.
+    sshb_verify_port: 22
   tasks:
     - name: Fresh SSH login over the network works
       ansible.builtin.command: >-
@@ -51,7 +54,7 @@
           - sshb_verify_sshd_config.stdout is search("(?m)^permitrootlogin no$")
 
     - name: List the processes listening on the SSH port (Ubuntu only)
-      ansible.builtin.command: "ss -ltnpH '( sport = :{{ sshb_port }} )'"
+      ansible.builtin.command: "ss -ltnpH '( sport = :{{ sshb_verify_port }} )'"
       register: sshb_verify_listeners
       changed_when: false
       become: true
