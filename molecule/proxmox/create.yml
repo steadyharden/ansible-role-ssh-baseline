@@ -140,6 +140,20 @@
       loop_control:
         label: "molecule-{{ item.name }} ({{ item.address }})"
 
+    - name: Wait for cloud-init to finish on the VM
+      # The SSH banner comes up before cloud-init completes; converging
+      # earlier races its apt update and can hit an empty package cache
+      # ("No package matching ... is available").
+      ansible.builtin.command: >-
+        ssh -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
+        -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
+        -i {{ sshb_ssh_dir }}/molecule_pve molecule@{{ item.address }}
+        "cloud-init status --wait"
+      changed_when: false
+      loop: "{{ sshb_platforms }}"
+      loop_control:
+        label: "molecule-{{ item.name }} ({{ item.address }})"
+
     - name: Build the Molecule instance config
       ansible.builtin.set_fact:
         sshb_instances: >-
