@@ -1,0 +1,85 @@
+---
+# GitHub Actions CI for steadyharden.ssh_baseline (build-plan task A11).
+# Lint, the 5-image Molecule Docker matrix, and a Galaxy release on v* tags.
+# DOCKER_HOST is intentionally not set: jobs use the runner's local Docker
+# socket. No Proxmox jobs and no self-hosted runner on this public repo.
+name: CI
+
+# Quoted so yamllint's truthy rule does not flag the YAML 1.1 boolean key.
+"on":
+  push:
+  pull_request:
+  schedule:
+    # ASSUMPTION: the spec says only "weekly"; run Monday 03:41 UTC.
+    - cron: "41 3 * * 1"
+
+# ASSUMPTION (named in the A11 spec): least-privilege default for all jobs.
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          # ASSUMPTION: matches the Python version of the local lint venv.
+          python-version: "3.13"
+
+      - name: Install lint tools
+        run: pip install ansible-core ansible-lint yamllint
+
+      - name: Run yamllint
+        run: yamllint .
+
+      - name: Run ansible-lint
+        run: ansible-lint
+
+  molecule:
+    runs-on: ubuntu-latest
+    strategy:
+      # ASSUMPTION: let all 5 distros finish even when one fails, so a
+      # failure report shows the full distro picture.
+      fail-fast: false
+      matrix:
+        distro: [ubuntu2404, ubuntu2604, debian12, debian13, rockylinux9]
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Molecule
+        run: pip install ansible-core molecule "molecule-plugins[docker]" docker
+
+      - name: Run Molecule tests
+        env:
+          MOLECULE_DISTRO: ${{ matrix.distro }}
+        run: molecule test
+
+  release:
+    # ASSUMPTION: only release after lint and the full matrix are green.
+    needs: [lint, molecule]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install ansible-core
+        run: pip install ansible-core
+
+      - name: Import the role into Ansible Galaxy
+        run: ansible-galaxy role import --api-key "${{ secrets.GALAXY_API_KEY }}" steadyharden ansible-role-ssh-baseline
