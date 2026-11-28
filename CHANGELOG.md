@@ -21,3 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   idempotent timestamped backup of the sshd configuration with a `LATEST`
   pointer under `sshb_backup_root`.
 - New default `sshb_backup_root` (`/var/backups/steadyharden/ssh`).
+- Socket activation handling and sshd drop-in (task A4):
+  `tasks/socket.yml` switches Ubuntu 24.04+ from `ssh.socket` activation to
+  `ssh.service` (disable and stop the socket, remove leftover socket drop-ins
+  and links, enable and start the service, wait for the port, one retry on
+  "Address already in use") before any sshd config change, only when
+  `sshb_socket_activation: disable`. `tasks/sshd.yml` templates
+  `/etc/ssh/sshd_config.d/00-steadyharden.conf`, validates the full
+  configuration with `sshd -t` in a block/rescue, and restores the `LATEST`
+  backup on failure. New template `00-steadyharden.conf.j2` renders the role
+  settings, `sshb_extra_options` as `Key value` lines, and explicit
+  cipher/MAC lists for `sshb_crypto: modern` on Debian/Ubuntu only (never on
+  the RedHat family).

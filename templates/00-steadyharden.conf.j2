@@ -1,1 +1,30 @@
-# Managed by steadyharden.ssh_baseline. Placeholder; rendered by tasks/sshd.yml in task A4.
+# Managed by steadyharden.ssh_baseline v0.1.0. Do not edit; see README.
+# sshd drop-in for steadyharden.ssh_baseline. OpenSSH keeps the first value it
+# reads, so the 00- prefix wins over later drop-ins such as 50-cloud-init.conf.
+Port {{ sshb_port }}
+PermitRootLogin {{ sshb_permit_root_login }}
+PasswordAuthentication {{ sshb_password_authentication | bool | ternary('yes', 'no') }}
+KbdInteractiveAuthentication {{ sshb_kbd_interactive_authentication | bool | ternary('yes', 'no') }}
+MaxAuthTries {{ sshb_max_auth_tries }}
+LoginGraceTime {{ sshb_login_grace_time }}
+ClientAliveInterval {{ sshb_client_alive_interval }}
+ClientAliveCountMax {{ sshb_client_alive_count_max }}
+X11Forwarding {{ sshb_x11_forwarding | bool | ternary('yes', 'no') }}
+AllowTcpForwarding {{ sshb_allow_tcp_forwarding }}
+AllowAgentForwarding {{ sshb_allow_agent_forwarding | bool | ternary('yes', 'no') }}
+{%- if sshb_allow_groups | length > 0 %}
+AllowGroups {{ sshb_allow_groups | join(' ') }}
+{%- endif %}
+{%- if sshb_crypto == 'modern' and ansible_os_family == 'Debian' %}
+# sshb_crypto = modern: explicit algorithm lists, Debian/Ubuntu only. On the
+# RedHat family crypto-policies owns Ciphers/MACs and this role never writes
+# them. KexAlgorithms are left to the distro as well.
+# ASSUMPTION: the lists below follow the commonly used "modern" set (AEAD
+# ciphers plus EtM MACs, with CTR as fallback); verify against the OpenSSH
+# versions shipped on Ubuntu 24.04/26.04 and Debian 12/13.
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
+MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com
+{%- endif %}
+{%- for key, value in sshb_extra_options.items() %}
+{{ key }} {{ value }}
+{%- endfor %}

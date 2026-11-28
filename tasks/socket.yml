@@ -1,3 +1,107 @@
 ---
-# ssh.socket handling (disable socket activation before config changes).
-# Stub for task A1; implemented in task A4.
+# Switch Ubuntu 24.04+ from ssh.socket activation to a plain ssh.service
+# BEFORE any sshd config change, so a bad config can never leave the host
+# without a working SSH listener.
+#
+# Sources for the leftover paths below (the owner still needs to verify both;
+# every unverified path is marked ASSUMPTION):
+#   - Ubuntu Server documentation, "OpenSSH server" (socket activation notes
+#     for Ubuntu 24.04+, including 'systemctl edit ssh.socket' for port
+#     changes).
+#   - dev-sec/ansible-collection-hardening issues #854 and #941 (leftover
+#     socket drop-ins and links keep port 22 bound or pull ssh.socket back
+#     in when ssh.service starts).
+#
+# Runs only when preflight found ssh.socket enabled AND
+# sshb_socket_activation == 'disable'. On Debian/Rocky/Alma ssh.socket is not
+# enabled, so this whole block is skipped there. Established SSH sessions
+# survive the switch: stopping ssh.socket only removes the listener.
+
+- name: Switch from ssh.socket activation to the ssh service
+  when:
+    - sshb_ssh_socket_enabled | bool
+    - sshb_socket_activation == "disable"
+  block:
+    - name: Reload systemd before touching the ssh units
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    - name: Disable and stop ssh.socket
+      ansible.builtin.systemd_service:
+        name: "{{ sshb_service }}.socket"
+        enabled: false
+        state: stopped
+
+    # ASSUMPTION: Ubuntu's documented way to override socket settings (for
+    # example the SSH port) is a drop-in under ssh.socket.d (created with
+    # 'systemctl edit ssh.socket'); a leftover ListenStream there would fight
+    # the service. Verify against the Ubuntu doc named above.
+    # ASSUMPTION: the ssh.service.requires/ssh.socket link from issue #941
+    # lives under /etc/systemd/system/. Verify against the issue.
+    - name: Remove leftover ssh.socket drop-ins and links
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/{{ sshb_service }}.socket.d
+        - /etc/systemd/system/{{ sshb_service }}.service.requires/{{ sshb_service }}.socket
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Reload systemd after removing the leftovers
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    - name: Enable and start the ssh service
+      ansible.builtin.systemd_service:
+        name: "{{ sshb_service }}.service"
+        enabled: true
+        state: started
+      register: sshb_service_start
+      failed_when: false
+
+    - name: Read the ssh service log after a failed start
+      ansible.builtin.command: "journalctl -u {{ sshb_service }}.service -n 50 --no-pager"
+      register: sshb_service_start_log
+      changed_when: false
+      check_mode: false
+      failed_when: false
+      when: sshb_service_start.failed
+
+    # A leftover listener (normally ssh.socket itself) holds the port, so the
+    # service start failed with "Address already in use": stop it and retry
+    # the start exactly once.
+    - name: Stop the leftover listener and retry the service start once
+      when:
+        - sshb_service_start.failed
+        - "'Address already in use' in (sshb_service_start_log.stdout | default(''))"
+      block:
+        - name: Stop and disable ssh.socket again
+          ansible.builtin.systemd_service:
+            name: "{{ sshb_service }}.socket"
+            enabled: false
+            state: stopped
+
+        - name: Start the ssh service again
+          ansible.builtin.systemd_service:
+            name: "{{ sshb_service }}.service"
+            enabled: true
+            state: started
+
+    - name: Fail when the ssh service did not start for another reason
+      ansible.builtin.fail:
+        msg: >-
+          {{ sshb_service }}.service did not start after switching away from
+          socket activation. Last log lines:
+          {{ sshb_service_start_log.stdout | default('no journal output') }}
+      when:
+        - sshb_service_start.failed
+        - "'Address already in use' not in (sshb_service_start_log.stdout | default(''))"
+
+    - name: Wait for the SSH port to accept connections
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ sshb_port }}"
+        delay: 2
+        timeout: 30
+        state: started
