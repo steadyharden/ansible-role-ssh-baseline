@@ -64,6 +64,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Ensure `/etc/ansible/facts.d` exists before writing the
+  `steadyharden_ssh` local fact (task A7): package-managed Ansible creates
+  it, but a minimal host (for example a fresh container) may not have it,
+  and the fact write failed there with "Destination directory
+  /etc/ansible/facts.d does not exist".
+
 - Arm the dead man's switch before the socket switch (task A5-fix): the
   rollback timer is now armed in `tasks/socket.yml` before
   `ssh.socket` is stopped, and the socket files it removes (socket drop-ins

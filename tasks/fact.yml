@@ -65,6 +65,16 @@
     sshb_fact_date: "{{ ansible_date_time.iso8601 }}"
   when: sshb_fact_existing_data.settings_sha256 | default('') != sshb_fact_settings_hash
 
+- name: Ensure the local facts directory exists
+  # Package-managed Ansible creates /etc/ansible/facts.d, but a minimal host
+  # (for example a fresh container) may not have it.
+  ansible.builtin.file:
+    path: /etc/ansible/facts.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
 - name: Write the steadyharden_ssh local fact
   ansible.builtin.template:
     src: steadyharden_ssh.fact.j2
