@@ -19,7 +19,9 @@ platforms:
   #   rockylinux10 -> geerlingguy/docker-rockylinux10-ansible:latest
   # There is no geerlingguy AlmaLinux 10 image; AlmaLinux 10 runs in the
   # almalinux10 scenario (molecule test -s almalinux10) on the official
-  # almalinux:10 image instead.
+  # almalinux:10 image instead. Amazon Linux 2023 likewise runs in the
+  # amazonlinux2023 scenario (molecule test -s amazonlinux2023) on a local
+  # build from the official amazonlinux:2023 image.
   # ASSUMPTION: upstream publishes only the `latest` tag (checked 2026-11-27),
   # so there is no versioned pin to use.
   - name: instance

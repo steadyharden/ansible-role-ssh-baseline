@@ -1,0 +1,7 @@
+# Local test image for the amazonlinux2023 scenario (never pushed anywhere).
+# The official amazonlinux:2023 base image ships neither systemd nor sudo:
+# systemd is needed as the container's init (the shared playbooks manage
+# services), and sudo is needed by the shared playbooks' become: true (the
+# geerlingguy test images ship both). The amazonlinux repo carries both.
+FROM amazonlinux:2023
+RUN dnf install -y systemd sudo && dnf clean all
