@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Ubuntu socket switch race: the socket-triggered `ssh.service` keeps the
+  listener file descriptors it inherited from systemd, and a later
+  `restart` can lose track of that sshd ("Found left-over process …
+  remains running after unit stopped"); the old listener then holds port
+  22 and the new sshd dies with "Address already in use", failing the
+  converge and leaving the host without a clean SSH service. `socket.yml`
+  now restarts `ssh.service` standalone immediately after the socket stop
+  (behind the already-armed rollback timer), and when the stop phase did
+  not reap the socket-triggered sshd, the leftover listener is killed by
+  pid (session processes do not hold the listening socket) and the start
+  is retried once. Captured in the journal on Ubuntu 24.04 (task A9);
+  no safeguard was weakened.
 - `sshb_extra_options` rendered a broken drop-in: the Jinja for-loop tag
   stripped the newline after `AllowAgentForwarding`, so the first extra
   option was concatenated onto it (for example `AllowAgentForwarding

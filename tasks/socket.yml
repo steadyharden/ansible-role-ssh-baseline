@@ -156,15 +156,24 @@
       ansible.builtin.systemd_service:
         daemon_reload: true
 
-    - name: Enable and start the ssh service
+    # The socket-triggered ssh.service instance keeps running with the
+    # listener file descriptors inherited from systemd, so a plain "start"
+    # is a no-op and the unit stays in that state. A later "restart" can
+    # then lose track of the socket-triggered sshd (journal: "Found
+    # left-over process ... remains running after unit stopped"): the old
+    # sshd keeps the port and the new one dies with "Address already in
+    # use" (captured on Ubuntu 24.04, task A9). Restart here, right after
+    # the socket stop and behind the armed timer, so the unit is a clean
+    # standalone service before any config change.
+    - name: Enable and restart the ssh service standalone
       ansible.builtin.systemd_service:
         name: "{{ sshb_service }}.service"
         enabled: true
-        state: started
+        state: restarted
       register: sshb_service_start
       failed_when: false
 
-    - name: Read the ssh service log after a failed start
+    - name: Read the ssh service log after a failed restart
       ansible.builtin.command: "journalctl -u {{ sshb_service }}.service -n 50 --no-pager"
       register: sshb_service_start_log
       changed_when: false
@@ -172,19 +181,28 @@
       failed_when: false
       when: sshb_service_start.failed
 
-    # A leftover listener (normally ssh.socket itself) holds the port, so the
-    # service start failed with "Address already in use": stop it and retry
-    # the start exactly once.
-    - name: Stop the leftover listener and retry the service start once
+    # When systemd's stop did not reap the socket-triggered sshd, the old
+    # listener holds the port and the restart failed with "Address already
+    # in use": kill the leftover sshd listener by pid (session processes do
+    # not hold the listening socket, so they are untouched) and start the
+    # service again exactly once.
+    - name: Kill the leftover listener and retry the service start once
       when:
         - sshb_service_start.failed
         - "'Address already in use' in (sshb_service_start_log.stdout | default(''))"
       block:
-        - name: Stop and disable ssh.socket again
-          ansible.builtin.systemd_service:
-            name: "{{ sshb_service }}.socket"
-            enabled: false
-            state: stopped
+        - name: Find the leftover sshd listeners on the SSH port
+          ansible.builtin.command: "ss -ltnpH '( sport = :{{ sshb_port }} )'"
+          register: sshb_leftover_listeners
+          changed_when: false
+          check_mode: false
+
+        - name: Kill the leftover sshd listeners holding the SSH port
+          ansible.builtin.command: "kill {{ item }}"
+          changed_when: true
+          loop: "{{ sshb_leftover_listeners.stdout | regex_findall('\\(\"sshd\",pid=(\\d+)') }}"
+          loop_control:
+            label: "pid {{ item }}"
 
         - name: Start the ssh service again
           ansible.builtin.systemd_service:
