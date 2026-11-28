@@ -143,16 +143,18 @@
 
     - name: Wait for cloud-init to finish on the VM
       # The SSH banner comes up before cloud-init completes; converging
-      # earlier races its apt update and can hit an empty package cache
+      # earlier races its apt/dnf update and can hit an empty package cache
       # ("No package matching ... is available"). --wait blocks until first
-      # boot completes, but this cloud-init version exits non-zero even when
-      # the final status prints "done", so the printed status is checked
-      # instead of the return code.
+      # boot completes, but needs sudo: on the EL images
+      # /run/cloud-init/cloud.cfg is root-readable only, and the
+      # unprivileged wait hangs forever. Some cloud-init versions also exit
+      # non-zero even when the final status prints "done", so the printed
+      # status is checked instead of the return code.
       ansible.builtin.command: >-
         ssh -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
         -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
         -i {{ sshb_ssh_dir }}/molecule_pve molecule@{{ item.address }}
-        "cloud-init status --wait"
+        "sudo cloud-init status --wait"
       register: sshb_cloud_init_wait
       changed_when: false
       failed_when: "sshb_cloud_init_wait.stdout is not search('status: (degraded )?done')"
