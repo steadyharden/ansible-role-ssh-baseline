@@ -1,3 +1,18 @@
 ---
-# RedHat-family variables for steadyharden.ssh_baseline.
-# Stub for task A1; real values land in task A2.
+# RedHat-family (Rocky/Alma 9) variables for steadyharden.ssh_baseline.
+# ASSUMPTION: the A2 spec names the values but not the variable names; they follow the sshb_ prefix convention.
+
+# sshd service name on EL.
+sshb_service: sshd
+# Packages installed by the role.
+sshb_packages:
+  - openssh-server
+  - dnf-automatic
+# ASSUMPTION: fail2ban and its systemd backend ship in EPEL on EL 9, so they are kept as a separate list.
+sshb_fail2ban_packages:
+  - fail2ban
+  - fail2ban-systemd
+# ASSUMPTION: same sshd paths as Debian/Ubuntu, needed by backup and the drop-in template on EL 9.
+sshb_sshd_config: /etc/ssh/sshd_config
+# sshd drop-in config directory for the 00-steadyharden.conf template.
+sshb_sshd_config_d: /etc/ssh/sshd_config.d

@@ -1,3 +1,18 @@
 ---
 # Debian/Ubuntu-specific variables for steadyharden.ssh_baseline.
-# Stub for task A1; real values land in task A2.
+# ASSUMPTION: the A2 spec names the values but not the variable names; they follow the sshb_ prefix convention.
+
+# sshd service name on Debian/Ubuntu.
+sshb_service: ssh
+# Packages installed by the role.
+sshb_packages:
+  - openssh-server
+  - fail2ban
+  - python3-systemd
+  - unattended-upgrades
+# fail2ban logging backend on Debian/Ubuntu.
+sshb_fail2ban_backend: systemd
+# Main sshd config file, backed up before any change.
+sshb_sshd_config: /etc/ssh/sshd_config
+# sshd drop-in config directory for the 00-steadyharden.conf template.
+sshb_sshd_config_d: /etc/ssh/sshd_config.d

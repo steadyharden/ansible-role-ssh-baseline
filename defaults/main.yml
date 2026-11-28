@@ -1,3 +1,56 @@
 ---
 # Role defaults for steadyharden.ssh_baseline.
-# Stub for task A1; the full variable set with safe defaults lands in task A2.
+# Every value here is safe for a generic server; opt-in items are off by default.
+
+# Admin users that must already exist with an SSH key; required, must be non-empty.
+sshb_admin_users: []
+# TCP port sshd listens on.
+sshb_port: 22
+# Permit root login: "no", "prohibit-password", or "yes".
+sshb_permit_root_login: "no"
+# Allow password authentication.
+sshb_password_authentication: false
+# Allow keyboard-interactive (PAM) authentication.
+sshb_kbd_interactive_authentication: false
+# Maximum authentication attempts per connection.
+sshb_max_auth_tries: 4
+# Seconds a client gets to complete authentication.
+sshb_login_grace_time: 30
+# Seconds between keepalive messages; 0 disables them.
+sshb_client_alive_interval: 300
+# Unanswered keepalives before the client connection is dropped.
+sshb_client_alive_count_max: 2
+# Groups allowed to log in via SSH; empty means no AllowGroups restriction.
+sshb_allow_groups: []
+# Allow X11 forwarding.
+sshb_x11_forwarding: false
+# Allow TCP forwarding: "no", "local", "remote", or "yes".
+sshb_allow_tcp_forwarding: "no"
+# Allow SSH agent forwarding.
+sshb_allow_agent_forwarding: false
+# Crypto policy: "distro" (leave to the distro/crypto-policies) or "modern" (explicit lists, Ubuntu/Debian only).
+sshb_crypto: "distro"
+# Extra sshd config options rendered as "Key value" lines.
+sshb_extra_options: {}
+# Ubuntu 24.04+ ssh.socket handling: "disable" (switch to ssh.service) or "keep".
+sshb_socket_activation: "disable"
+# Seconds before the armed rollback fires if no fresh login succeeds.
+sshb_rollback_seconds: 180
+# Install and enable fail2ban with an sshd jail.
+sshb_fail2ban_enabled: true
+# Ban duration for offenders.
+sshb_fail2ban_bantime: "1h"
+# Window in which failures count toward a ban.
+sshb_fail2ban_findtime: "10m"
+# Failures within findtime that trigger a ban.
+sshb_fail2ban_maxretry: 5
+# IP addresses and CIDR ranges that are never banned.
+sshb_fail2ban_ignoreip: ["127.0.0.1/8", "::1"]
+# Install and enable automatic updates.
+sshb_auto_updates_enabled: true
+# Limit automatic updates to security patches only.
+sshb_auto_updates_security_only: true
+# Reboot automatically when updates require it.
+sshb_auto_reboot: false
+# Daily auto-reboot time; the minute is spread deterministically per host.
+sshb_auto_reboot_time: "03:{{ '%02d' | format((inventory_hostname | hash('md5'))[:4] | int(base=16) % 60) }}"

@@ -1,6 +1,12 @@
 ---
+# Example playbook applying the SteadyHarden SSH baseline.
+# Run it with --check --diff first, and keep a second SSH session open.
+
 - name: Apply the SteadyHarden SSH baseline
   hosts: all
   become: true
   roles:
     - role: steadyharden.ssh_baseline
+      vars:
+        # Each admin user must already exist and have an SSH key.
+        sshb_admin_users: [deploy]
