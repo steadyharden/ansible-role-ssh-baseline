@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `sshb_auto_reboot` on the RedHat family now installs the package that
+  provides `needs-restarting`, which none of the supported images ship by
+  default: `yum-utils` on Rocky/Alma 9 and 10, `dnf-utils` on Amazon Linux
+  2023 (both from the distro's stock repos; verified with `dnf provides` on
+  the rockylinux9, rockylinux10, almalinux10, and amazonlinux:2023 images).
+  The install runs only when the opt-in is on, so the default path still adds
+  no package. Molecule verifies the provider stays absent on the default
+  converge and is present (with the auto-reboot timer enabled) after a
+  converge with `sshb_auto_reboot: true` on the RedHat family.
+
 ### Added
 
 - Amazon Linux 2023 support: the OS assert accepts `Amazon` with major

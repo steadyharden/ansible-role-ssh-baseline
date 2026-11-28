@@ -68,6 +68,54 @@
               - sshb_dnf_automatic.content | b64decode is search("(?m)^upgrade_type\s*=\s*security")
               - sshb_dnf_automatic.content | b64decode is search("(?m)^apply_updates\s*=\s*yes")
 
+        - name: Check for needs-restarting with the default auto-reboot off
+          ansible.builtin.stat:
+            path: /usr/bin/needs-restarting
+          register: sshb_needs_restarting_default
+
+        - name: Assert the default path installs no needs-restarting provider
+          # The provider package (yum-utils/dnf-utils) is opt-in via
+          # sshb_auto_reboot; the default converge must stay free of it.
+          ansible.builtin.assert:
+            that:
+              - not sshb_needs_restarting_default.stat.exists
+
+    - name: Exercise the opt-in auto-reboot on the RedHat family
+      # Proves the fix: with sshb_auto_reboot on, the role installs the
+      # package providing needs-restarting and enables the timer. The
+      # idempotence step already covered the default (off) path, and the
+      # block above asserted the provider stayed absent there.
+      when: ansible_facts['os_family'] == "RedHat"
+      block:
+        - name: Apply the role with auto-reboot enabled
+          ansible.builtin.include_role:
+            name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+          vars:
+            sshb_auto_reboot: true
+
+        - name: Check for needs-restarting with auto-reboot on
+          ansible.builtin.stat:
+            path: /usr/bin/needs-restarting
+          register: sshb_needs_restarting_enabled
+
+        - name: Assert the needs-restarting provider is installed
+          ansible.builtin.assert:
+            that:
+              - sshb_needs_restarting_enabled.stat.exists
+
+        - name: Check the auto-reboot timer enablement symlink
+          # The systemd_service enable above creates this wants symlink
+          # (the timer's [Install] is WantedBy=timers.target); statting it
+          # keeps the check read-only (no systemctl call).
+          ansible.builtin.stat:
+            path: /etc/systemd/system/timers.target.wants/sshb-auto-reboot.timer
+          register: sshb_auto_reboot_timer_wants
+
+        - name: Assert the auto-reboot timer is enabled
+          ansible.builtin.assert:
+            that:
+              - sshb_auto_reboot_timer_wants.stat.exists
+
     - name: Assert the sshd drop-in is in place
       ansible.builtin.stat:
         path: /etc/ssh/sshd_config.d/00-steadyharden.conf

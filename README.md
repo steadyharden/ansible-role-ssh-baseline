@@ -140,7 +140,7 @@ a generic server; anything that could disrupt workloads is off by default.
 | `sshb_fail2ban_ignoreip` | `["127.0.0.1/8", "::1"]` | IP addresses and CIDR ranges that are never banned. |
 | `sshb_auto_updates_enabled` | `true` | Install and enable automatic updates. |
 | `sshb_auto_updates_security_only` | `true` | Limit automatic updates to security patches only. |
-| `sshb_auto_reboot` | `false` | Reboot automatically when updates require it. |
+| `sshb_auto_reboot` | `false` | Reboot automatically when updates require it. On the RedHat family this installs the `needs-restarting` provider (`yum-utils`, or `dnf-utils` on Amazon Linux 2023) from the distro's stock repos; installed only when this is on. |
 | `sshb_auto_reboot_time` | `03:{{ ... }}` (minute spread per host) | Daily auto-reboot time; the minute is spread deterministically per host. |
 | `sshb_backup_root` | `/var/backups/steadyharden/ssh` | Directory holding the timestamped sshd config backups and the `LATEST` pointer file. |
 

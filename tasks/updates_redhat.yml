@@ -60,6 +60,25 @@
     - sshb_auto_updates_enabled | bool
     - sshb_auto_reboot | bool
   block:
+    # The service below calls needs-restarting, which no supported image
+    # ships by default. It comes from yum-utils on EL 9 and EL 10 and from
+    # dnf-utils on Amazon Linux 2023 (verified with dnf provides on the
+    # rockylinux9, rockylinux10, almalinux10, and amazonlinux:2023 images);
+    # both packages live in the distro's stock repos, so installing them
+    # needs no third-party repo. Installed only in this opt-in block, the
+    # default path adds no package.
+    - name: Install the needs-restarting provider on EL
+      ansible.builtin.dnf:
+        name: yum-utils
+        state: present
+      when: ansible_facts['distribution'] != "Amazon"
+
+    - name: Install the needs-restarting provider on Amazon Linux
+      ansible.builtin.dnf:
+        name: dnf-utils
+        state: present
+      when: ansible_facts['distribution'] == "Amazon"
+
     - name: Write the steadyharden auto-reboot service
       ansible.builtin.template:
         src: sshb-auto-reboot.service.j2
