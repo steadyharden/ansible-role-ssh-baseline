@@ -78,6 +78,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Create `/etc/systemd/system/dnf-automatic.timer.d` before writing the
+  dnf-automatic timer drop-in (task A8): EL 9 ships no packaged drop-in
+  there and the template module does not create parent directories, so the
+  RedHat updates path failed on a fresh Rocky 9 with "Destination directory
+  /etc/systemd/system/dnf-automatic.timer.d does not exist". The rockylinux9
+  matrix run now converges with idempotence changed=0.
+
 - Ensure `/etc/ansible/facts.d` exists before writing the
   `steadyharden_ssh` local fact (task A7): package-managed Ansible creates
   it, but a minimal host (for example a fresh container) may not have it,

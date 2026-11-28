@@ -17,6 +17,16 @@
         group: root
         mode: "0644"
 
+    # The template module does not create parent directories, and EL 9 ships
+    # no packaged drop-in under /etc/systemd/system/dnf-automatic.timer.d/.
+    - name: Create the dnf-automatic timer drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/system/dnf-automatic.timer.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
     - name: Write the dnf-automatic timer drop-in
       ansible.builtin.template:
         src: dnf-automatic-timer-override.j2
