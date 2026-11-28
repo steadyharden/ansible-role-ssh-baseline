@@ -54,3 +54,5 @@ sshb_auto_updates_security_only: true
 sshb_auto_reboot: false
 # Daily auto-reboot time; the minute is spread deterministically per host.
 sshb_auto_reboot_time: "03:{{ '%02d' | format((inventory_hostname | hash('md5'))[:4] | int(base=16) % 60) }}"
+# Directory holding the timestamped sshd config backups and the LATEST pointer file.
+sshb_backup_root: /var/backups/steadyharden/ssh

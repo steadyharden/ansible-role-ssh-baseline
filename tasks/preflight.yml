@@ -1,3 +1,106 @@
 ---
-# Preflight checks (admin users, keys, sshd -t) for steadyharden.ssh_baseline.
-# Stub for task A1; implemented in task A3.
+# Preflight checks for steadyharden.ssh_baseline.
+# The role refuses to continue unless every admin user can log in with a key,
+# so a config change can never lock the last admin out.
+
+- name: Look up each admin user in the passwd database
+  ansible.builtin.command: "getent passwd {{ item }}"
+  register: sshb_admin_passwd
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  loop: "{{ sshb_admin_users }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Assert every admin user exists
+  ansible.builtin.assert:
+    that:
+      - item.rc == 0
+    fail_msg: "Admin user {{ item.item }} does not exist. Create the user and add an SSH key first."
+    success_msg: "Admin user {{ item.item }} exists."
+  loop: "{{ sshb_admin_passwd.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Check each admin user's authorized_keys file
+  ansible.builtin.stat:
+    path: "{{ item.stdout.split(':')[5] }}/.ssh/authorized_keys"
+  register: sshb_admin_keys
+  loop: "{{ sshb_admin_passwd.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Assert every admin user has a non-empty authorized_keys file
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - item.stat.size | int > 0
+    fail_msg: "Add a key for {{ item.item.item }} first."
+    success_msg: "{{ item.item.item }} has a non-empty authorized_keys file."
+  loop: "{{ sshb_admin_keys.results }}"
+  loop_control:
+    label: "{{ item.item.item }}"
+
+- name: Look up the groups of each admin user
+  ansible.builtin.command: "id -Gn {{ item }}"
+  register: sshb_admin_groups
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  loop: "{{ sshb_admin_users }}"
+  loop_control:
+    label: "{{ item }}"
+  when: sshb_allow_groups | length > 0
+
+- name: Assert every admin user is in an allowed group
+  ansible.builtin.assert:
+    that:
+      - item.stdout.split() | intersect(sshb_allow_groups) | length > 0
+    fail_msg: >-
+      {{ item.item }} is not in any group from sshb_allow_groups
+      ({{ sshb_allow_groups | join(', ') }}). Add the user to one of those groups first.
+    success_msg: "{{ item.item }} is in an allowed group."
+  loop: "{{ sshb_admin_groups.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: sshb_allow_groups | length > 0
+
+- name: Validate the current sshd configuration
+  ansible.builtin.command: sshd -t
+  register: sshb_sshd_t
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Assert the current sshd configuration is valid
+  ansible.builtin.assert:
+    that:
+      - sshb_sshd_t.rc == 0
+    fail_msg: >-
+      The current sshd configuration does not pass 'sshd -t'.
+      Fix sshd (or install openssh-server) before running this role. Details:
+      {{ sshb_sshd_t.stderr | default(sshb_sshd_t.msg | default('no output')) }}
+    success_msg: "The current sshd configuration passes 'sshd -t'."
+
+# OpenSSH keeps the first value it reads, so the Include must come before any
+# setting for drop-ins such as 00-steadyharden.conf to take effect. This
+# matches the default sshd_config layout on Ubuntu, Debian, and EL 9.
+- name: Ensure sshd_config includes the drop-in directory
+  ansible.builtin.lineinfile:
+    path: "{{ sshb_sshd_config }}"
+    insertbefore: BOF
+    line: "Include {{ sshb_sshd_config_d }}/*.conf"
+    validate: "sshd -t -f %s"
+
+# noqa next line: command-instead-of-module — the systemd module cannot report the enablement state of a unit.
+- name: Check whether ssh.socket is enabled
+  ansible.builtin.command: systemctl is-enabled ssh.socket  # noqa: command-instead-of-module
+  register: sshb_ssh_socket_probe
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Record the ssh.socket state for the socket task
+  ansible.builtin.set_fact:
+    sshb_ssh_socket_enabled: "{{ sshb_ssh_socket_probe.stdout == 'enabled' }}"

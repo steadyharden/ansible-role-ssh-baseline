@@ -1,0 +1,4 @@
+---
+# Local fact /etc/ansible/facts.d/steadyharden_ssh.fact (role version, date,
+# settings hash). Stub for task A3; implemented in task A6. An include of a
+# comment-only file is a no-op, so tasks/main.yml already lists it.

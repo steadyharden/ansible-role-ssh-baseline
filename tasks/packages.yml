@@ -1,0 +1,19 @@
+---
+# Packages required by steadyharden.ssh_baseline. The list lives in
+# vars/Debian.yml and vars/RedHat.yml. On EL, the fail2ban packages
+# (sshb_fail2ban_packages) are installed by the fail2ban task, because they
+# need EPEL.
+
+- name: Install required packages on Debian and Ubuntu
+  ansible.builtin.apt:
+    name: "{{ sshb_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  when: ansible_os_family == "Debian"
+
+- name: Install required packages on the RedHat family
+  ansible.builtin.dnf:
+    name: "{{ sshb_packages }}"
+    state: present
+  when: ansible_os_family == "RedHat"

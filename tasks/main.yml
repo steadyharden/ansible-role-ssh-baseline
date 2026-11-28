@@ -1,3 +1,44 @@
 ---
-# Main task include order for steadyharden.ssh_baseline.
-# Stub for task A1; the includes land in task A3.
+# Entry point for steadyharden.ssh_baseline.
+# Order: refuse unsafe targets, back up, then change. The dead man's switch
+# in apply.yml proves a fresh login works before the role reports success.
+# Includes whose files are still stubs (socket, sshd, apply, fail2ban,
+# updates_*, fact) are no-ops until their tasks land.
+
+- name: Assert the target is supported and variables are sane
+  ansible.builtin.include_tasks: assert.yml
+
+- name: Load OS-family variables
+  ansible.builtin.include_vars: "{{ ansible_os_family }}.yml"
+
+- name: Check admin users and the current sshd configuration
+  ansible.builtin.include_tasks: preflight.yml
+
+- name: Install required packages
+  ansible.builtin.include_tasks: packages.yml
+
+- name: Back up the current sshd configuration
+  ansible.builtin.include_tasks: backup.yml
+
+- name: Handle ssh socket activation
+  ansible.builtin.include_tasks: socket.yml
+
+- name: Write the sshd drop-in configuration
+  ansible.builtin.include_tasks: sshd.yml
+
+- name: Apply the configuration behind the dead man's switch
+  ansible.builtin.include_tasks: apply.yml
+
+- name: Configure fail2ban
+  ansible.builtin.include_tasks: fail2ban.yml
+
+- name: Configure automatic updates on Debian and Ubuntu
+  ansible.builtin.include_tasks: updates_debian.yml
+  when: ansible_os_family == "Debian"
+
+- name: Configure automatic updates on the RedHat family
+  ansible.builtin.include_tasks: updates_redhat.yml
+  when: ansible_os_family == "RedHat"
+
+- name: Write the steadyharden_ssh local fact
+  ansible.builtin.include_tasks: fact.yml

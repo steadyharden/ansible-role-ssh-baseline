@@ -1,3 +1,80 @@
 ---
-# Backup of sshd configuration before any change.
-# Stub for task A1; implemented in task A3.
+# Back up the sshd configuration before the role changes anything.
+# Layout: <sshb_backup_root>/<timestamp>/ holding sshd_config and
+# sshd_config.d/, plus a LATEST file with the path of the newest backup.
+# The rollback script and the sshd rescue block restore from LATEST.
+#
+# Idempotence: a new timestamped copy is created only when the live
+# configuration differs from the LATEST backup (or no backup exists). The
+# writing tasks report changed_when: false because a backup is a safety
+# artifact, not managed configuration: the run right after a config-changing
+# run legitimately takes one more snapshot (of the now-current config), and
+# reporting that as a change would break the second-run changed=0
+# requirement. From the following run on, nothing new is written.
+
+- name: Read the LATEST backup pointer
+  ansible.builtin.slurp:
+    path: "{{ sshb_backup_root }}/LATEST"
+  register: sshb_backup_latest_file
+  failed_when: false
+
+- name: Store the backup directory LATEST points at
+  ansible.builtin.set_fact:
+    sshb_backup_latest_dir: "{{ sshb_backup_latest_file.content | default('') | b64decode | trim }}"
+
+- name: Compare the live sshd_config with the LATEST backup
+  ansible.builtin.command: "diff -q {{ sshb_backup_latest_dir }}/sshd_config {{ sshb_sshd_config }}"
+  register: sshb_backup_diff_main
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  when: sshb_backup_latest_dir | length > 0
+
+- name: Compare the live sshd_config.d with the LATEST backup
+  ansible.builtin.command: "diff -qr {{ sshb_backup_latest_dir }}/sshd_config.d {{ sshb_sshd_config_d }}"
+  register: sshb_backup_diff_dropins
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  when: sshb_backup_latest_dir | length > 0
+
+- name: Decide whether a new backup is needed
+  ansible.builtin.set_fact:
+    sshb_backup_needed: >-
+      {{ sshb_backup_latest_dir | length == 0
+         or sshb_backup_diff_main.rc | default(1) != 0
+         or sshb_backup_diff_dropins.rc | default(1) != 0 }}
+
+- name: Create the timestamped backup directory
+  ansible.builtin.file:
+    path: "{{ sshb_backup_root }}/{{ ansible_date_time.iso8601_basic_short }}"
+    state: directory
+    mode: "0700"
+  changed_when: false
+  when: sshb_backup_needed | bool
+
+- name: Back up sshd_config
+  ansible.builtin.copy:
+    src: "{{ sshb_sshd_config }}"
+    dest: "{{ sshb_backup_root }}/{{ ansible_date_time.iso8601_basic_short }}/sshd_config"
+    remote_src: true
+    mode: preserve
+  changed_when: false
+  when: sshb_backup_needed | bool
+
+- name: Back up the sshd_config.d directory
+  ansible.builtin.copy:
+    src: "{{ sshb_sshd_config_d }}/"
+    dest: "{{ sshb_backup_root }}/{{ ansible_date_time.iso8601_basic_short }}/sshd_config.d/"
+    remote_src: true
+    mode: preserve
+  changed_when: false
+  when: sshb_backup_needed | bool
+
+- name: Point LATEST at the new backup
+  ansible.builtin.copy:
+    content: "{{ sshb_backup_root }}/{{ ansible_date_time.iso8601_basic_short }}\n"
+    dest: "{{ sshb_backup_root }}/LATEST"
+    mode: "0644"
+  changed_when: false
+  when: sshb_backup_needed | bool

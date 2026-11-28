@@ -1,3 +1,35 @@
 ---
-# OS and variable assertions for steadyharden.ssh_baseline.
-# Stub for task A1; implemented in task A3.
+# Assertions for steadyharden.ssh_baseline: refuse unsupported targets and
+# missing required variables before anything is installed or changed.
+
+- name: Assert OS facts are available
+  ansible.builtin.assert:
+    that:
+      - ansible_distribution is defined
+      - ansible_distribution_version is defined
+      - ansible_os_family is defined
+    fail_msg: "OS facts are missing. Run this role with gather_facts: true."
+
+- name: Assert the operating system is supported
+  ansible.builtin.assert:
+    that:
+      - >-
+        (ansible_distribution == "Ubuntu" and ansible_distribution_version in ["24.04", "26.04"]) or
+        (ansible_distribution == "Debian" and ansible_distribution_major_version in ["12", "13"]) or
+        (ansible_distribution in ["Rocky", "AlmaLinux"] and ansible_distribution_major_version == "9")
+    fail_msg: >-
+      Unsupported OS: {{ ansible_distribution }} {{ ansible_distribution_version }}.
+      steadyharden.ssh_baseline supports Ubuntu 24.04 and 26.04, Debian 12 and 13,
+      and Rocky Linux or AlmaLinux 9. Nothing was changed.
+    success_msg: "Supported OS: {{ ansible_distribution }} {{ ansible_distribution_version }}."
+
+- name: Assert sshb_admin_users is a non-empty list
+  ansible.builtin.assert:
+    that:
+      - sshb_admin_users is iterable
+      - sshb_admin_users is not string
+      - sshb_admin_users | length > 0
+    fail_msg: >-
+      sshb_admin_users is empty. Set it to the list of users that must keep SSH access,
+      for example: sshb_admin_users: [deploy]. Each user must already exist and have an SSH key.
+    success_msg: "Admin users: {{ sshb_admin_users | join(', ') }}."
