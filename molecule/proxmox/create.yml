@@ -1,0 +1,163 @@
+---
+# Create the Proxmox test VMs for steadyharden.ssh_baseline (build-plan task A9).
+# API auth comes only from the PROXMOX_HOST / PROXMOX_USER / PROXMOX_TOKEN_ID /
+# PROXMOX_TOKEN_SECRET environment variables; every other lab-specific value
+# (node, pool, static IPs, template VMIDs) also comes from the environment
+# (see molecule/proxmox/README.md). Nothing lab-specific is committed.
+
+- name: Create
+  hosts: localhost
+  gather_facts: false
+  module_defaults:
+    group/community.proxmox.proxmox:
+      # The lab's Proxmox API serves a self-signed certificate today; enable
+      # validation (and PROXMOX_VALIDATE_CERTS=true) once a CA-issued
+      # certificate is in place.
+      validate_certs: false
+  vars:
+    sshb_vmid_guard_min: "{{ lookup('ansible.builtin.env', 'SHB_TEST_VMID_MIN') | int }}"
+    sshb_vmid_guard_max: "{{ lookup('ansible.builtin.env', 'SHB_TEST_VMID_MAX') | int }}"
+    sshb_node: "{{ lookup('ansible.builtin.env', 'PROXMOX_NODE') | default('pve-node', true) }}"
+    sshb_pool: "{{ lookup('ansible.builtin.env', 'SHB_TEST_POOL') | default('molecule-test', true) }}"
+    sshb_net: "{{ lookup('ansible.builtin.env', 'SHB_TEST_NET') | default('192.0.2', true) }}"
+    sshb_prefix: "{{ lookup('ansible.builtin.env', 'SHB_TEST_PREFIX') | default('24', true) }}"
+    sshb_gw: "{{ lookup('ansible.builtin.env', 'SHB_TEST_GW') | default('192.0.2.1', true) }}"
+    sshb_first: "{{ lookup('ansible.builtin.env', 'SHB_TEST_FIRST') | default('110', true) | int }}"
+    sshb_last: "{{ lookup('ansible.builtin.env', 'SHB_TEST_LAST') | default('119', true) | int }}"
+    sshb_ssh_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/.ssh"
+    sshb_pubkey: "{{ lookup('ansible.builtin.file', sshb_ssh_dir ~ '/molecule_pve.pub') | trim }}"
+  tasks:
+    - name: Assert every clone VMID is inside the SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX guard range
+      ansible.builtin.assert:
+        that:
+          - sshb_vmid_guard_min <= item.vmid <= sshb_vmid_guard_max
+        fail_msg: >-
+          Clone VMID {{ item.vmid }} for platform {{ item.name }} is outside
+          the allowed test range {{ sshb_vmid_guard_min }}-{{ sshb_vmid_guard_max }}.
+      loop: "{{ molecule_yml.platforms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Assert the Proxmox API credentials are in the environment
+      ansible.builtin.assert:
+        that:
+          - lookup('ansible.builtin.env', item) | length > 0
+        fail_msg: "{{ item }} is not set; see molecule/proxmox/README.md."
+      loop:
+        - PROXMOX_HOST
+        - PROXMOX_USER
+        - PROXMOX_TOKEN_ID
+        - PROXMOX_TOKEN_SECRET
+
+    - name: Assert the static IP block is sane and covers every platform
+      ansible.builtin.assert:
+        that:
+          - sshb_first <= sshb_last
+          - sshb_last - sshb_first < 10
+          - sshb_first + loop_idx <= sshb_last
+        fail_msg: >-
+          Static IP block {{ sshb_net }}.{{ sshb_first }}-{{ sshb_last }}
+          (at most 10 addresses) does not cover platform {{ item.name }}.
+      loop: "{{ molecule_yml.platforms }}"
+      loop_control:
+        index_var: loop_idx
+        label: "{{ item.name }}"
+
+    - name: Build the platform definitions
+      ansible.builtin.set_fact:
+        sshb_platforms: >-
+          {{ sshb_platforms | default([]) + [{
+            'name': item.name,
+            'vmid': item.vmid,
+            'address': sshb_net ~ '.' ~ (sshb_first + loop_idx),
+            'template': lookup('ansible.builtin.env', 'SHB_TEST_TEMPLATE_' ~ (item.name | upper)) | int
+          }] }}
+      loop: "{{ molecule_yml.platforms }}"
+      loop_control:
+        index_var: loop_idx
+        label: "{{ item.name }}"
+
+    - name: Clone the template into the test pool
+      # vmid is the SOURCE template VMID; the module requires clone but
+      # ignores its value when vmid is set (community.proxmox.proxmox_kvm
+      # docs). full: false keeps this a linked clone on the template's
+      # storage, so no target storage is passed (the Proxmox API accepts one
+      # only for full clones).
+      community.proxmox.proxmox_kvm:
+        node: "{{ sshb_node }}"
+        vmid: "{{ item.template }}"
+        clone: "molecule-{{ item.name }}"
+        newid: "{{ item.vmid }}"
+        name: "molecule-{{ item.name }}"
+        pool: "{{ sshb_pool }}"
+        full: false
+        timeout: 300
+        state: present
+      loop: "{{ sshb_platforms }}"
+      loop_control:
+        label: "molecule-{{ item.name }}"
+
+    - name: Apply the cloud-init user, key and static IP
+      # clone and update are mutually exclusive in proxmox_kvm, so the
+      # cloud-init settings are applied in a separate update run (config.set)
+      # before the VM is started. ipconfig0 is a static address; the lab
+      # templates have no guest agent, so DHCP/agent IP discovery is never
+      # used.
+      community.proxmox.proxmox_kvm:
+        node: "{{ sshb_node }}"
+        vmid: "{{ item.vmid }}"
+        name: "molecule-{{ item.name }}"
+        ciuser: molecule
+        sshkeys: "{{ sshb_pubkey }}"
+        ipconfig:
+          ipconfig0: "ip={{ item.address }}/{{ sshb_prefix }},gw={{ sshb_gw }}"
+        update: true
+        timeout: 300
+        state: present
+      loop: "{{ sshb_platforms }}"
+      loop_control:
+        label: "molecule-{{ item.name }}"
+
+    - name: Start the VM
+      community.proxmox.proxmox_kvm:
+        node: "{{ sshb_node }}"
+        vmid: "{{ item.vmid }}"
+        name: "molecule-{{ item.name }}"
+        state: started
+        timeout: 300
+      loop: "{{ sshb_platforms }}"
+      loop_control:
+        label: "molecule-{{ item.name }}"
+
+    - name: Wait for sshd to answer on the SSH port
+      ansible.builtin.wait_for:
+        host: "{{ item.address }}"
+        port: 22
+        search_regex: OpenSSH
+        delay: 5
+        timeout: 300
+      loop: "{{ sshb_platforms }}"
+      loop_control:
+        label: "molecule-{{ item.name }} ({{ item.address }})"
+
+    - name: Build the Molecule instance config
+      ansible.builtin.set_fact:
+        sshb_instances: >-
+          {{ sshb_instances | default([]) + [{
+            'instance': item.name,
+            'address': item.address,
+            'user': 'molecule',
+            'port': 22,
+            'identity_file': sshb_ssh_dir ~ '/molecule_pve',
+            'become_method': 'sudo',
+            'connection': 'ssh'
+          }] }}
+      loop: "{{ sshb_platforms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Write the Molecule instance config
+      ansible.builtin.copy:
+        content: "{{ sshb_instances | to_json }}"
+        dest: "{{ lookup('ansible.builtin.env', 'MOLECULE_INSTANCE_CONFIG') }}"
+        mode: "0600"

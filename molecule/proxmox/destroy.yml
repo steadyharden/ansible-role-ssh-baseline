@@ -1,0 +1,72 @@
+---
+# Destroy the Proxmox test VMs for steadyharden.ssh_baseline (build-plan
+# task A9). API auth and lab-specific values come only from environment
+# variables, exactly as in create.yml.
+
+- name: Destroy
+  hosts: localhost
+  gather_facts: false
+  module_defaults:
+    group/community.proxmox.proxmox:
+      # The lab's Proxmox API serves a self-signed certificate today; enable
+      # validation (and PROXMOX_VALIDATE_CERTS=true) once a CA-issued
+      # certificate is in place.
+      validate_certs: false
+  vars:
+    sshb_vmid_guard_min: "{{ lookup('ansible.builtin.env', 'SHB_TEST_VMID_MIN') | int }}"
+    sshb_vmid_guard_max: "{{ lookup('ansible.builtin.env', 'SHB_TEST_VMID_MAX') | int }}"
+    sshb_node: "{{ lookup('ansible.builtin.env', 'PROXMOX_NODE') | default('pve-node', true) }}"
+  tasks:
+    - name: Assert every clone VMID is inside the SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX guard range
+      ansible.builtin.assert:
+        that:
+          - sshb_vmid_guard_min <= item.vmid <= sshb_vmid_guard_max
+        fail_msg: >-
+          Clone VMID {{ item.vmid }} for platform {{ item.name }} is outside
+          the allowed test range {{ sshb_vmid_guard_min }}-{{ sshb_vmid_guard_max }}.
+      loop: "{{ molecule_yml.platforms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Assert the Proxmox API credentials are in the environment
+      ansible.builtin.assert:
+        that:
+          - lookup('ansible.builtin.env', item) | length > 0
+        fail_msg: "{{ item }} is not set; see molecule/proxmox/README.md."
+      loop:
+        - PROXMOX_HOST
+        - PROXMOX_USER
+        - PROXMOX_TOKEN_ID
+        - PROXMOX_TOKEN_SECRET
+
+    - name: Hard-stop the VM
+      # failed_when: false so a VM that is already gone (for example after a
+      # failed create) does not abort the rest of the cleanup.
+      community.proxmox.proxmox_kvm:
+        node: "{{ sshb_node }}"
+        vmid: "{{ item.vmid }}"
+        name: "molecule-{{ item.name }}"
+        state: stopped
+        force: true
+        timeout: 300
+      failed_when: false
+      loop: "{{ molecule_yml.platforms }}"
+      loop_control:
+        label: "molecule-{{ item.name }}"
+
+    - name: Destroy the VM
+      community.proxmox.proxmox_kvm:
+        node: "{{ sshb_node }}"
+        vmid: "{{ item.vmid }}"
+        name: "molecule-{{ item.name }}"
+        state: absent
+        timeout: 300
+      loop: "{{ molecule_yml.platforms }}"
+      loop_control:
+        label: "molecule-{{ item.name }}"
+
+    - name: Empty the Molecule instance config
+      ansible.builtin.copy:
+        content: "[]"
+        dest: "{{ lookup('ansible.builtin.env', 'MOLECULE_INSTANCE_CONFIG') }}"
+        mode: "0600"

@@ -1,0 +1,15 @@
+---
+# Applies steadyharden.ssh_baseline on the Proxmox VMs exactly the way
+# molecule/default does, with sshb_admin_users: [molecule] from group_vars.
+# sshb_socket_activation intentionally stays at the role default ("disable"):
+# on a real Ubuntu VM the ssh.socket -> ssh.service switch and its rollback
+# are exactly what this scenario exists to prove (containers keep "keep"
+# because they cannot exercise it safely).
+
+- name: Converge
+  hosts: all
+  become: true
+  tasks:
+    - name: Apply the role from this checkout
+      ansible.builtin.include_role:
+        name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"

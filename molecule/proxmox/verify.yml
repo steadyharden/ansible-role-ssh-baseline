@@ -1,0 +1,78 @@
+---
+# Verification for the Proxmox VM scenario (build-plan task A9). Runs against
+# the real VMs; the SSH client checks are delegated to localhost because they
+# prove the login from the controller's side, over the network.
+
+- name: Verify
+  hosts: all
+  vars:
+    sshb_verify_ssh_opts: >-
+      -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
+      -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
+  tasks:
+    - name: Fresh SSH login over the network works
+      ansible.builtin.command: >-
+        ssh {{ sshb_verify_ssh_opts }} -i {{ ansible_private_key_file }}
+        {{ ansible_user }}@{{ ansible_host }} true
+      changed_when: false
+      delegate_to: localhost
+
+    - name: Password-only login is refused
+      ansible.builtin.command: >-
+        ssh {{ sshb_verify_ssh_opts }} -o PubkeyAuthentication=no
+        -o PreferredAuthentications=password
+        {{ ansible_user }}@{{ ansible_host }} true
+      register: sshb_verify_password_login
+      changed_when: false
+      failed_when: sshb_verify_password_login.rc == 0
+      delegate_to: localhost
+
+    - name: Reboot the VM
+      ansible.builtin.reboot:
+      become: true
+
+    - name: Fresh SSH login still works after the reboot
+      ansible.builtin.command: >-
+        ssh {{ sshb_verify_ssh_opts }} -i {{ ansible_private_key_file }}
+        {{ ansible_user }}@{{ ansible_host }} true
+      changed_when: false
+      delegate_to: localhost
+
+    - name: Dump the effective sshd configuration
+      ansible.builtin.command: sshd -T
+      register: sshb_verify_sshd_config
+      changed_when: false
+      become: true
+
+    - name: Assert password authentication and root login are disabled
+      ansible.builtin.assert:
+        that:
+          - sshb_verify_sshd_config.stdout is search("(?m)^passwordauthentication no$")
+          - sshb_verify_sshd_config.stdout is search("(?m)^permitrootlogin no$")
+
+    - name: List the processes listening on the SSH port (Ubuntu only)
+      ansible.builtin.command: "ss -ltnpH '( sport = :{{ sshb_port }} )'"
+      register: sshb_verify_listeners
+      changed_when: false
+      become: true
+      when: ansible_facts['distribution'] == "Ubuntu"
+
+    - name: Assert exactly one listener process owns the SSH port (Ubuntu only)
+      # After the socket switch, sshd alone owns the port; a leftover
+      # ssh.socket listener would show systemd as a second owner.
+      ansible.builtin.assert:
+        that:
+          - sshb_verify_listeners.stdout | length > 0
+          - sshb_verify_listeners.stdout | regex_findall('\("([^"]+)",pid=') | unique | length == 1
+          - sshb_verify_listeners.stdout | regex_findall('\("([^"]+)",pid=') | unique | first == "sshd"
+      when: ansible_facts['distribution'] == "Ubuntu"
+
+    - name: Read the steadyharden_ssh local fact
+      ansible.builtin.slurp:
+        src: /etc/ansible/facts.d/steadyharden_ssh.fact
+      register: sshb_verify_fact_file
+
+    - name: Assert the local fact carries the role version
+      ansible.builtin.assert:
+        that:
+          - (sshb_verify_fact_file.content | b64decode | from_json).role_version == "0.1.0"

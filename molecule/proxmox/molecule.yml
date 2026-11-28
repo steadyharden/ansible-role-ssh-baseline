@@ -1,0 +1,70 @@
+---
+# Molecule Proxmox VM scenario for steadyharden.ssh_baseline (build-plan task A9).
+# Real VMs (linked clones of the lab templates) are converged over real SSH;
+# the verify step proves a fresh key login works, password login is refused,
+# and the login still works after a reboot. See molecule/proxmox/README.md.
+#
+# Every lab-specific value comes from environment variables only; the
+# defaults below are documentation-range placeholders, NOT the real lab:
+#   PROXMOX_HOST, PROXMOX_USER, PROXMOX_TOKEN_ID, PROXMOX_TOKEN_SECRET  - API auth
+#   PROXMOX_NODE       - Proxmox node name (example default: pve-node)
+#   PROXMOX_STORAGE    - template storage the linked clones share (example: local-lvm)
+#   PROXMOX_BRIDGE     - bridge the templates' NICs attach to (example: vmbr0)
+#   SHB_TEST_POOL      - target pool for the clones (default: molecule-test)
+#   SHB_TEST_NET, SHB_TEST_PREFIX, SHB_TEST_GW, SHB_TEST_FIRST, SHB_TEST_LAST
+#     - static IP block (example defaults: 192.0.2.0/24, gateway .1, hosts 110-119)
+#   SHB_TEST_TEMPLATE_<NAME> - source template VMID per platform,
+#     e.g. SHB_TEST_TEMPLATE_U2404 for the u2404 platform below
+# The real values live in the untracked ~/.config/steadyharden/proxmox.env,
+# lab.env and lab-templates.env files; never commit them.
+
+dependency:
+  name: galaxy
+
+driver:
+  name: default
+  managed: true
+
+platforms:
+  # The order defines both the static IP (SHB_TEST_FIRST + index) and the
+  # clone VMID below; the committed SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX range is a safety guard, not a
+  # lab-specific value. Select one platform with `--platform-name u2404`.
+  - name: u2404
+    vmid: "${SHB_TEST_VMID_U2404}"
+  - name: u2604
+    vmid: "${SHB_TEST_VMID_U2604}"
+  - name: d12
+    vmid: "${SHB_TEST_VMID_D12}"
+  - name: d13
+    vmid: "${SHB_TEST_VMID_D13}"
+  - name: rocky9
+    vmid: "${SHB_TEST_VMID_ROCKY9}"
+  - name: alma9
+    vmid: "${SHB_TEST_VMID_ALMA9}"
+  - name: alma10
+    vmid: "${SHB_TEST_VMID_ALMA10}"
+  - name: rocky10
+    vmid: "${SHB_TEST_VMID_ROCKY10}"
+  - name: al2023
+    vmid: "${SHB_TEST_VMID_AL2023}"
+
+provisioner:
+  name: ansible
+  inventory:
+    group_vars:
+      all:
+        sshb_admin_users:
+          - molecule
+
+verifier:
+  name: ansible
+
+scenario:
+  test_sequence:
+    - dependency
+    - syntax
+    - create
+    - converge
+    - idempotence
+    - verify
+    - destroy

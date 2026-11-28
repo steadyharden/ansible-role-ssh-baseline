@@ -21,6 +21,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Proxmox VM Molecule scenario (`molecule/proxmox`, build-plan task A9):
+  real VMs cloned from the lab templates as linked clones (VMIDs guarded to
+  SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX, static IPs from the lab block) and converged over real SSH.
+  The verify step proves a fresh key login works from the controller, that
+  a password-only login is refused, and that the login still works after a
+  reboot; on Ubuntu it also asserts exactly one listener process owns the
+  SSH port after the socket switch. Lab-specific values (API auth, node,
+  template VMIDs, static IP block, pool) come only from environment
+  variables documented in `molecule/proxmox/README.md`; nothing lab
+  specific is committed.
 - Amazon Linux 2023 support: the OS assert accepts `Amazon` with major
   version `2023`, and the Galaxy metadata lists the Amazon platform
   (`all`, because Galaxy's platform list has no 2023 entry; the assert
