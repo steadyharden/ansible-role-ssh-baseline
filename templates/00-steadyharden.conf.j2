@@ -17,8 +17,9 @@ AllowGroups {{ sshb_allow_groups | join(' ') }}
 {%- endif %}
 {%- if sshb_crypto == 'modern' and ansible_facts['os_family'] == 'Debian' %}
 # sshb_crypto = modern: explicit algorithm lists, Debian/Ubuntu only. On the
-# RedHat family crypto-policies owns Ciphers/MACs and this role never writes
-# them. KexAlgorithms are left to the distro as well.
+# RedHat family this role never writes Ciphers/MACs: crypto-policies owns
+# them on EL, and Amazon Linux 2023 (no crypto-policies) keeps the sshd
+# defaults. KexAlgorithms are left to the distro as well.
 # ASSUMPTION: the lists below follow the commonly used "modern" set (AEAD
 # ciphers plus EtM MACs, with CTR as fallback); verify against the OpenSSH
 # versions shipped on Ubuntu 24.04/26.04 and Debian 12/13.

@@ -17,8 +17,8 @@
         group: root
         mode: "0644"
 
-    # The template module does not create parent directories, and EL 9 and
-    # EL 10 ship no packaged drop-in under
+    # The template module does not create parent directories, and EL 9,
+    # EL 10, and Amazon Linux 2023 ship no packaged drop-in under
     # /etc/systemd/system/dnf-automatic.timer.d/.
     - name: Create the dnf-automatic timer drop-in directory
       ansible.builtin.file:

@@ -3,7 +3,7 @@ galaxy_info:
   role_name: ssh_baseline
   namespace: steadyharden
   author: SteadyHarden
-  description: Safe, lockout-proof SSH baseline for Ubuntu, Debian, and EL 9 and 10.
+  description: Safe, lockout-proof SSH baseline for Ubuntu, Debian, EL 9 and 10, and Amazon Linux 2023.
   license: MIT
   min_ansible_version: "2.16"
   platforms:
@@ -19,6 +19,14 @@ galaxy_info:
       versions:
         - "9"
         - "10"
+    # ASSUMPTION: Galaxy's platform list (mirrored by the ansible-lint meta
+    # schema) has no Amazon entry newer than 2018.03, so "2023" fails
+    # lint's schema[meta] check; "all" is the only usable value. Real
+    # support is narrower and enforced by tasks/assert.yml: Amazon Linux
+    # 2023 only.
+    - name: Amazon
+      versions:
+        - all
   galaxy_tags:
     - ssh
     - sshd

@@ -85,7 +85,8 @@
 
 # OpenSSH keeps the first value it reads, so the Include must come before any
 # setting for drop-ins such as 00-steadyharden.conf to take effect. This
-# matches the default sshd_config layout on Ubuntu, Debian, and EL 9 and 10.
+# matches the default sshd_config layout on Ubuntu, Debian, EL, and Amazon
+# Linux 2023.
 - name: Ensure sshd_config includes the drop-in directory
   ansible.builtin.lineinfile:
     path: "{{ sshb_sshd_config }}"
