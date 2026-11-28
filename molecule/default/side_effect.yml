@@ -75,10 +75,16 @@
     - name: Test 3 — an unsupported OS must fail the OS assert
       block:
         - name: Simulate an unsupported operating system
+          # The role reads ansible_facts['distribution'], so the override must
+          # land inside ansible_facts, not in a top-level variable. set_fact
+          # replaces the whole ansible_facts variable, so merge the overrides
+          # into the gathered facts instead of passing the keys bare.
           ansible.builtin.set_fact:
-            ansible_distribution: "FreeBSD"
-            ansible_distribution_version: "13.2"
-            ansible_distribution_major_version: "13"
+            ansible_facts: >-
+              {{ ansible_facts | combine({
+                   'distribution': 'FreeBSD',
+                   'distribution_version': '13.2',
+                   'distribution_major_version': '13'}) }}
 
         - name: Apply the role on the simulated OS
           ansible.builtin.include_role:

@@ -104,3 +104,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tasks/main.yml` so it precedes both arming sites, and a
   `sshb_rollback_armed` fact guarantees the timer is armed at most once per
   run.
+
+- Read gathered facts through `ansible_facts[...]` instead of injected
+  top-level `ansible_*` variables (follow-up to task A8): ansible-core
+  deprecates INJECT_FACTS_AS_VARS, and the top-level form printed a
+  deprecation warning on every run. Covers `os_family`, `distribution`,
+  `distribution_version`, `distribution_major_version` and `date_time` in
+  the role tasks, the sshd drop-in template, and the Docker scenario; no
+  behavior change. The unsupported-OS negative test now overrides the
+  distribution keys inside `ansible_facts` so the simulation still reaches
+  the role's assert.

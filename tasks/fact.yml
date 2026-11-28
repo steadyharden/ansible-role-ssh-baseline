@@ -57,12 +57,12 @@
 
 - name: Keep the configured date when the settings hash is unchanged
   ansible.builtin.set_fact:
-    sshb_fact_date: "{{ sshb_fact_existing_data.configured_at | default(ansible_date_time.iso8601) }}"
+    sshb_fact_date: "{{ sshb_fact_existing_data.configured_at | default(ansible_facts['date_time']['iso8601']) }}"
   when: sshb_fact_existing_data.settings_sha256 | default('') == sshb_fact_settings_hash
 
 - name: Stamp a fresh date when the settings changed
   ansible.builtin.set_fact:
-    sshb_fact_date: "{{ ansible_date_time.iso8601 }}"
+    sshb_fact_date: "{{ ansible_facts['date_time']['iso8601'] }}"
   when: sshb_fact_existing_data.settings_sha256 | default('') != sshb_fact_settings_hash
 
 - name: Ensure the local facts directory exists

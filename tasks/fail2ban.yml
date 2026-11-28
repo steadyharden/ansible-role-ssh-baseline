@@ -16,13 +16,13 @@
       ansible.builtin.dnf:
         name: epel-release
         state: present
-      when: ansible_os_family == "RedHat"
+      when: ansible_facts['os_family'] == "RedHat"
 
     - name: Install the fail2ban packages on the RedHat family
       ansible.builtin.dnf:
         name: "{{ sshb_fail2ban_packages }}"
         state: present
-      when: ansible_os_family == "RedHat"
+      when: ansible_facts['os_family'] == "RedHat"
 
     - name: Write the steadyharden fail2ban jail
       ansible.builtin.template:

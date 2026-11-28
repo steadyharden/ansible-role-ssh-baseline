@@ -36,7 +36,7 @@
       failed_when: sshb_fail2ban_status.rc != 0
 
     - name: Assert security-only unattended-upgrade origins on Debian and Ubuntu
-      when: ansible_os_family == "Debian"
+      when: ansible_facts['os_family'] == "Debian"
       block:
         - name: Dump the APT configuration
           ansible.builtin.command: apt-config dump
@@ -55,7 +55,7 @@
               - sshb_apt_config.stdout is not search('"\${distro_id}:\${distro_codename}-updates"')
 
     - name: Assert dnf-automatic applies security updates on the RedHat family
-      when: ansible_os_family == "RedHat"
+      when: ansible_facts['os_family'] == "RedHat"
       block:
         - name: Read the dnf-automatic configuration
           ansible.builtin.slurp:

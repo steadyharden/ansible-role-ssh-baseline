@@ -15,7 +15,7 @@ AllowAgentForwarding {{ sshb_allow_agent_forwarding | bool | ternary('yes', 'no'
 {%- if sshb_allow_groups | length > 0 %}
 AllowGroups {{ sshb_allow_groups | join(' ') }}
 {%- endif %}
-{%- if sshb_crypto == 'modern' and ansible_os_family == 'Debian' %}
+{%- if sshb_crypto == 'modern' and ansible_facts['os_family'] == 'Debian' %}
 # sshb_crypto = modern: explicit algorithm lists, Debian/Ubuntu only. On the
 # RedHat family crypto-policies owns Ciphers/MACs and this role never writes
 # them. KexAlgorithms are left to the distro as well.

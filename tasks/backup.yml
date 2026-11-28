@@ -47,7 +47,7 @@
 
 - name: Create the timestamped backup directory
   ansible.builtin.file:
-    path: "{{ sshb_backup_root }}/{{ ansible_date_time.iso8601_basic_short }}"
+    path: "{{ sshb_backup_root }}/{{ ansible_facts['date_time']['iso8601_basic_short'] }}"
     state: directory
     mode: "0700"
   changed_when: false
@@ -56,7 +56,7 @@
 - name: Back up sshd_config
   ansible.builtin.copy:
     src: "{{ sshb_sshd_config }}"
-    dest: "{{ sshb_backup_root }}/{{ ansible_date_time.iso8601_basic_short }}/sshd_config"
+    dest: "{{ sshb_backup_root }}/{{ ansible_facts['date_time']['iso8601_basic_short'] }}/sshd_config"
     remote_src: true
     mode: preserve
   changed_when: false
@@ -65,7 +65,7 @@
 - name: Back up the sshd_config.d directory
   ansible.builtin.copy:
     src: "{{ sshb_sshd_config_d }}/"
-    dest: "{{ sshb_backup_root }}/{{ ansible_date_time.iso8601_basic_short }}/sshd_config.d/"
+    dest: "{{ sshb_backup_root }}/{{ ansible_facts['date_time']['iso8601_basic_short'] }}/sshd_config.d/"
     remote_src: true
     mode: preserve
   changed_when: false
@@ -73,7 +73,7 @@
 
 - name: Point LATEST at the new backup
   ansible.builtin.copy:
-    content: "{{ sshb_backup_root }}/{{ ansible_date_time.iso8601_basic_short }}\n"
+    content: "{{ sshb_backup_root }}/{{ ansible_facts['date_time']['iso8601_basic_short'] }}\n"
     dest: "{{ sshb_backup_root }}/LATEST"
     mode: "0644"
   changed_when: false

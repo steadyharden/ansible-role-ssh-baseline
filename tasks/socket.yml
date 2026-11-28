@@ -40,7 +40,7 @@
     # before adding the socket artifacts.
     - name: Remember the backup directory this run uses
       ansible.builtin.set_fact:
-        sshb_backup_dir: "{{ sshb_backup_root }}/{{ ansible_date_time.iso8601_basic_short }}"
+        sshb_backup_dir: "{{ sshb_backup_root }}/{{ ansible_facts['date_time']['iso8601_basic_short'] }}"
 
     - name: Take the complete backup backup.yml skipped
       when: not sshb_backup_needed | bool
