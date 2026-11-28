@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- EL 10 support (Rocky Linux 10 and AlmaLinux 10 only; EL 10 support work):
+  the OS assert and the Galaxy metadata now accept EL 10, and the CI
+  Molecule matrix gains `rockylinux10` and `almalinux10`. Rocky 10 uses
+  `geerlingguy/docker-rockylinux10-ansible` like the rest of the matrix;
+  AlmaLinux 10 has no geerlingguy build, so a new `molecule/almalinux10`
+  scenario builds a local image from the official `almalinux:10` base
+  (adding sudo, which the shared playbooks' `become` needs and the minimal
+  base image lacks), boots systemd as the container command, and reuses the
+  default scenario's playbooks via `import_playbook`. Verified on the 10.3
+  container images: EL 10 still ships DNF 4, so dnf-automatic keeps the
+  EL 9 package name, `/etc/dnf/automatic.conf`, and `dnf-automatic.timer`;
+  EPEL 10 carries fail2ban 1.1.0 and installs without CRB; OpenSSH is
+  9.9p1 (sshd-session split, 0600 host keys), which changes nothing for
+  the role — it never writes Ciphers/MACs on the RedHat family
+  (crypto-policies owns them) and never touches host key modes. Note for
+  x86_64 testers: official EL 10 images require an x86-64-v3 CPU; the
+  images are multi-arch, so arm64 hosts run the native arm64 variant.
+
 ## [0.1.0] - 2026-11-28
 
 First tagged release.

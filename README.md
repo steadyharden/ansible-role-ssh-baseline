@@ -1,7 +1,7 @@
 # SteadyHarden SSH Baseline
 
 `steadyharden.ssh_baseline` is an Ansible role that applies a safe,
-lockout-proof SSH baseline to Ubuntu, Debian, and Enterprise Linux 9
+lockout-proof SSH baseline to Ubuntu, Debian, and Enterprise Linux 9 and 10
 servers: sshd hardening, fail2ban, and security-only automatic updates.
 
 <!-- Badges are added once the repository is public and CI has run; until
@@ -52,7 +52,7 @@ fresh-login check fails, the host puts its old configuration back on its own.
 
 - Ansible core 2.16 or newer on the control node.
 - Supported targets: Ubuntu 24.04 and 26.04, Debian 12 and 13,
-  Rocky Linux 9 / AlmaLinux 9.
+  Rocky Linux 9 and 10 / AlmaLinux 9 and 10.
 - Root or `become` privileges on the target.
 - Each admin user already exists on the target with an SSH key in
   `~/.ssh/authorized_keys`.
@@ -151,11 +151,17 @@ and make no claim.
 | Debian 12 | ✓ ¹ | | |
 | Debian 13 | ✓ ¹ | | |
 | Rocky Linux 9 | ✓ | | |
+| Rocky Linux 10 | ✓ ² | | |
+| AlmaLinux 10 | ✓ ² | | |
 
 - Docker results are local `molecule test` runs: converge, idempotence
   (`changed=0`), and verify, including the refusal (negative) tests.
 - ¹ Last run before the `ansible_facts` refactor; the refactor itself was
   re-verified on Ubuntu 24.04 and Rocky Linux 9.
+- ² EL 10 runs used the native arm64 image variants (Apple Silicon host);
+  official EL 10 x86_64 images require an x86-64-v3 CPU. AlmaLinux 10 runs
+  in its own scenario on the official `almalinux:10` image (no geerlingguy
+  build exists).
 - The GitHub Actions workflow exists but has not run yet, and the Proxmox
   VM scenarios have not been run yet — those cells stay blank until
   confirmed. AlmaLinux 9 is an EL 9 target but has no confirmed run yet.
