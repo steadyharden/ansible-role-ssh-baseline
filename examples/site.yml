@@ -1,6 +1,7 @@
 ---
 # Example playbook applying the SteadyHarden SSH baseline.
-# Run it with --check --diff first, and keep a second SSH session open.
+# Preview with: ansible-playbook -i inventory.example.ini site.yml --check --diff
+# Keep a second SSH session open until the first run finishes successfully.
 
 - name: Apply the SteadyHarden SSH baseline
   hosts: all
@@ -10,3 +11,8 @@
       vars:
         # Each admin user must already exist and have an SSH key.
         sshb_admin_users: [deploy]
+        # Common optional settings (see the README variables table):
+        # sshb_port: 2222
+        # sshb_allow_groups: [wheel]
+        # sshb_fail2ban_ignoreip: ["127.0.0.1/8", "::1", "192.0.2.0/24"]
+        # sshb_auto_reboot: false

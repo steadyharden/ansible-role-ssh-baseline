@@ -7,8 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-28
+
+First tagged release.
+
 ### Added
 
+- README for v0.1.0 (task A12): why another SSH role, safety features,
+  quick start (install from GitHub at `v0.1.0`, `--check --diff` first,
+  keep a second SSH session open), the full variables table generated from
+  `defaults/main.yml`, a "Tested on" table listing confirmed results only,
+  recovery instructions, and support and license sections. The CI and
+  Galaxy badges are left as a comment until the repository is public and CI
+  has run.
+- GitHub Actions CI workflow (task A11): a lint job, a 5-image Molecule
+  Docker matrix, and a Galaxy import job on `v*` tags. No Proxmox jobs and
+  no self-hosted runner on this public repository.
 - Repository scaffold: role directory layout, lint configuration
   (`.yamllint`, `.ansible-lint`), placeholder task and template files,
   Molecule scenario placeholders, and examples.
