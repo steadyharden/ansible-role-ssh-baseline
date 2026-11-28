@@ -139,9 +139,43 @@
         search_regex: OpenSSH
         delay: 5
         timeout: 300
+      register: sshb_ssh_banner_wait
+      failed_when: false
       loop: "{{ sshb_platforms }}"
       loop_control:
         label: "molecule-{{ item.name }} ({{ item.address }})"
+
+    - name: Reboot the VM once when the first-boot network setup did not settle
+      # Ubuntu 26.04 first-boot race: dracut's zzzz-dracut-default.network
+      # DHCPs ens18 in the initramfs, so cloud-init cannot rename the NIC to
+      # eth0 ('[busy] Error renaming') and the static IPv4 never applies;
+      # after one reboot udev applies the netplan .link rename first and the
+      # static address works (verified on the u2604 template). Test-only
+      # accommodation; if the banner still does not appear, the next wait
+      # fails loudly. ASSUMPTION: the template images are fixed at build
+      # level later; remove this once they are.
+      community.proxmox.proxmox_kvm:
+        node: "{{ sshb_node }}"
+        vmid: "{{ item.item.vmid }}"
+        name: "molecule-{{ item.item.name }}"
+        state: restarted
+        timeout: 300
+      when: item.failed
+      loop: "{{ sshb_ssh_banner_wait.results }}"
+      loop_control:
+        label: "molecule-{{ item.item.name }} ({{ item.item.address }})"
+
+    - name: Wait for sshd to answer on the SSH port after the reboot
+      ansible.builtin.wait_for:
+        host: "{{ item.item.address }}"
+        port: 22
+        search_regex: OpenSSH
+        delay: 5
+        timeout: 300
+      when: item.failed
+      loop: "{{ sshb_ssh_banner_wait.results }}"
+      loop_control:
+        label: "molecule-{{ item.item.name }} ({{ item.item.address }})"
 
     - name: Wait for cloud-init to finish on the VM
       # The SSH banner comes up before cloud-init completes; converging
