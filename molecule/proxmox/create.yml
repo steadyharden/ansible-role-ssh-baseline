@@ -103,11 +103,13 @@
       # cloud-init settings are applied in a separate update run (config.set)
       # before the VM is started. ipconfig0 is a static address; the lab
       # templates have no guest agent, so DHCP/agent IP discovery is never
-      # used.
+      # used. memory is raised to 2048 MB: on 1024 MB the first EPEL+fail2ban
+      # dnf run on the EL images is OOM-killed (verified in the journal).
       community.proxmox.proxmox_kvm:
         node: "{{ sshb_node }}"
         vmid: "{{ item.vmid }}"
         name: "molecule-{{ item.name }}"
+        memory: 2048
         ciuser: molecule
         sshkeys: "{{ sshb_pubkey }}"
         ipconfig:

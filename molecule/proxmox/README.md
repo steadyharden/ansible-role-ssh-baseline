@@ -48,7 +48,9 @@ set +a
 # One distro (fast loop):
 molecule test -s proxmox --platform-name u2404
 
-# All nine platforms (about 6 GB RAM free on the node):
+# All nine platforms (the node needs about 2 GB RAM free per VM; the
+# clones are created with 2048 MB because the first EPEL+fail2ban dnf run
+# on the EL images is OOM-killed on 1024 MB):
 molecule test -s proxmox
 
 # Clean up leftovers if a run died mid-test:
