@@ -11,11 +11,15 @@ driver:
 
 platforms:
   # MOLECULE_DISTRO selects the image so task A8 can loop over the matrix:
-  #   ubuntu2404  -> geerlingguy/docker-ubuntu2404-ansible:latest
-  #   ubuntu2604  -> geerlingguy/docker-ubuntu2604-ansible:latest
-  #   debian12    -> geerlingguy/docker-debian12-ansible:latest
-  #   debian13    -> geerlingguy/docker-debian13-ansible:latest
-  #   rockylinux9 -> geerlingguy/docker-rockylinux9-ansible:latest
+  #   ubuntu2404   -> geerlingguy/docker-ubuntu2404-ansible:latest
+  #   ubuntu2604   -> geerlingguy/docker-ubuntu2604-ansible:latest
+  #   debian12     -> geerlingguy/docker-debian12-ansible:latest
+  #   debian13     -> geerlingguy/docker-debian13-ansible:latest
+  #   rockylinux9  -> geerlingguy/docker-rockylinux9-ansible:latest
+  #   rockylinux10 -> geerlingguy/docker-rockylinux10-ansible:latest
+  # There is no geerlingguy AlmaLinux 10 image; AlmaLinux 10 runs in the
+  # almalinux10 scenario (molecule test -s almalinux10) on the official
+  # almalinux:10 image instead.
   # ASSUMPTION: upstream publishes only the `latest` tag (checked 2026-11-27),
   # so there is no versioned pin to use.
   - name: instance

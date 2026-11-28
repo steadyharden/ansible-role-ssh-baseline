@@ -1,0 +1,6 @@
+# Local test image for the almalinux10 scenario (never pushed anywhere).
+# The official almalinux:10 base image ships neither sudo nor su, while the
+# shared scenario playbooks set become: true (the geerlingguy test images
+# ship sudo). Add sudo so the shared playbooks run unmodified.
+FROM almalinux:10
+RUN dnf install -y sudo && dnf clean all

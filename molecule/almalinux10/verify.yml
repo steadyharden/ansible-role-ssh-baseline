@@ -1,0 +1,5 @@
+---
+# Shared with the default scenario; only the platform differs (see
+# molecule.yml).
+- name: Verify
+  ansible.builtin.import_playbook: ../default/verify.yml

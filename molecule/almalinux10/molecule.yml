@@ -1,0 +1,66 @@
+---
+# Molecule Docker scenario for AlmaLinux 10 (EL 10 support). Everything but
+# the platform is shared with the default scenario: the playbooks here only
+# import the default scenario's playbooks. The platform differs because
+# there is no geerlingguy AlmaLinux 10 image, so this scenario builds a
+# local image from the official almalinux:10 base (Dockerfile.j2 adds sudo,
+# which the shared playbooks' become: true needs and the base image lacks)
+# and boots systemd as the container command (the base default is bash,
+# which would exit at once).
+#
+# Run it with: molecule test -s almalinux10
+#
+# The image is multi-arch. Official EL 10 x86_64 images require an
+# x86-64-v3 CPU; arm64 hosts (for example Apple Silicon) run the native
+# arm64 variant.
+
+dependency:
+  name: galaxy
+
+driver:
+  name: docker
+
+platforms:
+  # ASSUMPTION: the `10` tag tracks the newest 10.x release, so like the
+  # geerlingguy `latest` tags it is a moving target by design. The image is
+  # built locally from Dockerfile.j2 (official base plus sudo) under a
+  # local-only tag, so pre_build_image is off.
+  - name: instance
+    image: sshb-molecule-almalinux10:latest
+    dockerfile: Dockerfile.j2
+    command: /usr/lib/systemd/systemd
+    privileged: true
+    cgroupns_mode: host
+    volumes:
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
+    pre_build_image: false
+
+provisioner:
+  name: ansible
+  inventory:
+    host_vars:
+      instance:
+        sshb_admin_users:
+          - molecule
+        # Containers cannot prove the real socket switch and fresh-login
+        # path; that is the Proxmox scenarios' job (A9/A10). Keeping the
+        # socket state untouched also keeps the container idempotent.
+        sshb_socket_activation: keep
+
+verifier:
+  name: ansible
+
+scenario:
+  test_sequence:
+    - dependency
+    - destroy
+    - syntax
+    - create
+    - prepare
+    # Negative tests (side_effect.yml): refuse empty admin users, keyless
+    # admin users, and unsupported OSes, before the positive converge.
+    - side_effect
+    - converge
+    - idempotence
+    - verify
+    - destroy
