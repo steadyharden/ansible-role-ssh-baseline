@@ -1,6 +1,6 @@
 ---
 # GitHub Actions CI for steadyharden.ssh_baseline (build-plan task A11).
-# Lint, the 7-image Molecule Docker matrix, and a Galaxy release on v* tags.
+# Lint, the 8-image Molecule Docker matrix, and a Galaxy release on v* tags.
 # DOCKER_HOST is intentionally not set: jobs use the runner's local Docker
 # socket. No Proxmox jobs and no self-hosted runner on this public repo.
 name: CI
@@ -42,13 +42,13 @@ jobs:
   molecule:
     runs-on: ubuntu-latest
     strategy:
-      # ASSUMPTION: let all 7 distros finish even when one fails, so a
+      # ASSUMPTION: let all 8 distros finish even when one fails, so a
       # failure report shows the full distro picture.
       fail-fast: false
       matrix:
-        # scenario defaults to the default scenario; almalinux10 has its own
-        # scenario because there is no geerlingguy AlmaLinux 10 image (see
-        # molecule/almalinux10/molecule.yml).
+        # scenario defaults to the default scenario; almalinux10 and
+        # amazonlinux2023 have their own scenarios because there is no
+        # geerlingguy image for them (see molecule/<scenario>/molecule.yml).
         include:
           - distro: ubuntu2404
           - distro: ubuntu2604
@@ -58,6 +58,8 @@ jobs:
           - distro: rockylinux10
           - distro: almalinux10
             scenario: almalinux10
+          - distro: amazonlinux2023
+            scenario: amazonlinux2023
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
@@ -72,8 +74,8 @@ jobs:
 
       - name: Run Molecule tests
         env:
-          # Unused by the almalinux10 scenario, whose molecule.yml pins the
-          # official almalinux:10 image.
+          # Unused by the almalinux10 and amazonlinux2023 scenarios, whose
+          # molecule.yml files pin their own images.
           MOLECULE_DISTRO: ${{ matrix.distro }}
         run: molecule test -s "${{ matrix.scenario || 'default' }}"
 
