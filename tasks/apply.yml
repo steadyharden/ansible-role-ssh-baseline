@@ -71,3 +71,11 @@
       ansible.builtin.systemd_service:
         name: sshb-rollback.timer
         state: stopped
+
+    # The fact must follow the real state: set_fact persists across plays in
+    # the same run, and without this reset a later include of the role (for
+    # example the rollback scenario's intentionally broken apply) would skip
+    # arming entirely and the timer would never fire.
+    - name: Remember that the rollback timer is disarmed
+      ansible.builtin.set_fact:
+        sshb_rollback_armed: false

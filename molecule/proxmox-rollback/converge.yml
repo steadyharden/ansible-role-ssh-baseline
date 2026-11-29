@@ -59,3 +59,19 @@
               Expected failure: the role's fresh-login proof failed with the
               broken AllowUsers config; the armed rollback timer now owns
               the recovery.
+
+        - name: Read the broken drop-in
+          ansible.builtin.slurp:
+            src: /etc/ssh/sshd_config.d/00-steadyharden.conf
+          register: sshb_rb_broken_dropin
+
+        - name: Assert each extra option rendered on its own line
+          # Guards the trim_blocks concatenation regression (task A10): an
+          # extra option must never end up glued to the previous line. That
+          # the play reached the login proof at all also proves the broken
+          # drop-in passed 'sshd -t' (sshd.yml validates before restart).
+          ansible.builtin.assert:
+            that:
+              - sshb_rb_broken_dropin.content | b64decode is search("(?m)^AllowUsers sshb-rollback-proof-nobody$")
+              - sshb_rb_broken_dropin.content | b64decode is not search("noAllowUsers")
+            fail_msg: "extra options are not rendered one per line"
