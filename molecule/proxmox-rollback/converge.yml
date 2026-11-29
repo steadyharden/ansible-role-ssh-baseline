@@ -20,7 +20,7 @@
       # scenario therefore adds the controller's own IP to the jail's
       # ignore list (computed at runtime from the established connection;
       # nothing lab-specific committed).
-      ansible.builtin.command: "ss -tnH '( dport = :22 )'"
+      ansible.builtin.command: "ss -tnH '( sport = :22 )'"
       register: sshb_rb_connections
       changed_when: false
 
