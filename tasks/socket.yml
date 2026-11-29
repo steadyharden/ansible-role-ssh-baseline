@@ -148,6 +148,8 @@
     # explicit service stop signals the main process correctly (journal:
     # "Received signal 15; terminating").
     - name: Stop the ssh service, then the socket, in one call
+      # noqa: command-instead-of-module -- systemd_service accepts no name
+      # list, and the service-first stop must be one transaction.
       ansible.builtin.command: "systemctl stop {{ sshb_service }}.service {{ sshb_service }}.socket"
       changed_when: true
 
