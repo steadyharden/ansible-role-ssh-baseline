@@ -25,12 +25,20 @@
 # restarted and the running configuration is still the old, working one. A
 # leftover timer from an interrupted earlier run makes systemd-run fail here;
 # the play then stops and that old timer stays armed as the safety net.
+# reset-failed clears only stale FAILED units (never a pending timer), which
+# also lets a second include of the role in the same play arm and disarm
+# cleanly after the first one disarmed.
 - name: Arm the rollback timer when the socket switch did not
   when:
     - sshb_rollback_needed | bool
     - not (sshb_rollback_armed | default(false) | bool)
     - not ansible_check_mode
   block:
+    - name: Clear stale failed rollback units before arming
+      ansible.builtin.command: "systemctl reset-failed sshb-rollback.service sshb-rollback.timer"
+      changed_when: false
+      failed_when: false
+
     - name: Arm the rollback timer
       ansible.builtin.command: >-
         systemd-run --unit=sshb-rollback

@@ -70,4 +70,6 @@
           was restored from {{ sshb_rescue_dir }} (restored config passes
           'sshd -t': {{ sshb_rescue_sshd_t.rc == 0 }}).
           sshd -t output:
-          {{ sshb_sshd_validate.stderr | default(sshb_sshd_validate.stdout | default('no output; the template task itself failed validation')) }}
+          {{ sshb_sshd_validate.stderr | default('') | trim or
+             sshb_sshd_validate.stdout | default('') | trim or
+             sshb_sshd_dropin.stderr | default('no output') }}
