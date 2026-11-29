@@ -83,6 +83,45 @@
       {{ sshb_sshd_t.stderr | default(sshb_sshd_t.msg | default('no output')) }}
     success_msg: "The current sshd configuration passes 'sshd -t'."
 
+- name: Refuse to run as root over SSH while root login will be denied
+  # The dead man's switch restores a broken configuration, but it cannot
+  # restore root login: after PermitRootLogin no applies, a root connection
+  # cannot come back to check or fix anything. Docker/exec connections run
+  # as root without SSH, so the refusal applies to SSH connections only.
+  ansible.builtin.fail:
+    msg: >-
+      You are connected over SSH as root, but sshb_permit_root_login is
+      '{{ sshb_permit_root_login }}': after this role applies, root can no
+      longer log in over SSH. Connect as an admin user from sshb_admin_users
+      instead, or set sshb_permit_root_login to 'prohibit-password'.
+  when:
+    - ansible_connection | default("") == "ssh"
+    - ansible_user | default("") == "root"
+    - sshb_permit_root_login == "no"
+
+- name: Read the current sshd port
+  ansible.builtin.command: sshd -T
+  register: sshb_current_effective
+  changed_when: false
+  check_mode: false
+
+- name: Refuse to change the SSH port in place
+  # The fresh-login proof and the rollback path both target sshb_port, but
+  # the current connection and every existing session are on the old port,
+  # and firewalls or socket drop-ins may still bind the old one. The role
+  # refuses an in-place port change instead of risking that split state;
+  # set up the new port out of band first.
+  ansible.builtin.fail:
+    msg: >-
+      sshb_port is {{ sshb_port }} but sshd currently listens on
+      {{ sshb_current_ports }}. Changing the SSH port in place is not
+      supported: the fresh-login proof and the rollback path cannot safely
+      cover it. Keep sshb_port at the current port.
+  vars:
+    sshb_current_ports: >-
+      {{ sshb_current_effective.stdout | regex_findall('(?m)^port (\d+)$') | join(', ') }}
+  when: sshb_port | string not in (sshb_current_effective.stdout | regex_findall('(?m)^port (\d+)$'))
+
 # OpenSSH keeps the first value it reads, so the Include must come before any
 # setting for drop-ins such as 00-steadyharden.conf to take effect. This
 # matches the default sshd_config layout on Ubuntu, Debian, EL, and Amazon

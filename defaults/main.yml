@@ -4,7 +4,9 @@
 
 # Admin users that must already exist with an SSH key; required, must be non-empty.
 sshb_admin_users: []
-# TCP port sshd listens on.
+# TCP port sshd listens on. Must equal the port sshd currently listens on:
+# the role refuses an in-place port change (preflight), because the
+# fresh-login proof and the rollback path cannot safely cover it.
 sshb_port: 22
 # Permit root login: "no", "prohibit-password", or "yes".
 sshb_permit_root_login: "no"
