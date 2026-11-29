@@ -17,7 +17,8 @@ and that the login still works after a reboot.
     (node name), `PROXMOX_STORAGE` (template storage; linked clones share
     it, so it is not passed to the clone), `PROXMOX_BRIDGE` (the bridge the
     templates' NICs attach to; the clones inherit it), and
-    `PROXMOX_VALIDATE_CERTS=false` while the API serves a self-signed cert.
+    `PROXMOX_VALIDATE_CERTS` (default `true`; the lab sets it to `false`
+    while the API serves a self-signed cert).
   - `~/.config/steadyharden/lab.env` — `SHB_TEST_NET` (first three octets),
     `SHB_TEST_GW`, `SHB_TEST_FIRST`, `SHB_TEST_LAST` (the static test block,
     at most 10 addresses). `SHB_TEST_PREFIX` is optional and defaults to

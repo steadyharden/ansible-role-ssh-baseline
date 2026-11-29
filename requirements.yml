@@ -1,0 +1,10 @@
+---
+# Ansible collections the lint and Molecule runs need:
+#   - community.docker: the Molecule docker driver (molecule-plugins[docker]
+#     requires community.docker >= 3.10.2)
+#   - community.proxmox: the proxmox scenario's proxmox_kvm module
+# CI installs this file before ansible-lint and the Molecule matrix so the
+# first run passes; local runs source it via the molecule venv setup.
+collections:
+  - name: community.docker
+  - name: community.proxmox

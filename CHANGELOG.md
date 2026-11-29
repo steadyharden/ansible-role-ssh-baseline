@@ -84,122 +84,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.0] - 2026-11-28
 
-First tagged release.
+First release.
 
 ### Added
 
-- README for v0.1.0 (task A12): why another SSH role, safety features,
-  quick start (install from GitHub at `v0.1.0`, `--check --diff` first,
-  keep a second SSH session open), the full variables table generated from
-  `defaults/main.yml`, a "Tested on" table listing confirmed results only,
-  recovery instructions, and support and license sections. The CI and
-  Galaxy badges are left as a comment until the repository is public and CI
-  has run.
-- GitHub Actions CI workflow (task A11): a lint job, a 5-image Molecule
-  Docker matrix, and a Galaxy import job on `v*` tags. No Proxmox jobs and
-  no self-hosted runner on this public repository.
-- Repository scaffold: role directory layout, lint configuration
-  (`.yamllint`, `.ansible-lint`), placeholder task and template files,
-  Molecule scenario placeholders, and examples.
-- Role task flow (task A3): `tasks/main.yml` include order (assert,
-  preflight, packages, backup, socket, sshd, apply, fail2ban, per-family
-  updates, fact) plus assertions for supported OS and non-empty
-  `sshb_admin_users`, preflight checks (admin users exist with a non-empty
-  `authorized_keys`, optional `sshb_allow_groups` membership, `sshd -t`,
-  drop-in `Include` line, `ssh.socket` state), package installation, and an
-  idempotent timestamped backup of the sshd configuration with a `LATEST`
-  pointer under `sshb_backup_root`.
-- New default `sshb_backup_root` (`/var/backups/steadyharden/ssh`).
-- Socket activation handling and sshd drop-in (task A4):
-  `tasks/socket.yml` switches Ubuntu 24.04+ from `ssh.socket` activation to
-  `ssh.service` (disable and stop the socket, remove leftover socket drop-ins
-  and links, enable and start the service, wait for the port, one retry on
-  "Address already in use") before any sshd config change, only when
-  `sshb_socket_activation: disable`. `tasks/sshd.yml` templates
-  `/etc/ssh/sshd_config.d/00-steadyharden.conf`, validates the full
-  configuration with `sshd -t` in a block/rescue, and restores the `LATEST`
-  backup on failure. New template `00-steadyharden.conf.j2` renders the role
-  settings, `sshb_extra_options` as `Key value` lines, and explicit
-  cipher/MAC lists for `sshb_crypto: modern` on Debian/Ubuntu only (never on
-  the RedHat family).
-- Dead man's switch and handlers (task A5): `tasks/apply.yml` arms a
-  `systemd-run` rollback timer for `sshb_rollback_seconds`, flushes the
-  pending ssh restart, and disarms only after a brand-new SSH login succeeds
-  (`meta: reset_connection` plus `wait_for_connection`). The switch is
-  armed only when the sshd drop-in or the socket-activation state changed,
-  so an unchanged run stays at `changed=0`. New template
-  `sshb-rollback.sh.j2` restores the `LATEST` backup, re-validates with
-  `sshd -t`, and restarts the per-distro service (`ssh`/`sshd`), refusing
-  to restart into a configuration that fails validation. New handlers:
-  `restart ssh`, `restart fail2ban`, and `daemon-reload`.
-- fail2ban, automatic updates, and local fact (task A6): new
-  `tasks/fail2ban.yml` writes `/etc/fail2ban/jail.d/steadyharden.local`
-  (new template, systemd journal backend) and enables the service,
-  installing `epel-release` and the fail2ban packages on the RedHat family;
-  `tasks/updates_debian.yml` writes `/etc/apt/apt.conf.d/20auto-upgrades`
-  and `52steadyharden-unattended-upgrades` (new templates) with `#clear`
-  directives so APT origin lists do not add up across files, security-only
-  origins, and `Automatic-Reboot`/`Automatic-Reboot-Time`;
-  `tasks/updates_redhat.yml` writes `/etc/dnf/automatic.conf` (new
-  template; security upgrades applied), a dnf-automatic timer drop-in, and,
-  when `sshb_auto_reboot` is on, an auto-reboot service and timer running
-  `needs-restarting -r || systemctl reboot` at `sshb_auto_reboot_time`;
-  `tasks/fact.yml` writes `/etc/ansible/facts.d/steadyharden_ssh.fact` with
-  the role version, a settings hash, and a date that changes only when the
-  settings hash does, keeping the fact idempotent. Every managed file
-  carries the "Managed by steadyharden.ssh_baseline" header (as a
-  `managed_by` key in the JSON fact). `tasks/main.yml` now ends with a
-  handler flush.
-- Docker Molecule scenario (task A7): `molecule/default` converges the role
-  on a privileged systemd container (`geerlingguy/docker-
-  ${MOLECULE_DISTRO:-ubuntu2404}-ansible`, ready for the A8 matrix over
-  ubuntu2404, ubuntu2604, debian12, debian13 and rockylinux9) with
-  `sshb_admin_users: [molecule]` and `sshb_socket_activation: keep`.
-  `prepare.yml` creates the admin user with a throwaway test-only key
-  generated inside the container. `verify.yml` checks the effective `sshd -T`
-  settings, the fail2ban sshd jail, security-only update origins, and the
-  backup/rollback/fact artifacts; the fresh-login and socket-switch proofs
-  stay in the Proxmox scenarios (A9/A10) and are marked skipped there with a
-  comment. A new `side_effect.yml` runs as the scenario's `side_effect` step
-  before the converge and proves the three refusal messages: empty
-  `sshb_admin_users`, an admin user without a key, and an unsupported OS
-  (simulated by overriding the distribution facts).
+- SSH hardening through a single drop-in,
+  `/etc/ssh/sshd_config.d/00-steadyharden.conf`: key-only authentication,
+  no root login, bounded auth attempts and login grace time, keepalive
+  timeouts, and forwarding off by default. Optional explicit cipher/MAC
+  lists on Debian/Ubuntu via `sshb_crypto: modern` (the RedHat family keeps
+  crypto-policies). Extra settings through `sshb_extra_options`.
+- Ubuntu 24.04+ socket-activation handling: switch from `ssh.socket` to a
+  plain `ssh.service` before any config change (`sshb_socket_activation`,
+  default `disable`), including cleanup of leftover socket drop-ins and
+  links.
+- fail2ban with an sshd jail (EPEL on the RedHat family).
+- Automatic security updates: unattended-upgrades on Debian/Ubuntu,
+  dnf-automatic on the RedHat family, security-only by default, with an
+  opt-in auto-reboot (`sshb_auto_reboot`).
+- Lockout protection on every run: preflight refuses hosts whose admin
+  users do not exist or lack an authorized key; every change is backed up
+  to a timestamped directory under `/var/backups/steadyharden/ssh` with a
+  `LATEST` pointer; a `systemd-run` dead man's switch (default 180
+  seconds) restores the previous configuration — socket switch included —
+  unless a brand-new SSH login proves the new one works.
+- A local fact at `/etc/ansible/facts.d/steadyharden_ssh.fact` with the
+  role version and a settings hash.
+- Supported targets: Ubuntu 24.04 and 26.04, Debian 12 and 13, Rocky Linux
+  9, AlmaLinux 9. See the README "Tested on" table for confirmed runs.
+- Molecule Docker test scenario with idempotence and refusal (negative)
+  tests, and a GitHub Actions CI workflow (lint, Docker matrix, Galaxy
+  import on `v*` tags).
 
 ### Fixed
 
-- Create `/etc/systemd/system/dnf-automatic.timer.d` before writing the
-  dnf-automatic timer drop-in (task A8): EL 9 ships no packaged drop-in
-  there and the template module does not create parent directories, so the
-  RedHat updates path failed on a fresh Rocky 9 with "Destination directory
-  /etc/systemd/system/dnf-automatic.timer.d does not exist". The rockylinux9
-  matrix run now converges with idempotence changed=0.
-
-- Ensure `/etc/ansible/facts.d` exists before writing the
-  `steadyharden_ssh` local fact (task A7): package-managed Ansible creates
-  it, but a minimal host (for example a fresh container) may not have it,
-  and the fact write failed there with "Destination directory
-  /etc/ansible/facts.d does not exist".
-
-- Arm the dead man's switch before the socket switch (task A5-fix): the
-  rollback timer is now armed in `tasks/socket.yml` before
-  `ssh.socket` is stopped, and the socket files it removes (socket drop-ins
-  and the `ssh.service.requires/ssh.socket` link) are backed up first into
-  a `socket/` subfolder of the current backup directory with a
-  `socket-switched` marker. `sshb-rollback` reads that marker and reverts
-  the switch (restore drop-ins, `daemon-reload`, stop and disable
-  `ssh.service`, enable and start `ssh.socket`, verify it is active) instead
-  of doing a plain restart, so a host that loses SSH during the switch
-  self-restores its socket activation. The script install moved to
-  `tasks/main.yml` so it precedes both arming sites, and a
-  `sshb_rollback_armed` fact guarantees the timer is armed at most once per
-  run.
-
-- Read gathered facts through `ansible_facts[...]` instead of injected
-  top-level `ansible_*` variables (follow-up to task A8): ansible-core
-  deprecates INJECT_FACTS_AS_VARS, and the top-level form printed a
-  deprecation warning on every run. Covers `os_family`, `distribution`,
-  `distribution_version`, `distribution_major_version` and `date_time` in
-  the role tasks, the sshd drop-in template, and the Docker scenario; no
-  behavior change. The unsupported-OS negative test now overrides the
-  distribution keys inside `ansible_facts` so the simulation still reaches
-  the role's assert.
+- EL 9: create the dnf-automatic timer drop-in directory before writing
+  the drop-in.
+- Create `/etc/ansible/facts.d` when the host does not have it.
+- Arm the rollback timer before the socket switch, with the socket state
+  backed up so a mid-switch failure self-restores socket activation.
+- Read gathered facts through `ansible_facts[...]` instead of the
+  deprecated injected `ansible_*` variables.

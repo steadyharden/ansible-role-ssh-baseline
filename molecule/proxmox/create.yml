@@ -10,10 +10,9 @@
   gather_facts: false
   module_defaults:
     group/community.proxmox.proxmox:
-      # The lab's Proxmox API serves a self-signed certificate today; enable
-      # validation (and PROXMOX_VALIDATE_CERTS=true) once a CA-issued
-      # certificate is in place.
-      validate_certs: false
+      # Follows PROXMOX_VALIDATE_CERTS (default true); the lab sets it to
+      # false while its API serves a self-signed certificate.
+      validate_certs: "{{ lookup('ansible.builtin.env', 'PROXMOX_VALIDATE_CERTS') | default(true) | bool }}"
   vars:
     sshb_vmid_guard_min: "{{ lookup('ansible.builtin.env', 'SHB_TEST_VMID_MIN') | int }}"
     sshb_vmid_guard_max: "{{ lookup('ansible.builtin.env', 'SHB_TEST_VMID_MAX') | int }}"

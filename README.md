@@ -117,7 +117,7 @@ a generic server; anything that could disrupt workloads is off by default.
 | Variable | Default | Description |
 |---|---|---|
 | `sshb_admin_users` | `[]` | Admin users that must already exist with an SSH key; required, must be non-empty. |
-| `sshb_port` | `22` | TCP port sshd listens on. |
+| `sshb_port` | `22` | TCP port sshd listens on. Must equal the current port — the role refuses an in-place port change (see preflight), because the fresh-login proof and rollback cannot safely cover it. |
 | `sshb_permit_root_login` | `no` | Permit root login: `"no"`, `"prohibit-password"`, or `"yes"`. |
 | `sshb_password_authentication` | `false` | Allow password authentication. |
 | `sshb_kbd_interactive_authentication` | `false` | Allow keyboard-interactive (PAM) authentication. |
@@ -190,12 +190,13 @@ The role is built so that a bad change restores itself:
 3. Wait about three minutes, then log in again. The host should be back on
    its previous configuration.
 
-To restore manually on the host:
+To restore manually on the host, run the installed rollback script
+directly — it restores the newest backup listed in `LATEST`, validates it
+with `sshd -t` first, restarts SSH, and reverts a socket switch if the
+interrupted run had made one:
 
 ```bash
-cat /var/backups/steadyharden/ssh/LATEST        # shows the newest backup directory
-cp -a "$(cat /var/backups/steadyharden/ssh/LATEST)"/. /etc/ssh/
-sshd -t && systemctl restart ssh                # 'sshd' on Rocky/Alma
+sudo /usr/local/sbin/sshb-rollback
 ```
 
 If you hit a problem, please open a GitHub issue with the failure output
