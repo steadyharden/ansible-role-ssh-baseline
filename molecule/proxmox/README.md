@@ -36,6 +36,33 @@ Every variable above has a documentation-range example default in
 `local-lvm`, `vmbr0`), so nothing lab-specific is committed. Only the
 SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX clone VMID guard range is committed, as a safety guard.
 
+## Rollback scenario (`molecule/proxmox-rollback`)
+
+Same platform setup as this scenario (create.yml/destroy.yml are symlinks
+here; same env vars and VMID guard), but the sequence drops `idempotence`
+because the converge is meant to fail internally. It proves the dead man's
+switch end to end:
+
+1. Converge a good baseline, then apply a config whose `AllowUsers` entry
+   names a user that does not exist, so the role's own fresh-login proof
+   fails with the rollback timer armed.
+2. After ~200 seconds: assert the timer fired ("rollback complete" in the
+   journal), a fresh key login works, the drop-in matches the `LATEST`
+   backup, and exactly one `sshd` process owns the SSH port.
+3. Simulate an interrupted run: write a drop-in with an unbindable
+   `ListenAddress` (a documentation TEST-NET-3 address), arm the timer the
+   way the role does, restart into a dead listener, and never disarm.
+4. After another ~200 seconds, assert the same restore proof again.
+
+Run one platform the same way:
+
+```bash
+molecule test -s proxmox-rollback --platform-name u2404
+```
+
+This scenario needs Proxmox, so CI does not run it (the CI workflow covers
+Docker only); it stays a local/owner-run proof.
+
 ## Running
 
 ```bash

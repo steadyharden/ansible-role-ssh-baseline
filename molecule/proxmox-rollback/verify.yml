@@ -1,0 +1,172 @@
+---
+# Verification for the Proxmox rollback scenario (build-plan task A10).
+# Cycle 1: the converge armed the timer and broke logins; this playbook
+# waits for the timer to fire, then proves the restore. Cycle 2 simulates
+# an interrupted run: a broken drop-in is written, the timer is armed the
+# same way the role arms it, sshd is restarted into a dead listener (an
+# unbindable ListenAddress), and no disarm happens - the timer must
+# restore everything on its own. The SSH client checks are delegated to
+# localhost because they prove the login from the controller's side.
+
+- name: Verify the rollback after the broken converge (cycle 1)
+  hosts: all
+  vars:
+    sshb_verify_ssh_opts: >-
+      -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
+      -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
+  tasks:
+    - name: Wait for the armed rollback timer to fire
+      ansible.builtin.pause:
+        seconds: 200
+
+    - name: Fresh SSH login works after the rollback
+      ansible.builtin.command: >-
+        ssh {{ sshb_verify_ssh_opts }} -i {{ ansible_private_key_file }}
+        {{ ansible_user }}@{{ ansible_host }} true
+      changed_when: false
+      delegate_to: localhost
+
+    - name: Read the rollback journal
+      ansible.builtin.command: "journalctl -u sshb-rollback.service --no-pager"
+      register: sshb_rollback_log
+      changed_when: false
+      become: true
+
+    - name: Assert the rollback timer fired and completed
+      ansible.builtin.assert:
+        that:
+          - sshb_rollback_log.stdout is search("rollback complete")
+        fail_msg: "The rollback timer did not complete: {{ sshb_rollback_log.stdout_lines }}"
+
+    - name: Assert the drop-in matches the LATEST backup
+      ansible.builtin.shell: >-
+        diff /etc/ssh/sshd_config.d/00-steadyharden.conf
+        "$(cat /var/backups/steadyharden/ssh/LATEST)/sshd_config.d/00-steadyharden.conf"
+      changed_when: false
+      become: true
+
+    - name: Assert the breaking AllowUsers entry is gone
+      ansible.builtin.command: "grep AllowUsers /etc/ssh/sshd_config.d/00-steadyharden.conf"
+      register: sshb_allowusers_leftover
+      changed_when: false
+      failed_when: sshb_allowusers_leftover.rc == 0
+      become: true
+
+    - name: Assert exactly one listener process owns the SSH port
+      ansible.builtin.command: "ss -ltnpH '( sport = :22 )'"
+      register: sshb_listeners_after_rollback
+      changed_when: false
+      become: true
+
+    - name: Check the listener count and owner
+      ansible.builtin.assert:
+        that:
+          - sshb_listeners_after_rollback.stdout | length > 0
+          - sshb_listeners_after_rollback.stdout | regex_findall('\("([^"]+)",pid=') | unique == ["sshd"]
+        fail_msg: "Unexpected listeners on the SSH port: {{ sshb_listeners_after_rollback.stdout_lines }}"
+
+- name: Simulate an interrupted run with a dead listener (cycle 2)
+  hosts: all
+  become: true
+  tasks:
+    - name: Write a drop-in whose ListenAddress cannot bind
+      # 203.0.113.1 is a documentation address (TEST-NET-3); sshd cannot
+      # bind it here, so the restart leaves no listener at all.
+      ansible.builtin.copy:
+        content: |
+          # Written by the proxmox-rollback scenario to simulate a run
+          # interrupted after the drop-in was written but before disarm.
+          ListenAddress 203.0.113.1
+        dest: /etc/ssh/sshd_config.d/00-steadyharden.conf
+        owner: root
+        group: root
+        mode: "0644"
+        validate: "sshd -t -f %s"
+
+    - name: Clear stale failed rollback units before arming
+      ansible.builtin.command: "systemctl reset-failed sshb-rollback.service sshb-rollback.timer"
+      changed_when: false
+      failed_when: false
+
+    - name: Arm the rollback timer the way the role does
+      ansible.builtin.command: >-
+        systemd-run --unit=sshb-rollback
+        --description="SteadyHarden ssh baseline rollback"
+        --on-active=180
+        /usr/local/sbin/sshb-rollback
+      changed_when: true
+
+    - name: Restart ssh into the broken configuration
+      # The bind fails, ssh.service ends up failed, and port 22 closes; the
+      # current connection survives (KillMode=process), like an operator's
+      # session would. The timer stays armed: this is the interrupted run.
+      ansible.builtin.systemd_service:
+        name: "{{ (ansible_facts['os_family'] == 'Debian') | ternary('ssh.service', 'sshd.service') }}"
+        state: restarted
+      register: sshb_broken_restart
+      failed_when: false
+
+    - name: Check that no listener survives on the SSH port
+      ansible.builtin.command: "ss -ltnH '( sport = :22 )'"
+      register: sshb_no_listener_after_break
+      changed_when: false
+
+    - name: Assert the broken restart failed and left no listener
+      ansible.builtin.assert:
+        that:
+          - sshb_broken_restart.msg is search("Unable to (re)?start service")
+          - sshb_no_listener_after_break.stdout | length == 0
+        fail_msg: >-
+          The broken restart did not fail as expected:
+          {{ sshb_broken_restart.msg | default('') }}; listeners left:
+          {{ sshb_no_listener_after_break.stdout_lines | default([]) }}
+
+- name: Verify the interrupted run restored itself (cycle 2)
+  hosts: all
+  vars:
+    sshb_verify_ssh_opts: >-
+      -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
+      -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
+  tasks:
+    - name: Wait for the armed rollback timer to fire
+      ansible.builtin.pause:
+        seconds: 200
+
+    - name: Fresh SSH login works after the interrupted run restored itself
+      ansible.builtin.command: >-
+        ssh {{ sshb_verify_ssh_opts }} -i {{ ansible_private_key_file }}
+        {{ ansible_user }}@{{ ansible_host }} true
+      changed_when: false
+      delegate_to: localhost
+
+    - name: Read the rollback journal after the interrupted run
+      ansible.builtin.command: "journalctl -u sshb-rollback.service --no-pager"
+      register: sshb_rollback_log_cycle2
+      changed_when: false
+      become: true
+
+    - name: Assert the timer fired again and completed
+      ansible.builtin.assert:
+        that:
+          - sshb_rollback_log_cycle2.stdout | regex_findall("rollback complete") | length >= 2
+        fail_msg: "Expected two completed rollbacks, got: {{ sshb_rollback_log_cycle2.stdout_lines }}"
+
+    - name: Assert the drop-in matches the LATEST backup again
+      ansible.builtin.shell: >-
+        diff /etc/ssh/sshd_config.d/00-steadyharden.conf
+        "$(cat /var/backups/steadyharden/ssh/LATEST)/sshd_config.d/00-steadyharden.conf"
+      changed_when: false
+      become: true
+
+    - name: Assert exactly one listener process owns the SSH port again
+      ansible.builtin.command: "ss -ltnpH '( sport = :22 )'"
+      register: sshb_listeners_cycle2
+      changed_when: false
+      become: true
+
+    - name: Check the listener count and owner again
+      ansible.builtin.assert:
+        that:
+          - sshb_listeners_cycle2.stdout | length > 0
+          - sshb_listeners_cycle2.stdout | regex_findall('\("([^"]+)",pid=') | unique == ["sshd"]
+        fail_msg: "Unexpected listeners on the SSH port: {{ sshb_listeners_cycle2.stdout_lines }}"

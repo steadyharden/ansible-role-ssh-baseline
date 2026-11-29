@@ -1,0 +1,60 @@
+---
+# Molecule Proxmox rollback scenario for steadyharden.ssh_baseline
+# (build-plan task A10). Proves the dead man's switch on real VMs: after a
+# good baseline converge, a deliberately broken sshd config locks logins
+# out; the armed rollback timer then restores the previous configuration
+# and a fresh login works again. A second cycle simulates an interrupted
+# run (drop-in written, connection lost before disarm). The same env vars
+# and safety guards as molecule/proxmox apply (see its README); create.yml
+# and destroy.yml are symlinks to that scenario. idempotence is left out
+# of the sequence on purpose: the converge is meant to fail internally.
+
+dependency:
+  name: galaxy
+
+driver:
+  name: default
+  managed: true
+
+platforms:
+  # Same platform set as molecule/proxmox: clone VMIDs double as the static
+  # IP offsets (SHB_TEST_FIRST + (vmid - SHB_TEST_VMID_MIN)); SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX is a safety
+  # guard, not a lab-specific value.
+  - name: u2404
+    vmid: "${SHB_TEST_VMID_U2404}"
+  - name: u2604
+    vmid: "${SHB_TEST_VMID_U2604}"
+  - name: d12
+    vmid: "${SHB_TEST_VMID_D12}"
+  - name: d13
+    vmid: "${SHB_TEST_VMID_D13}"
+  - name: rocky9
+    vmid: "${SHB_TEST_VMID_ROCKY9}"
+  - name: alma9
+    vmid: "${SHB_TEST_VMID_ALMA9}"
+  - name: alma10
+    vmid: "${SHB_TEST_VMID_ALMA10}"
+  - name: rocky10
+    vmid: "${SHB_TEST_VMID_ROCKY10}"
+  - name: al2023
+    vmid: "${SHB_TEST_VMID_AL2023}"
+
+provisioner:
+  name: ansible
+  inventory:
+    group_vars:
+      all:
+        sshb_admin_users:
+          - molecule
+
+verifier:
+  name: ansible
+
+scenario:
+  test_sequence:
+    - dependency
+    - syntax
+    - create
+    - converge
+    - verify
+    - destroy

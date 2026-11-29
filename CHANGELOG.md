@@ -40,6 +40,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Proxmox rollback Molecule scenario (`molecule/proxmox-rollback`, task
+  A10): an automated proof that the dead man's switch restores SSH access
+  after a lockout. On real VMs it converges a good baseline, applies a
+  config whose `AllowUsers` names a nonexistent user (the role's own
+  fresh-login proof fails with the timer armed), waits for the timer, and
+  asserts the restore: fresh key login works, the drop-in matches the
+  `LATEST` backup, the bad option is gone, and exactly one `sshd` process
+  owns the SSH port. A second cycle simulates an interrupted run (broken
+  `ListenAddress` drop-in, timer armed, dead listener, no disarm) and
+  asserts the same restore. `create.yml`/`destroy.yml` are symlinks to the
+  proxmox scenario; `idempotence` is dropped from the sequence because the
+  converge is meant to fail internally. Proxmox-only, so CI does not run
+  it.
 - Proxmox VM Molecule scenario (`molecule/proxmox`, build-plan task A9):
   real VMs cloned from the lab templates as linked clones (VMIDs guarded to
   SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX, static IPs from the lab block) and converged over real SSH.
