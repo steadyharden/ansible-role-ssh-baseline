@@ -10,11 +10,29 @@
 
 - name: Verify the rollback after the broken converge (cycle 1)
   hosts: all
+  gather_facts: false
   vars:
     sshb_verify_ssh_opts: >-
       -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
       -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
+  pre_tasks:
+    # The converge's broken apply left the timer armed with SSH dead or
+    # refusing logins; gathering facts needs the listener back, so wait for
+    # the banner (from the controller, no agent facts needed) first.
+    - name: Wait for the SSH banner to come back
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: 22
+        search_regex: OpenSSH
+        delay: 10
+        timeout: 300
+      delegate_to: localhost
+
+    - name: Gather facts after the listener is back
+      ansible.builtin.setup:
   tasks:
+    # sshd never died in cycle 1 (AllowUsers refuses auth, the listener
+    # stays up), so only the pause guarantees the 180 s timer has fired.
     - name: Wait for the armed rollback timer to fire
       ansible.builtin.pause:
         seconds: 200
@@ -123,10 +141,25 @@
 
 - name: Verify the interrupted run restored itself (cycle 2)
   hosts: all
+  gather_facts: false
   vars:
     sshb_verify_ssh_opts: >-
       -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
       -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
+  pre_tasks:
+    # Same as cycle 1: the interrupted run left port 22 dead; wait for the
+    # rollback to bring the banner back before gathering facts.
+    - name: Wait for the SSH banner to come back
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: 22
+        search_regex: OpenSSH
+        delay: 10
+        timeout: 300
+      delegate_to: localhost
+
+    - name: Gather facts after the listener is back
+      ansible.builtin.setup:
   tasks:
     - name: Wait for the armed rollback timer to fire
       ansible.builtin.pause:

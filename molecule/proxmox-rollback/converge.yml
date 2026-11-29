@@ -13,13 +13,29 @@
   hosts: all
   become: true
   tasks:
+    - name: Learn the controller's source IP from this SSH connection
+      # The broken apply below fails its fresh-login proof with real auth
+      # failures, and the freshly installed fail2ban would ban the
+      # controller, turning later checks into "connection refused". The
+      # scenario therefore adds the controller's own IP to the jail's
+      # ignore list (computed at runtime, nothing lab-specific committed).
+      ansible.builtin.command: printenv SSH_CONNECTION
+      register: sshb_rb_ssh_connection
+      changed_when: false
+
     - name: Apply the role from this checkout
       ansible.builtin.include_role:
         name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+      vars:
+        sshb_fail2ban_ignoreip: "{{ ['127.0.0.1/8', '::1', sshb_rb_ssh_connection.stdout.split()[0] ~ '/32'] }}"
 
 - name: Break logins with the rollback timer armed
   hosts: all
   become: true
+  vars:
+    # The baseline already switched socket activation; keep it out of the
+    # broken run so the break changes exactly one thing (the drop-in).
+    sshb_socket_activation: keep
   tasks:
     - name: Apply the role with an AllowUsers entry that locks everyone out
       block:
