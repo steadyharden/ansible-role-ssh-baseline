@@ -138,20 +138,18 @@
       ansible.builtin.systemd_service:
         daemon_reload: true
 
-    # Stop the service BEFORE the socket, in one systemctl transaction with
-    # the service listed first. Stopping the socket first makes systemd
-    # deactivate the service without reaping the socket-triggered sshd
-    # (journal: "Found left-over process ... remains running after unit
-    # stopped"); the orphaned listener then holds the port and a later
-    # service start dies with "Address already in use" (captured on Ubuntu
-    # 24.04, task A9). An explicit service stop signals the main process
-    # correctly (journal: "Received signal 15; terminating").
+    # Stop the service BEFORE the socket, in one systemctl call with the
+    # service listed first (the systemd module accepts no name list).
+    # Stopping the socket first makes systemd deactivate the service
+    # without reaping the socket-triggered sshd (journal: "Found left-over
+    # process ... remains running after unit stopped"); the orphaned
+    # listener then holds the port and a later service start dies with
+    # "Address already in use" (captured on Ubuntu 24.04, task A9). An
+    # explicit service stop signals the main process correctly (journal:
+    # "Received signal 15; terminating").
     - name: Stop the ssh service, then the socket, in one call
-      ansible.builtin.systemd_service:
-        name:
-          - "{{ sshb_service }}.service"
-          - "{{ sshb_service }}.socket"
-        state: stopped
+      ansible.builtin.command: "systemctl stop {{ sshb_service }}.service {{ sshb_service }}.socket"
+      changed_when: true
 
     - name: Disable ssh.socket
       ansible.builtin.systemd_service:
