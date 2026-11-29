@@ -27,7 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   option was concatenated onto it (for example `AllowAgentForwarding
   noListenAddress 203.0.113.1`), and `sshd -t` correctly rejected the
   file. Any use of `sshb_extra_options` hit this; found by the A9
-  lockout-rollback proof.
+  lockout-rollback proof. The extras are now rendered with a
+  `map`/`join` expression that carries its own newline, safe under
+  Ansible's `trim_blocks=True` templating.
 - `sshb_auto_reboot` on the RedHat family now installs the package that
   provides `needs-restarting`, which none of the supported images ship by
   default: `yum-utils` on Rocky/Alma 9 and 10, `dnf-utils` on Amazon Linux
