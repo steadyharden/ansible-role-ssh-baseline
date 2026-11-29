@@ -18,16 +18,19 @@
       # failures, and the freshly installed fail2ban would ban the
       # controller, turning later checks into "connection refused". The
       # scenario therefore adds the controller's own IP to the jail's
-      # ignore list (computed at runtime, nothing lab-specific committed).
-      ansible.builtin.command: printenv SSH_CONNECTION
-      register: sshb_rb_ssh_connection
+      # ignore list (computed at runtime from the established connection;
+      # nothing lab-specific committed).
+      ansible.builtin.command: "ss -tnH '( dport = :22 )'"
+      register: sshb_rb_connections
       changed_when: false
 
     - name: Apply the role from this checkout
       ansible.builtin.include_role:
         name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
       vars:
-        sshb_fail2ban_ignoreip: "{{ ['127.0.0.1/8', '::1', sshb_rb_ssh_connection.stdout.split()[0] ~ '/32'] }}"
+        sshb_fail2ban_ignoreip: >-
+          {{ ['127.0.0.1/8', '::1',
+              sshb_rb_connections.stdout | regex_search(':\d+\s+(\d+\.\d+\.\d+\.\d+):', '\1') | first ~ '/32'] }}
 
 - name: Break logins with the rollback timer armed
   hosts: all
