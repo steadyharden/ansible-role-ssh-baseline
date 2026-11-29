@@ -16,9 +16,15 @@
       -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
       -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
   pre_tasks:
-    # The converge's broken apply left the timer armed with SSH dead or
-    # refusing logins; gathering facts needs the listener back, so wait for
-    # the banner (from the controller, no agent facts needed) first.
+    # sshd never died in cycle 1 (AllowUsers refuses auth, the listener
+    # stays up), so only the pause guarantees the 180 s timer has fired.
+    # pause runs controller-side and needs no connection.
+    - name: Wait for the armed rollback timer to fire
+      ansible.builtin.pause:
+        seconds: 200
+
+    # Gathering facts needs the restored listener; wait for the banner
+    # (from the controller, no agent facts needed) first.
     - name: Wait for the SSH banner to come back
       ansible.builtin.wait_for:
         host: "{{ ansible_host }}"
@@ -31,12 +37,6 @@
     - name: Gather facts after the listener is back
       ansible.builtin.setup:
   tasks:
-    # sshd never died in cycle 1 (AllowUsers refuses auth, the listener
-    # stays up), so only the pause guarantees the 180 s timer has fired.
-    - name: Wait for the armed rollback timer to fire
-      ansible.builtin.pause:
-        seconds: 200
-
     - name: Fresh SSH login works after the rollback
       ansible.builtin.command: >-
         ssh {{ sshb_verify_ssh_opts }} -i {{ ansible_private_key_file }}
@@ -147,8 +147,13 @@
       -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
       -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
   pre_tasks:
-    # Same as cycle 1: the interrupted run left port 22 dead; wait for the
-    # rollback to bring the banner back before gathering facts.
+    # The interrupted run left port 22 dead; the pause (controller-side)
+    # covers the 180 s timer, then the banner wait proves the listener is
+    # back before facts are gathered.
+    - name: Wait for the armed rollback timer to fire
+      ansible.builtin.pause:
+        seconds: 200
+
     - name: Wait for the SSH banner to come back
       ansible.builtin.wait_for:
         host: "{{ ansible_host }}"
@@ -161,10 +166,6 @@
     - name: Gather facts after the listener is back
       ansible.builtin.setup:
   tasks:
-    - name: Wait for the armed rollback timer to fire
-      ansible.builtin.pause:
-        seconds: 200
-
     - name: Fresh SSH login works after the interrupted run restored itself
       ansible.builtin.command: >-
         ssh {{ sshb_verify_ssh_opts }} -i {{ ansible_private_key_file }}
