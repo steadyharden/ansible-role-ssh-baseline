@@ -45,6 +45,10 @@
     - name: Take the complete backup backup.yml skipped
       when: not sshb_backup_needed | bool
       block:
+        # LATEST is about to move: never while an earlier timer is armed.
+        - name: Refuse to repoint LATEST while a rollback timer is armed
+          ansible.builtin.include_tasks: timer_guard.yml
+
         - name: Create the timestamped backup directory
           ansible.builtin.file:
             path: "{{ sshb_backup_dir }}"
@@ -74,6 +78,10 @@
             dest: "{{ sshb_backup_root }}/LATEST"
             mode: "0644"
           changed_when: false
+
+    - name: Remember the snapshot the rollback timer must restore
+      ansible.builtin.set_fact:
+        sshb_backup_snapshot_dir: "{{ sshb_backup_dir }}"
 
     - name: Create the socket backup subfolder
       ansible.builtin.file:
@@ -120,12 +128,14 @@
       failed_when: false
       when: not ansible_check_mode
 
+    # The timer carries the immutable snapshot path; systemd-run still fails
+    # closed when the unit name is already in use.
     - name: Arm the rollback timer before the socket switch
       ansible.builtin.command: >-
         systemd-run --unit=sshb-rollback
         --description="SteadyHarden ssh baseline rollback"
         --on-active={{ sshb_rollback_seconds }}
-        /usr/local/sbin/sshb-rollback
+        /usr/local/sbin/sshb-rollback {{ sshb_backup_snapshot_dir }}
       changed_when: true
       when: not ansible_check_mode
 

@@ -122,17 +122,6 @@
       {{ sshb_current_effective.stdout | regex_findall('(?m)^port (\d+)$') | join(', ') }}
   when: sshb_port | string not in (sshb_current_effective.stdout | regex_findall('(?m)^port (\d+)$'))
 
-# OpenSSH keeps the first value it reads, so the Include must come before any
-# setting for drop-ins such as 00-steadyharden.conf to take effect. This
-# matches the default sshd_config layout on Ubuntu, Debian, EL, and Amazon
-# Linux 2023.
-- name: Ensure sshd_config includes the drop-in directory
-  ansible.builtin.lineinfile:
-    path: "{{ sshb_sshd_config }}"
-    insertbefore: BOF
-    line: "Include {{ sshb_sshd_config_d }}/*.conf"
-    validate: "sshd -t -f %s"
-
 # noqa next line: command-instead-of-module — the systemd module cannot report the enablement state of a unit.
 - name: Check whether ssh.socket is enabled
   ansible.builtin.command: systemctl is-enabled ssh.socket  # noqa: command-instead-of-module

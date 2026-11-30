@@ -30,6 +30,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lockout-rollback proof. The extras are now rendered with a
   `map`/`join` expression that carries its own newline, safe under
   Ansible's `trim_blocks=True` templating.
+- The dead man's switch could be skipped on a second include of the role
+  in the same play: the `sshb_rollback_armed` fact outlived the disarm, so
+  the next change never armed the timer. The fact is now reset when the
+  timer is disarmed (found by the A10 lockout proof; the timer then fires
+  and restores login as designed on Ubuntu 24.04).
+- `sshb-rollback` now runs `systemctl reset-failed` on the ssh service
+  before its restart, and logs `systemctl status` if the restart still
+  fails, so a service left failed or in the start limit by a broken
+  configuration cannot block the restore.
+- `sshb-rollback` recreates `/run/sshd` (Debian family) before its
+  `sshd -t` check: a failed ssh service removes the directory, which made
+  the check fail and the restore refuse to restart sshd. Both restart
+  paths (plain restart and socket-switch revert) are covered by the one
+  check.
+- `sshb-rollback` on the RedHat family now runs `restorecon` on the
+  restored `sshd_config` and `sshd_config.d`. `cp -a` kept the backup
+  copy's SELinux label, so confined sshd could not read its configuration
+  after a rollback ("sshd_config: Permission denied") and stayed down on
+  Rocky and Alma 9 and 10, while `sshd -t` (run unconfined) still passed.
+- sshd is no longer restarted by a handler. The `restart ssh` handler fired
+  from the final `flush_handlers` even when arming the rollback timer had
+  failed, restarting sshd on a new configuration with no safety net. The
+  restart now happens only in `tasks/apply.yml`, after the timer is armed,
+  and never in check mode.
+- The `Include <sshd_config.d>/*.conf` line is now added to `sshd_config`
+  after the backup and after the rollback script is installed (it used to
+  be written in preflight, before the backup, so a rollback could not
+  remove it). A run that only adds the Include now arms the rollback timer
+  and proves a fresh login too.
+- A retry can no longer redirect a pending rollback. The role now fails
+  before taking a backup or repointing `LATEST` while an earlier
+  `sshb-rollback` timer is still armed or running, and never stops or
+  resets that timer. New timers are armed with the immutable snapshot
+  directory as an argument, and `sshb-rollback` restores from that path
+  (it must be a year-named directory directly under `sshb_backup_root`
+  holding `sshd_config` and `sshd_config.d`). Running the script by hand
+  without an argument still uses `LATEST`.
+- `sshb-rollback` on the RedHat family treats `restorecon` as mandatory
+  when SELinux is Enforcing: it relabels the backup copy first and exits
+  non-zero, without touching live files, if that fails or `restorecon` is
+  missing; a failed relabel of the restored files also exits non-zero and
+  does not restart sshd. In Permissive mode a failure only warns.
+- The role now fails if the rollback timer is no longer armed (or the
+  rollback is running) after the fresh-login proof, instead of disarming
+  and reporting success for a configuration the rollback may have already
+  replaced.
+- The `sshb-rollback` ssh.socket revert starts `ssh.service` again when
+  enabling or starting `ssh.socket` fails after the service was stopped, so
+  the host keeps an SSH listener; it logs `systemctl status` for both units
+  and exits non-zero.
 - `sshb_auto_reboot` on the RedHat family now installs the package that
   provides `needs-restarting`, which none of the supported images ship by
   default: `yum-utils` on Rocky/Alma 9 and 10, `dnf-utils` on Amazon Linux
@@ -39,6 +89,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no package. Molecule verifies the provider stays absent on the default
   converge and is present (with the auto-reboot timer enabled) after a
   converge with `sshb_auto_reboot: true` on the RedHat family.
+- fail2ban is now configured and started while the rollback timer is armed,
+  before the fresh-login proof, instead of after the disarm. A bad jail or
+  a ban of the controller used to cut SSH with nothing to roll it back. The
+  backup snapshot now records the jail, and whether fail2ban was active and
+  enabled; `sshb-rollback` restores or removes the jail, unbans all
+  addresses, and restarts (or stops) fail2ban from it. There is no
+  `restart fail2ban` handler any more, and a jail change alone now arms the
+  timer. Behaviour with `sshb_fail2ban_enabled: false` is unchanged.
+- Molecule `proxmox` scenario: the banner wait in `create.yml` now uses
+  `ignore_errors: true` instead of `failed_when: false`, so the reboot-once
+  fallback actually triggers (Ubuntu 26.04 first-boot NIC rename race).
 
 ### Added
 

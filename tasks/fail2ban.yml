@@ -1,35 +1,17 @@
 ---
 # fail2ban jail and service for steadyharden.ssh_baseline (build-plan task A6).
+# Included from apply.yml while the rollback timer is armed, BEFORE the
+# fresh-login proof, so a bad jail or a ban of the controller makes the proof
+# fail and the timer fire (sshb-rollback restores the jail from the snapshot
+# and restarts or stops fail2ban). The packages are installed earlier by
+# packages.yml and fail2ban_install.yml. No handler restarts fail2ban: a
+# deferred restart would run after the timer is disarmed.
 # The jail reads from the journal via the systemd backend, so no logpath is
-# needed and it works on every supported distro. On the RedHat family the
-# packages live in EPEL: epel-release ships in the distro repos, and
-# sshb_fail2ban_packages (vars/RedHat.yml) carries fail2ban plus its systemd
-# backend package.
+# needed and it works on every supported distro.
 
 - name: Configure fail2ban
   when: sshb_fail2ban_enabled | bool
   block:
-    # epel-release ships in the stock repos on EL 9 and EL 10. EPEL 10
-    # carries fail2ban 1.1.0, and the install pulls only from
-    # baseos/appstream/extras/epel (verified on Rocky 10.3 and AlmaLinux
-    # 10.3), so CRB is not required and the role does not enable it.
-    # Amazon Linux 2023 is skipped here: it has no EPEL and does not need
-    # it, because its stock amazonlinux repo already carries fail2ban 1.1.0
-    # and fail2ban-systemd (verified on the amazonlinux:2023 image).
-    - name: Install the EPEL release on the RedHat family
-      ansible.builtin.dnf:
-        name: epel-release
-        state: present
-      when:
-        - ansible_facts['os_family'] == "RedHat"
-        - ansible_facts['distribution'] != "Amazon"
-
-    - name: Install the fail2ban packages on the RedHat family
-      ansible.builtin.dnf:
-        name: "{{ sshb_fail2ban_packages }}"
-        state: present
-      when: ansible_facts['os_family'] == "RedHat"
-
     - name: Write the steadyharden fail2ban jail
       ansible.builtin.template:
         src: jail.d-steadyharden.local.j2
@@ -37,21 +19,35 @@
         owner: root
         group: root
         mode: "0644"
-      notify: restart fail2ban
+      register: sshb_fail2ban_jail
 
     - name: Enable and start the fail2ban service
       ansible.builtin.systemd_service:
         name: fail2ban.service
         enabled: true
         state: started
+      register: sshb_fail2ban_service
 
-    # The jail lands on disk before the service starts above, so a fresh
-    # install already runs it; later jail edits restart fail2ban through the
-    # handler at the end of the role. Under --check the jail may not exist
-    # yet (first run), so the rc check only hard-fails on real runs.
+    # A service that was already running must be restarted to load a changed
+    # jail; a freshly started one already read it. Runs now, in the armed
+    # window, never as a handler.
+    - name: Restart fail2ban to load the changed jail
+      ansible.builtin.systemd_service:
+        name: fail2ban.service
+        state: restarted
+      when:
+        - sshb_fail2ban_jail.changed
+        - not sshb_fail2ban_service.changed
+
+    # Under --check the jail may not exist yet (first run), so the rc check
+    # only hard-fails on real runs. The client socket can lag a restart, so
+    # retry briefly.
     - name: Check that the fail2ban sshd jail is active
       ansible.builtin.command: fail2ban-client status sshd
       register: sshb_fail2ban_status
       changed_when: false
       check_mode: false
+      retries: 10
+      delay: 1
+      until: ansible_check_mode or sshb_fail2ban_status.rc == 0
       failed_when: (not ansible_check_mode) and sshb_fail2ban_status.rc != 0

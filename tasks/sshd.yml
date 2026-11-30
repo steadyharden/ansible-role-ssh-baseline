@@ -2,11 +2,25 @@
 # Write the sshd drop-in and prove the whole configuration still parses.
 # The 00- prefix makes the drop-in win over later files such as
 # 50-cloud-init.conf, because OpenSSH keeps the first value it reads.
-# Handlers are NOT flushed here; apply.yml flushes them behind the dead
-# man's switch (task A5).
+# sshd is NOT restarted here: apply.yml restarts it only after the rollback
+# timer is armed (task A5). There is deliberately no restart handler.
 
 - name: Write and validate the sshd drop-in
   block:
+    # Runs after the backup and after the rollback script is installed, so a
+    # failure here is restored from the snapshot by the rescue below. OpenSSH
+    # keeps the first value it reads, so the Include must come before any
+    # setting for drop-ins such as 00-steadyharden.conf to take effect. This
+    # matches the default sshd_config layout on Ubuntu, Debian, EL, and
+    # Amazon Linux 2023. A change here arms the rollback timer (apply.yml).
+    - name: Ensure sshd_config includes the drop-in directory
+      ansible.builtin.lineinfile:
+        path: "{{ sshb_sshd_config }}"
+        insertbefore: BOF
+        line: "Include {{ sshb_sshd_config_d }}/*.conf"
+        validate: "sshd -t -f %s"
+      register: sshb_sshd_include
+
     - name: Template the 00-steadyharden.conf sshd drop-in
       ansible.builtin.template:
         src: 00-steadyharden.conf.j2
@@ -16,7 +30,6 @@
         mode: "0644"
         validate: sshd -t -f %s
       register: sshb_sshd_dropin
-      notify: restart ssh
 
     - name: Validate the complete sshd configuration
       ansible.builtin.command: sshd -t

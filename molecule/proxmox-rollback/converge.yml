@@ -50,28 +50,18 @@
               AllowUsers: "sshb-rollback-proof-nobody"
       rescue:
         # Expected: the role restarts sshd with the broken config and its
-        # own fresh-login proof (wait_for_connection) fails. The rollback
-        # timer stays armed and must restore the good configuration on its
-        # own; the verify playbook checks that after the timer fires.
+        # own fresh-login proof (wait_for_connection) fails - which also
+        # proves the broken drop-in passed 'sshd -t' (sshd.yml validates
+        # before restarting), so an extra option glued onto the previous
+        # line (the trim_blocks regression fixed in task A10) would stop
+        # the scenario here: verify finds no completed rollback. The
+        # rollback timer stays armed and must restore the good
+        # configuration on its own; the verify playbook checks that after
+        # the timer fires. NOTE: tasks in this rescue run
+        # without a host connection - the VM is locked out by design.
         - name: Note the expected lockout failure
           ansible.builtin.debug:
             msg: >-
               Expected failure: the role's fresh-login proof failed with the
               broken AllowUsers config; the armed rollback timer now owns
               the recovery.
-
-        - name: Read the broken drop-in
-          ansible.builtin.slurp:
-            src: /etc/ssh/sshd_config.d/00-steadyharden.conf
-          register: sshb_rb_broken_dropin
-
-        - name: Assert each extra option rendered on its own line
-          # Guards the trim_blocks concatenation regression (task A10): an
-          # extra option must never end up glued to the previous line. That
-          # the play reached the login proof at all also proves the broken
-          # drop-in passed 'sshd -t' (sshd.yml validates before restart).
-          ansible.builtin.assert:
-            that:
-              - sshb_rb_broken_dropin.content | b64decode is search("(?m)^AllowUsers sshb-rollback-proof-nobody$")
-              - sshb_rb_broken_dropin.content | b64decode is not search("noAllowUsers")
-            fail_msg: "extra options are not rendered one per line"

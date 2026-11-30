@@ -139,7 +139,7 @@
         delay: 5
         timeout: 300
       register: sshb_ssh_banner_wait
-      failed_when: false
+      ignore_errors: true
       loop: "{{ sshb_platforms }}"
       loop_control:
         label: "molecule-{{ item.name }} ({{ item.address }})"

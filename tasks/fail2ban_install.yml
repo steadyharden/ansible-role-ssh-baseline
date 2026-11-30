@@ -1,0 +1,29 @@
+---
+# Install the fail2ban packages on the RedHat family (build-plan task A6).
+# This runs before the backup and before anything can arm the rollback timer,
+# like packages.yml. On Debian and Ubuntu the package comes from packages.yml.
+# The jail itself is written later, inside the armed rollback window
+# (fail2ban.yml, included from apply.yml).
+# epel-release ships in the stock repos on EL 9 and EL 10. EPEL 10
+# carries fail2ban 1.1.0, and the install pulls only from
+# baseos/appstream/extras/epel (verified on Rocky 10.3 and AlmaLinux
+# 10.3), so CRB is not required and the role does not enable it.
+# Amazon Linux 2023 is skipped for EPEL: it has no EPEL and does not need
+# it, because its stock amazonlinux repo already carries fail2ban 1.1.0
+# and fail2ban-systemd (verified on the amazonlinux:2023 image).
+
+- name: Install fail2ban on the RedHat family
+  when:
+    - sshb_fail2ban_enabled | bool
+    - ansible_facts['os_family'] == "RedHat"
+  block:
+    - name: Install the EPEL release on the RedHat family
+      ansible.builtin.dnf:
+        name: epel-release
+        state: present
+      when: ansible_facts['distribution'] != "Amazon"
+
+    - name: Install the fail2ban packages on the RedHat family
+      ansible.builtin.dnf:
+        name: "{{ sshb_fail2ban_packages }}"
+        state: present

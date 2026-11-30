@@ -6,7 +6,14 @@
 # {{ sshb_rollback_seconds }} seconds (before the ssh.socket switch in
 # tasks/socket.yml, or before the sshd restart in tasks/apply.yml). If no
 # fresh SSH login proves the new state in time, this script restores the
-# LATEST backup and restarts the ssh service.
+# backup snapshot it was armed with and restarts the ssh service.
+#
+# Usage: sshb-rollback [SNAPSHOT_DIR]
+# The role passes the immutable snapshot directory it armed with, so a later
+# run that writes a new snapshot or repoints LATEST cannot change what a
+# pending timer restores. Without an argument (manual use) the directory
+# LATEST points at is used. Either way the path must resolve to a directory
+# directly below {{ sshb_backup_root }} whose name starts with the year.
 #
 # When the armed run also switched ssh.socket activation to the plain
 # service, the backup directory carries a 'socket-switched' marker and this
@@ -15,6 +22,14 @@
 # {{ sshb_service }}.service, then enables and starts {{ sshb_service }}.socket
 # and verifies it is active. The revert only applies where that socket unit
 # exists (Ubuntu 24.04+); the marker is never written elsewhere.
+#
+# fail2ban: the role configures fail2ban while the timer is armed, before the
+# fresh-login proof, so a bad jail or a ban of the controller also ends here.
+# When the snapshot has a fail2ban/ record, this script first puts the jail
+# back (restores the copy, or removes the file if it did not exist), unbans
+# everything, and restarts fail2ban (or stops it, and disables it, if it was
+# not active or enabled before). That step is best effort and never blocks
+# the sshd restore below.
 # Output lands in the journal:
 #   journalctl -u sshb-rollback.service
 
@@ -32,28 +47,111 @@ log() {
   echo "sshb-rollback: $*"
 }
 
-if [[ ! -f "${latest_file}" ]]; then
-  log "ERROR: ${latest_file} is missing; nothing restored, nothing restarted."
+log_status() {
+  systemctl status "$1" --no-pager 2>&1 | sed 's/^/sshb-rollback:   /'
+}
+
+snapshot="${1:-}"
+if [[ -z "${snapshot}" ]]; then
+  if [[ ! -f "${latest_file}" ]]; then
+    log "ERROR: no snapshot given and ${latest_file} is missing; nothing restored, nothing restarted."
+    exit 1
+  fi
+  snapshot="$(tr -d '[:space:]' < "${latest_file}")"
+fi
+
+# Restore only from a timestamped directory directly below backup_root; the
+# timestamp starts with the year (YYYY...). Resolving the path first rules
+# out '..' and symlinks that point elsewhere.
+backup_root_real="$(realpath -e -- "${backup_root}" 2>/dev/null)"
+latest="$(realpath -e -- "${snapshot}" 2>/dev/null)"
+if [[ -z "${backup_root_real}" || -z "${latest}" || ! -d "${latest}" \
+      || "$(dirname -- "${latest}")" != "${backup_root_real}" \
+      || "$(basename -- "${latest}")" != 2* ]]; then
+  log "ERROR: '${snapshot}' is not a backup directly under ${backup_root}; refusing to restore."
   exit 1
 fi
 
-latest="$(tr -d '[:space:]' < "${latest_file}")"
+# Undo the fail2ban changes of the failed run, from the snapshot's record.
+# Best effort: problems are logged and the sshd restore continues.
+restore_fail2ban() {
+  local f2b="${latest}/fail2ban"
+  local jail="/etc/fail2ban/jail.d/steadyharden.local"
+  if [[ ! -f "${f2b}/recorded" ]]; then
+    log "no fail2ban record in ${latest}; leaving fail2ban alone"
+    return 0
+  fi
+  log "restoring the fail2ban state from ${f2b}"
+  if [[ -f "${f2b}/steadyharden.local" ]]; then
+    cp -a "${f2b}/steadyharden.local" "${jail}" \
+      || { log "ERROR: could not restore ${jail}"; return 1; }
+  else
+    rm -f -- "${jail}" || { log "ERROR: could not remove ${jail}"; return 1; }
+  fi
+{% if ansible_facts['os_family'] == 'RedHat' %}
+  if command -v restorecon >/dev/null 2>&1; then
+    restorecon -F "${jail}" 2>/dev/null || true
+  fi
+{% endif %}
+  if ! systemctl cat fail2ban.service >/dev/null 2>&1; then
+    return 0
+  fi
+  # Bans survive a restart through fail2ban's database: clear them first so
+  # the controller is not banned again by the restart.
+  if fail2ban-client ping >/dev/null 2>&1; then
+    fail2ban-client unban --all >/dev/null 2>&1 \
+      || log "WARN: could not unban all addresses"
+  fi
+  if [[ -f "${f2b}/was-active" ]]; then
+    systemctl reset-failed fail2ban.service >/dev/null 2>&1 || true
+    systemctl restart fail2ban.service \
+      || { log "ERROR: could not restart fail2ban.service"; return 1; }
+  else
+    systemctl stop fail2ban.service \
+      || { log "ERROR: could not stop fail2ban.service"; return 1; }
+  fi
+  if [[ ! -f "${f2b}/was-enabled" ]]; then
+    systemctl disable fail2ban.service >/dev/null 2>&1 || true
+  fi
+  return 0
+}
 
-# Restore only from a timestamped directory directly below backup_root; the
-# timestamp starts with the year (YYYY...), which also rules out '..'.
-case "${latest}" in
-  "${backup_root}"/2*) ;;
-  *)
-    log "ERROR: LATEST points at '${latest}', not a backup under ${backup_root}; refusing to restore."
-    exit 1
-    ;;
-esac
+restore_fail2ban || log "WARN: fail2ban recovery incomplete; continuing with the sshd restore."
 
 if [[ ! -f "${latest}/sshd_config" || ! -d "${latest}/sshd_config.d" ]]; then
   log "ERROR: backup ${latest} is incomplete; refusing to restore."
   exit 1
 fi
 
+{% if ansible_facts['os_family'] == 'RedHat' %}
+# 'cp -a' carries the backup copy's SELinux label (a /var/backups type) onto
+# the restored files, and confined sshd then cannot read its own
+# configuration ("sshd_config: Permission denied"). Where SELinux is
+# Enforcing, relabelling is mandatory: prove restorecon works on the backup
+# copy BEFORE any live file is replaced, and fail (touching nothing) if not.
+selinux_mode="Disabled"
+if command -v getenforce >/dev/null 2>&1; then
+  selinux_mode="$(getenforce 2>/dev/null || echo Disabled)"
+fi
+if [[ "$(cat /sys/fs/selinux/enforce 2>/dev/null)" == "1" ]]; then
+  selinux_mode="Enforcing"
+fi
+
+if [[ "${selinux_mode}" == "Enforcing" ]]; then
+  if ! command -v restorecon >/dev/null 2>&1; then
+    log "ERROR: SELinux is Enforcing but restorecon is missing; nothing restored, nothing restarted."
+    exit 1
+  fi
+  if ! restorecon -RF "${latest}/sshd_config" "${latest}/sshd_config.d"; then
+    log "ERROR: restorecon failed on the backup copy under ${latest} (SELinux Enforcing); nothing restored, nothing restarted."
+    exit 1
+  fi
+elif [[ "${selinux_mode}" == "Permissive" ]] && command -v restorecon >/dev/null 2>&1; then
+  restorecon -RF "${latest}/sshd_config" "${latest}/sshd_config.d" \
+    || log "WARN: restorecon failed on the backup copy (SELinux Permissive); continuing."
+fi
+
+{% endif %}
 log "restoring the sshd configuration from ${latest}"
 
 if ! cp -a "${latest}/sshd_config" "${sshd_config}"; then
@@ -72,6 +170,26 @@ if ! cp -a "${latest}/sshd_config.d" "${sshd_config_d}"; then
   exit 1
 fi
 
+{% if ansible_facts['os_family'] == 'RedHat' %}
+# Reset the labels of the restored live files to the policy defaults.
+if [[ "${selinux_mode}" == "Enforcing" ]]; then
+  if ! restorecon -RF "${sshd_config}" "${sshd_config_d}"; then
+    log "ERROR: restorecon failed on the restored files (SELinux Enforcing); confined sshd could not read them. NOT restarting ${service}. Manual repair needed."
+    exit 1
+  fi
+elif [[ "${selinux_mode}" == "Permissive" ]] && command -v restorecon >/dev/null 2>&1; then
+  restorecon -RF "${sshd_config}" "${sshd_config_d}" \
+    || log "WARN: restorecon failed; the restored files may keep a wrong SELinux label."
+fi
+
+{% endif %}
+{% if ansible_facts['os_family'] == 'Debian' %}
+# Debian/Ubuntu sshd needs its privilege-separation directory for 'sshd -t'.
+# A failed ssh service removes it (RuntimeDirectory cleanup), so recreate it.
+# RedHat-family sshd uses /usr/share/empty.sshd, which stays in place.
+install -d -m 0755 -o root -g root /run/sshd
+
+{% endif %}
 # Never restart into a configuration that does not parse: a failed start
 # would leave the host with no sshd at all. This guards BOTH restart paths
 # below (the plain service restart and the socket-switch revert).
@@ -107,16 +225,28 @@ if [[ -f "${latest}/${marker_name}" ]]; then
   if ! systemctl disable "${service}.service"; then
     log "WARN: could not disable ${service}.service; continuing."
   fi
+  # From here the service is stopped: if the socket cannot take over, start
+  # the service again so the host is not left without a listener.
+  socket_ok=1
   if ! systemctl enable "${service}.socket"; then
     log "ERROR: could not enable ${service}.socket."
-    exit 1
-  fi
-  if ! systemctl start "${service}.socket"; then
+    socket_ok=0
+  elif ! systemctl start "${service}.socket"; then
     log "ERROR: could not start ${service}.socket."
-    exit 1
-  fi
-  if ! systemctl is-active "${service}.socket" >/dev/null; then
+    socket_ok=0
+  elif ! systemctl is-active "${service}.socket" >/dev/null; then
     log "ERROR: ${service}.socket is not active after the revert."
+    socket_ok=0
+  fi
+  if [[ "${socket_ok}" -ne 1 ]]; then
+    log "restoring a listener: starting ${service}.service again"
+    if systemctl start "${service}.service"; then
+      log "WARN: ${service}.service is listening again, but ${service}.socket activation was NOT restored. Manual repair needed."
+    else
+      log "ERROR: could not start ${service}.service either; there may be no SSH listener. Manual repair needed."
+    fi
+    log_status "${service}.socket"
+    log_status "${service}.service"
     exit 1
   fi
 
@@ -124,8 +254,14 @@ if [[ -f "${latest}/${marker_name}" ]]; then
   exit 0
 fi
 
+# An interrupted run can leave the service failed or in the start-limit
+# state (the broken configuration made it crash-loop); systemd refuses a
+# plain restart then. reset-failed clears only that bookkeeping.
+systemctl reset-failed "${service}.service" >/dev/null 2>&1 || true
+
 if ! systemctl restart "${service}.service"; then
-  log "ERROR: systemctl restart ${service} failed."
+  log "ERROR: systemctl restart ${service} failed:"
+  log_status "${service}.service"
   exit 1
 fi
 

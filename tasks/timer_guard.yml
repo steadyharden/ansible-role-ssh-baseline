@@ -1,0 +1,34 @@
+---
+# Refuse to continue while an earlier rollback timer is still armed (or its
+# rollback is running). A pending timer owns the recovery of the last failed
+# run; taking a new backup or repointing LATEST now, or arming a second
+# timer, could change what that rollback restores. This never stops, disables
+# or resets the pending timer: the play fails and the old timer stays armed.
+# Read-only, so it also runs under --check.
+
+- name: Check whether the rollback timer is still armed
+  ansible.builtin.command: systemctl is-active sshb-rollback.timer  # noqa: command-instead-of-module
+  register: sshb_guard_timer
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Check whether a rollback is running
+  ansible.builtin.command: systemctl is-active sshb-rollback.service  # noqa: command-instead-of-module
+  register: sshb_guard_service
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Refuse to continue while an earlier rollback timer is armed
+  ansible.builtin.fail:
+    msg: >-
+      An earlier sshb-rollback timer is still armed or its rollback is still
+      running (timer: {{ sshb_guard_timer.stdout | trim }}, service:
+      {{ sshb_guard_service.stdout | trim }}). No backup was taken and LATEST
+      was not changed. Wait for it to fire and finish (about
+      {{ sshb_rollback_seconds }} seconds), check 'journalctl -u
+      sshb-rollback.service', then run the role again.
+  when: >-
+    sshb_guard_timer.rc == 0
+    or (sshb_guard_service.stdout | trim) in ['active', 'activating', 'deactivating']

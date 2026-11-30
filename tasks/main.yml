@@ -16,6 +16,9 @@
 - name: Install required packages
   ansible.builtin.include_tasks: packages.yml
 
+- name: Install fail2ban on the RedHat family
+  ansible.builtin.include_tasks: fail2ban_install.yml
+
 - name: Back up the current sshd configuration
   ansible.builtin.include_tasks: backup.yml
 
@@ -30,17 +33,20 @@
     group: root
     mode: "0700"
 
+# Records the fail2ban pre-change state in the snapshot (for the rollback
+# script) and decides whether the fail2ban step needs the timer. The jail and
+# service are changed later, in apply.yml, while the timer is armed.
+- name: Record the fail2ban state before anything is armed
+  ansible.builtin.include_tasks: fail2ban_prepare.yml
+
 - name: Handle ssh socket activation
   ansible.builtin.include_tasks: socket.yml
 
 - name: Write the sshd drop-in configuration
   ansible.builtin.include_tasks: sshd.yml
 
-- name: Apply the configuration behind the dead man's switch
+- name: Apply sshd and fail2ban behind the dead man's switch
   ansible.builtin.include_tasks: apply.yml
-
-- name: Configure fail2ban
-  ansible.builtin.include_tasks: fail2ban.yml
 
 - name: Configure automatic updates on Debian and Ubuntu
   ansible.builtin.include_tasks: updates_debian.yml
@@ -53,8 +59,9 @@
 - name: Write the steadyharden_ssh local fact
   ansible.builtin.include_tasks: fact.yml
 
-# Run handlers notified by the fail2ban and updates tasks (restart fail2ban,
-# daemon-reload) before the play moves on. apply.yml already flushed the ssh
-# restart behind the dead man's switch; a flush here is a no-op then.
+# Run handlers notified by the updates tasks (daemon-reload) before the play
+# moves on. Neither sshd nor fail2ban is restarted by a handler: apply.yml
+# restarts sshd and (via fail2ban.yml) fail2ban itself, only after the
+# rollback timer is armed and before the fresh-login proof.
 - name: Flush role handlers
   ansible.builtin.meta: flush_handlers
