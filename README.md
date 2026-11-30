@@ -203,8 +203,9 @@ and make no claim.
 The role is built so that a bad change restores itself. The apply order is:
 
 1. Back up the sshd configuration (and record the fail2ban state) to a new
-   timestamped snapshot. The role refuses to start if an earlier rollback
-   timer is still armed.
+   timestamped snapshot only when the live configuration differs from the
+   `LATEST` snapshot (otherwise `LATEST` is reused). The role refuses to start
+   if an earlier rollback timer is still armed.
 2. Arm the rollback timer (default 180 seconds, `sshb_rollback_seconds`)
    with that exact snapshot directory. It is armed before the `ssh.socket`
    switch on Ubuntu 24.04+, or otherwise before the sshd restart.
