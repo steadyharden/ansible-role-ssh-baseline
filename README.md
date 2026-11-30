@@ -31,14 +31,17 @@ fresh-login check fails, the host puts its old configuration back on its own.
   USER first.") instead of continuing.
 - **Backup before any change.** The current sshd configuration is copied to
   `/var/backups/steadyharden/ssh/<timestamp>/`, and the path is recorded in
-  `/var/backups/steadyharden/ssh/LATEST`.
+  `/var/backups/steadyharden/ssh/LATEST`. The snapshot also records the
+  fail2ban jail file and whether fail2ban was running and enabled, so the
+  rollback can put those back.
 - **Validate before reload.** The full configuration is checked with
   `sshd -t` before any restart; on failure the backup is restored and the
   run stops with the validator's output.
-- **Dead man's switch.** Before restarting SSH, the role arms a
-  `systemd-run` timer (default 180 seconds, `sshb_rollback_seconds`). It
-  then drops its own connection and proves a *fresh* login works before
-  disarming the timer. If the fresh login fails, the host restores itself.
+- **Dead man's switch.** Before restarting SSH or changing fail2ban, the
+  role arms a `systemd-run` timer (default 180 seconds,
+  `sshb_rollback_seconds`). It then drops its own connection and proves a
+  *fresh* login works before disarming the timer. If the fresh login fails,
+  the host restores itself.
 - **Ubuntu 24.04+ socket activation handled.** When `ssh.socket` is in use,
   the role switches to `ssh.service` (including leftover drop-ins and links)
   *before* changing any configuration — the rollback covers this switch too.
@@ -127,7 +130,7 @@ a generic server; anything that could disrupt workloads is off by default.
 | `sshb_client_alive_count_max` | `2` | Unanswered keepalives before the client connection is dropped. |
 | `sshb_allow_groups` | `[]` | Groups allowed to log in via SSH; empty means no `AllowGroups` restriction. |
 | `sshb_x11_forwarding` | `false` | Allow X11 forwarding. |
-| `sshb_allow_tcp_forwarding` | `no` | Allow TCP forwarding: `"no"`, `"local"`, `"remote"`, or `"yes"`. |
+| `sshb_allow_tcp_forwarding` | `no` | Allow TCP forwarding: `"no"`, `"local"`, `"remote"`, or `"yes"`. See [TCP forwarding](#tcp-forwarding-proxyjump-and-vs-code-remote-ssh). |
 | `sshb_allow_agent_forwarding` | `false` | Allow SSH agent forwarding. |
 | `sshb_crypto` | `distro` | Crypto policy: `"distro"` (leave to the distro/crypto-policies) or `"modern"` (explicit lists, Ubuntu/Debian only). |
 | `sshb_extra_options` | `{}` | Extra sshd config options rendered as `Key value` lines. |
@@ -143,6 +146,25 @@ a generic server; anything that could disrupt workloads is off by default.
 | `sshb_auto_reboot` | `false` | Reboot automatically when updates require it. On the RedHat family this installs the `needs-restarting` provider (`yum-utils`, or `dnf-utils` on Amazon Linux 2023) from the distro's stock repos; installed only when this is on. |
 | `sshb_auto_reboot_time` | `03:{{ ... }}` (minute spread per host) | Daily auto-reboot time; the minute is spread deterministically per host. |
 | `sshb_backup_root` | `/var/backups/steadyharden/ssh` | Directory holding the timestamped sshd config backups and the `LATEST` pointer file. |
+
+### TCP forwarding, ProxyJump and VS Code Remote SSH
+
+The default is `sshb_allow_tcp_forwarding: "no"`, which writes
+`AllowTcpForwarding no` to the sshd drop-in. With that setting, clients that
+tunnel through the host stop working: `ssh -J` / `ProxyJump` through this
+host, `ssh -L` and `ssh -R` port forwards, and VS Code Remote SSH (it sets
+up a forwarded connection to its server). To allow them, override the
+variable. `"local"` is enough for `ProxyJump` and for most VS Code Remote SSH
+use; use `"yes"` only if you also need remote (`-R`) forwards:
+
+```yaml
+- role: steadyharden.ssh_baseline
+  vars:
+    sshb_admin_users: [deploy]
+    sshb_allow_tcp_forwarding: local   # or "yes" to allow -R as well
+```
+
+A bastion host that others jump through needs this override on the bastion.
 
 ## Tested on
 
@@ -178,25 +200,60 @@ and make no claim.
 
 ## If something goes wrong
 
-The role is built so that a bad change restores itself:
+The role is built so that a bad change restores itself. The apply order is:
 
-1. Before restarting SSH, a rollback timer is armed (default 180 seconds,
-   `sshb_rollback_seconds`).
-2. If the fresh-login check fails, the play fails **and** the timer fires
-   `/usr/local/sbin/sshb-rollback` on the host. The script restores the
-   newest backup listed in `/var/backups/steadyharden/ssh/LATEST`, re-checks
-   it with `sshd -t`, restarts SSH, and — if the run had switched
-   `ssh.socket` to `ssh.service` — reverts that switch too.
-3. Wait about three minutes, then log in again. The host should be back on
-   its previous configuration.
+1. Back up the sshd configuration (and record the fail2ban state) to a new
+   timestamped snapshot. The role refuses to start if an earlier rollback
+   timer is still armed.
+2. Arm the rollback timer (default 180 seconds, `sshb_rollback_seconds`)
+   with that exact snapshot directory. It is armed before the `ssh.socket`
+   switch on Ubuntu 24.04+, or otherwise before the sshd restart.
+3. With the timer armed, configure fail2ban and restart sshd. Neither is
+   restarted by a handler.
+4. Drop the connection and prove a brand-new SSH login works.
+5. Check the timer is still armed, then disarm it. If the timer already
+   fired (or the rollback is running), the play fails instead, because the
+   login may have been served by the restored configuration.
+
+If any step between arming and disarming fails, the timer fires
+`/usr/local/sbin/sshb-rollback` on the host. The script restores the
+snapshot it was armed with, even if a later run has since moved `LATEST`.
+In order, it:
+
+- puts the fail2ban jail (`/etc/fail2ban/jail.d/steadyharden.local`) back
+  from the snapshot, or removes it if it did not exist before; runs
+  `fail2ban-client unban --all`; then restores fail2ban's previous state
+  (restarted if it was running, stopped if not, and disabled if it was not
+  enabled). This step is best effort and never blocks the sshd restore;
+- restores `sshd_config` and replaces the whole `sshd_config.d` directory
+  from the snapshot, which removes the role's `00-steadyharden.conf` drop-in
+  and the `Include` line it added;
+- on the RedHat family, relabels the restored files with `restorecon`. When
+  SELinux is Enforcing, `restorecon` must succeed on the backup copy before
+  any live file is touched, and again on the restored files; otherwise the
+  script stops without restarting sshd. When SELinux is Permissive, a
+  `restorecon` failure only logs a warning. On Debian and Ubuntu it
+  recreates `/run/sshd`;
+- re-checks the restored configuration with `sshd -t` and does not restart
+  sshd if it fails;
+- if the run had switched `ssh.socket` to `ssh.service`, reverts that
+  switch (restores the socket drop-ins and links, reloads systemd, stops and
+  disables `ssh.service`, enables and starts `ssh.socket`, and checks it is
+  active; if that fails it starts `ssh.service` again so a listener
+  remains). Otherwise it restarts the ssh service.
+
+Wait about three minutes, then log in again. The host should be back on its
+previous configuration. The script writes to the journal:
+`journalctl -u sshb-rollback.service`.
 
 To restore manually on the host, run the installed rollback script
-directly — it restores the newest backup listed in `LATEST`, validates it
-with `sshd -t` first, restarts SSH, and reverts a socket switch if the
-interrupted run had made one:
+directly. With no argument it uses the snapshot that `LATEST` points at;
+you can also pass a snapshot directory directly below
+`/var/backups/steadyharden/ssh/`:
 
 ```bash
 sudo /usr/local/sbin/sshb-rollback
+sudo /usr/local/sbin/sshb-rollback /var/backups/steadyharden/ssh/<timestamp>
 ```
 
 If you hit a problem, please open a GitHub issue with the failure output
