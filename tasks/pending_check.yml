@@ -1,0 +1,11 @@
+---
+# Gate in front of every mutating step after arming. Fails hard (and changes
+# nothing) unless the rollback transaction is still pending: COMPLETE snapshot,
+# timer still waiting, rollback not started, not committed. The check takes the
+# same lock as the rollback, so it cannot interleave with a firing rollback.
+# Read-only, so check_mode: false.
+
+- name: Confirm the rollback transaction is still pending
+  ansible.builtin.command: "/usr/local/sbin/sshb-rollback --check {{ sshb_backup_snapshot_dir }}"
+  changed_when: false
+  check_mode: false

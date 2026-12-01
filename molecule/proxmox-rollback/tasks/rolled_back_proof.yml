@@ -1,0 +1,86 @@
+---
+# Test helper for the proxmox-rollback scenario: the shared proof that a
+# rollback of the snapshot named in sshb_rb_snap completed and left a healthy
+# host. Included by verify.yml after the host is reachable again and facts
+# are gathered. Optional variable sshb_rb_listener_allowed (default ["sshd"])
+# lists the process names that may own the SSH port (socket activation adds
+# "systemd"). Every check is read-only.
+
+- name: Fresh SSH login from the controller works after the rollback
+  ansible.builtin.command: >-
+    ssh -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
+    -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
+    -i {{ ansible_private_key_file }} {{ ansible_user }}@{{ ansible_host }} true
+  changed_when: false
+  delegate_to: localhost
+  become: false
+
+- name: Look for the snapshot markers
+  ansible.builtin.stat:
+    path: "{{ sshb_rb_snap }}/{{ item }}"
+  register: sshb_rb_markers
+  loop: [COMPLETE, ROLLBACK_STARTED, ROLLBACK_DONE, ROLLBACK_FAILED, COMMITTED]
+  become: true
+
+- name: Assert the transaction completed its rollback and was never committed
+  ansible.builtin.assert:
+    that:
+      - (sshb_rb_markers.results | selectattr('item', 'equalto', 'COMPLETE') | first).stat.exists
+      - (sshb_rb_markers.results | selectattr('item', 'equalto', 'ROLLBACK_STARTED') | first).stat.exists
+      - (sshb_rb_markers.results | selectattr('item', 'equalto', 'ROLLBACK_DONE') | first).stat.exists
+      - not (sshb_rb_markers.results | selectattr('item', 'equalto', 'ROLLBACK_FAILED') | first).stat.exists
+      - not (sshb_rb_markers.results | selectattr('item', 'equalto', 'COMMITTED') | first).stat.exists
+    fail_msg: "Unexpected markers in {{ sshb_rb_snap }}: {{ sshb_rb_markers.results | selectattr('stat.exists') | map(attribute='item') | list }}"
+    success_msg: "{{ sshb_rb_snap }} has COMPLETE, ROLLBACK_STARTED and ROLLBACK_DONE (ROLLBACK_DONE confirmed)."
+
+- name: Read the rollback journal
+  ansible.builtin.command: "journalctl -u sshb-rollback.service --no-pager"
+  register: sshb_rollback_log
+  changed_when: false
+  become: true
+
+- name: Assert the timer rolled back exactly this snapshot
+  ansible.builtin.assert:
+    that:
+      - ('restoring the sshd configuration from ' ~ sshb_rb_snap) in sshb_rollback_log.stdout
+      - sshb_rollback_log.stdout is search("rollback complete")
+    fail_msg: "The rollback of {{ sshb_rb_snap }} is not in the journal: {{ sshb_rollback_log.stdout_lines[-30:] }}"
+
+- name: Read the transaction status
+  ansible.builtin.command: /usr/local/sbin/sshb-rollback --status
+  register: sshb_rb_status
+  changed_when: false
+  become: true
+
+- name: Assert the status is rolled-back
+  ansible.builtin.assert:
+    that:
+      - sshb_rb_status.stdout | trim == "rolled-back"
+    fail_msg: "Expected status rolled-back, got '{{ sshb_rb_status.stdout }}'."
+
+- name: Assert the drop-in matches the snapshot
+  ansible.builtin.command: >-
+    diff /etc/ssh/sshd_config.d/00-steadyharden.conf
+    {{ sshb_rb_snap }}/sshd_config.d/00-steadyharden.conf
+  changed_when: false
+  become: true
+
+- name: Assert no AllowUsers or ListenAddress option is left in the drop-in
+  ansible.builtin.command: "grep -E 'AllowUsers|ListenAddress' /etc/ssh/sshd_config.d/00-steadyharden.conf"
+  register: sshb_rb_leftover
+  changed_when: false
+  failed_when: sshb_rb_leftover.rc == 0
+  become: true
+
+- name: Read the listeners on the SSH port
+  ansible.builtin.command: "ss -ltnpH '( sport = :22 )'"
+  register: sshb_rb_listeners
+  changed_when: false
+  become: true
+
+- name: Assert only the expected process owns the SSH port
+  ansible.builtin.assert:
+    that:
+      - sshb_rb_listeners.stdout | length > 0
+      - sshb_rb_listeners.stdout | regex_findall('\("([^"]+)",pid=') | unique | difference(sshb_rb_listener_allowed | default(['sshd'])) | length == 0
+    fail_msg: "Unexpected listeners on the SSH port: {{ sshb_rb_listeners.stdout_lines }}"

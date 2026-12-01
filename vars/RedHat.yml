@@ -24,6 +24,14 @@ sshb_fail2ban_packages:
 # fail2ban logging backend on EL and Amazon Linux (the fail2ban-systemd
 # package provides it).
 sshb_fail2ban_backend: systemd
+# fail2ban ban actions: the nftables actions that fail2ban ships (verified
+# names: Ubuntu 24.04/26.04 and Debian 12/13 fail2ban 1.0/1.1, EL 9/10 EPEL
+# and Amazon Linux 2023 fail2ban 1.1). They create their own table, chain and
+# set when the jail starts, so they need the nft binary (package nftables) but
+# not a running nftables.service. Overridable through sshb_fail2ban_banaction
+# and sshb_fail2ban_banaction_allports (defaults/main.yml).
+sshb_f2b_banaction_distro: nftables-multiport
+sshb_f2b_banaction_allports_distro: nftables-allports
 # ASSUMPTION: same sshd paths as Debian/Ubuntu, needed by backup and the drop-in template on EL.
 sshb_sshd_config: /etc/ssh/sshd_config
 # sshd drop-in config directory for the 00-steadyharden.conf template.

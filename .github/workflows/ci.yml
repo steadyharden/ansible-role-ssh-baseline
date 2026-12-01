@@ -1,6 +1,8 @@
 ---
 # GitHub Actions CI for steadyharden.ssh_baseline (build-plan task A11).
-# Lint, the 8-image Molecule Docker matrix, and a Galaxy release on v* tags.
+# Lint, the 8-image Molecule Docker matrix, two extra legs on the minimum
+# supported ansible-core (2.16, meta min_ansible_version), and a Galaxy
+# release on v* tags.
 # DOCKER_HOST is intentionally not set: jobs use the runner's local Docker
 # socket. No Proxmox jobs and no self-hosted runner on this public repo.
 name: CI
@@ -20,6 +22,17 @@ permissions:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The first leg is the newest ansible-core; the second is the minimum
+        # the role advertises (meta/main.yml min_ansible_version 2.16). The
+        # 2.16 controller supports Python 3.10 to 3.12, so that leg uses 3.12.
+        include:
+          - core: "ansible-core"
+            python: "3.13"
+          - core: "ansible-core~=2.16.0"
+            python: "3.12"
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
@@ -27,11 +40,11 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          # ASSUMPTION: matches the Python version of the local lint venv.
-          python-version: "3.13"
+          # ASSUMPTION: 3.13 matches the Python version of the local lint venv.
+          python-version: ${{ matrix.python }}
 
       - name: Install lint tools
-        run: pip install ansible-core ansible-lint yamllint
+        run: pip install "${{ matrix.core }}" ansible-lint yamllint
 
       - name: Install the required Ansible collections
         run: ansible-galaxy collection install -r requirements.yml
@@ -63,6 +76,15 @@ jobs:
             scenario: almalinux10
           - distro: amazonlinux2023
             scenario: amazonlinux2023
+          # Minimum supported ansible-core (2.16), on one Debian-family and
+          # one RedHat-family image. These are extra legs on top of the 8
+          # above, which use the newest ansible-core.
+          - distro: ubuntu2404
+            core: "ansible-core~=2.16.0"
+            python: "3.12"
+          - distro: rockylinux9
+            core: "ansible-core~=2.16.0"
+            python: "3.12"
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
@@ -70,10 +92,10 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: ${{ matrix.python || '3.13' }}
 
       - name: Install Molecule
-        run: pip install ansible-core molecule "molecule-plugins[docker]" docker
+        run: pip install "${{ matrix.core || 'ansible-core' }}" molecule "molecule-plugins[docker]" docker
 
       - name: Install the required Ansible collections
         run: ansible-galaxy collection install -r requirements.yml

@@ -41,18 +41,63 @@ SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX clone VMID guard range is committed, as a
 Same platform setup as this scenario (create.yml/destroy.yml are symlinks
 here; same env vars and VMID guard), but the sequence drops `idempotence`
 because the converge is meant to fail internally. It proves the dead man's
-switch end to end:
+switch end to end (the helper task files are in `molecule/proxmox-rollback/tasks/`):
 
-1. Converge a good baseline, then apply a config whose `AllowUsers` entry
-   names a user that does not exist, so the role's own fresh-login proof
-   fails with the rollback timer armed.
-2. After ~200 seconds: assert the timer fired ("rollback complete" in the
-   journal), a fresh key login works, the drop-in matches the `LATEST`
-   backup, and exactly one `sshd` process owns the SSH port.
-3. Simulate an interrupted run: write a drop-in with an unbindable
-   `ListenAddress` (a documentation TEST-NET-3 address), arm the timer the
-   way the role does, restart into a dead listener, and never disarm.
-4. After another ~200 seconds, assert the same restore proof again.
+1. **Converge** (all hosts in parallel): a good baseline, then two
+   `AllowUsers` applies:
+   - *Negative case:* an `AllowUsers` that excludes the admin user. The
+     role's admin-access check must refuse it before arming anything. The
+     scenario asserts the failing task is "Assert the staged configuration
+     does not lock out any admin user" and that nothing changed (same
+     `LATEST`/`ACTIVE`, same snapshot count, same file hashes, no timer, no
+     staging directory).
+   - *Real lockout:* `AllowUsers <admin>@203.0.113.77`. The static check
+     matches `user@host` on the user part only, so it passes; sshd then
+     refuses the controller and the role's fresh-login proof fails with the
+     timer armed. The rescue only accepts a failure of the task "Wait for a
+     brand-new SSH login to work".
+2. **Cycle 1 verify** (~200 s): the timer fired; fresh key login works;
+   the snapshot has `COMPLETE`, `ROLLBACK_DONE`, no `COMMITTED`; status is
+   `rolled-back`; the drop-in matches that snapshot; exactly one `sshd`
+   owns the port.
+3. **Re-run allowed:** with status `rolled-back` the role runs again
+   (the timer guard allows it) and finds the host already converged.
+4. **Cycle 2, interrupted run:** a real `sshb-rollback --begin` (so
+   `COMPLETE`, `ACTIVE`, `LATEST` and the timer exist), then:
+   a role run is refused by the timer guard while the transaction is
+   pending (state `pending`, nothing touched); then a drop-in with
+   `ListenAddress 203.0.113.1` (logged by a debug line) is written and sshd
+   is restarted into a dead listener with no disarm. After ~200 s the same
+   restore proof runs against that snapshot.
+5. **Case A, fail2ban ban recovery:** the role runs with an ignore list that
+   does not cover the controller and a unique `bantime` of 777, and sets the
+   test-only role variable `sshb_test_pre_proof_command`. The role runs that
+   helper (`sshb-test-ban`) synchronously while the timer is armed, after
+   fail2ban loaded the new jail and before its fresh-login proof; the helper
+   refuses unless the 777 jail is loaded and the transaction is pending, then
+   bans the controller. No polling, so the ban cannot land after the proof.
+   The proof fails. After
+   ~200 s: the rollback restored the jail (diff against the snapshot's
+   `fail2ban/steadyharden.local`), unbanned all, fail2ban is active and
+   enabled, the controller is not banned and is back in `ignoreip`, and a
+   fresh login works. The ban expires after 777 s on its own, so the VM
+   cannot stay locked out.
+6. **Case B, failure mid socket switch (Ubuntu 24.04/26.04 only; other
+   platforms print a skip message):** the test puts the host back on
+   `ssh.socket`, then installs a test drop-in whose `ExecStartPre` fails
+   `ssh.service` only while `ssh.socket` is disabled (the role's standalone
+   start). The socket switch fails after the socket was stopped and
+   disabled. After ~200 s: `ssh.socket` is active and enabled again,
+   `ssh.service` is not enabled, `socket-switched` was in the snapshot,
+   `ROLLBACK_DONE`, one fresh login works. The injection also expires after
+   170 s, an independent timer (`sshb-test-heal`, 330 s) removes it, and the
+   test removes it again in an `always` block.
+
+Every role include in this scenario passes the same `sshb_fail2ban_ignoreip`
+(loopback plus the controller address read from `SSH_CONNECTION`), except
+case A, which removes the controller exemption on purpose. Expected total:
+about 25 minutes for nine hosts in parallel (four ~200 s waits plus the
+baseline converge and VM create/destroy).
 
 Run one platform the same way:
 

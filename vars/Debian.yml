@@ -7,11 +7,22 @@ sshb_service: ssh
 # Packages installed by the role.
 sshb_packages:
   - openssh-server
+  - unattended-upgrades
+# fail2ban and its systemd backend; installed only when sshb_fail2ban_enabled
+# is true (fail2ban_install.yml), with the service start inhibited.
+sshb_fail2ban_packages:
   - fail2ban
   - python3-systemd
-  - unattended-upgrades
 # fail2ban logging backend on Debian/Ubuntu.
 sshb_fail2ban_backend: systemd
+# fail2ban ban actions: the nftables actions that fail2ban ships (verified
+# names: Ubuntu 24.04/26.04 and Debian 12/13 fail2ban 1.0/1.1, EL 9/10 EPEL
+# and Amazon Linux 2023 fail2ban 1.1). They create their own table, chain and
+# set when the jail starts, so they need the nft binary (package nftables) but
+# not a running nftables.service. Overridable through sshb_fail2ban_banaction
+# and sshb_fail2ban_banaction_allports (defaults/main.yml).
+sshb_f2b_banaction_distro: nftables-multiport
+sshb_f2b_banaction_allports_distro: nftables-allports
 # Main sshd config file, backed up before any change.
 sshb_sshd_config: /etc/ssh/sshd_config
 # sshd drop-in config directory for the 00-steadyharden.conf template.

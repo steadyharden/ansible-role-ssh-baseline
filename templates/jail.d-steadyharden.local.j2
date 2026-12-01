@@ -5,6 +5,8 @@
 enabled = true
 backend = {{ sshb_fail2ban_backend }}
 port = {{ sshb_port }}
+banaction = {{ sshb_fail2ban_banaction | default(sshb_f2b_banaction_distro, true) }}
+banaction_allports = {{ sshb_fail2ban_banaction_allports | default(sshb_f2b_banaction_allports_distro, true) }}
 ignoreip = {{ sshb_fail2ban_ignoreip | join(' ') }}
 bantime = {{ sshb_fail2ban_bantime }}
 findtime = {{ sshb_fail2ban_findtime }}

@@ -45,6 +45,10 @@ provisioner:
         # path; that is the Proxmox scenarios' job (A9/A10). Keeping the
         # socket state untouched also keeps the container idempotent.
         sshb_socket_activation: keep
+        # The Docker connection is not SSH, so the role's fresh-login proof
+        # cannot exercise sshd here; the role refuses unless a test scenario
+        # opts out. The real SSH proof runs in the Proxmox scenarios.
+        sshb_allow_non_ssh_proof: true
 
 verifier:
   name: ansible

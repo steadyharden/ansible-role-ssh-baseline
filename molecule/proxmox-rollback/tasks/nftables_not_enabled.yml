@@ -1,0 +1,22 @@
+---
+# Test helper for the proxmox-rollback scenario. The role installs the
+# nftables package for fail2ban's ban actions but must never enable
+# nftables.service: its default /etc/nftables.conf starts with
+# "flush ruleset" and would wipe ufw's or firewalld's rules. A host without
+# the unit is fine. Read-only; passes with or without root.
+
+- name: Read whether nftables.service is enabled
+  ansible.builtin.command: systemctl is-enabled nftables.service  # noqa: command-instead-of-module
+  register: sshb_rb_nft_enabled
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Assert nftables.service is not enabled
+  ansible.builtin.assert:
+    that:
+      - sshb_rb_nft_enabled.stdout | trim is not match('enabled')
+    fail_msg: >-
+      nftables.service is enabled ({{ sshb_rb_nft_enabled.stdout | trim }}).
+      The role must only install the package; enabling the service would
+      load /etc/nftables.conf, which flushes the ruleset (ufw, firewalld).

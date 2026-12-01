@@ -1,9 +1,24 @@
 ---
-# Install the fail2ban packages on the RedHat family (build-plan task A6).
-# This runs before the backup and before anything can arm the rollback timer,
-# like packages.yml. On Debian and Ubuntu the package comes from packages.yml.
-# The jail itself is written later, inside the armed rollback window
-# (fail2ban.yml, included from apply.yml).
+# Install the fail2ban packages (build-plan task A6; audit fix H5). Runs only
+# when sshb_fail2ban_enabled is true, on every OS family, so an opt-out host
+# never gets the package. It runs after the unfinished-transaction guard and
+# before the snapshot, so the first activation of fail2ban happens only inside
+# the armed rollback window (fail2ban.yml, included from apply.yml):
+#   - Debian and Ubuntu start a service as soon as its package is installed.
+#     A policy-rc.d that answers 101 ("do not start") is in place during the
+#     install and removed in an always block. If the host already has its own
+#     policy-rc.d it is left alone, and the stop below is the only guard.
+#   - After a FRESH install (fail2ban was not present before this run) the
+#     service is stopped and disabled again, so the snapshot records it as
+#     not running and not enabled and a rollback puts it back that way. A
+#     host that already had fail2ban is not touched here.
+# The nftables package is installed with fail2ban (the nftables ban actions
+# need the nft binary). nftables.service is never started or enabled by the
+# role: its default ruleset flushes the ruleset, which could cut SSH or fight
+# firewalld. fail2ban's action builds its own table without it. A freshly
+# installed nftables is disabled again (Debian enables it on install; the
+# service is not stopped, because its stop action flushes the ruleset). The
+# package is never removed, not even by a rollback.
 # epel-release ships in the stock repos on EL 9 and EL 10. EPEL 10
 # carries fail2ban 1.1.0, and the install pulls only from
 # baseos/appstream/extras/epel (verified on Rocky 10.3 and AlmaLinux
@@ -12,18 +27,96 @@
 # it, because its stock amazonlinux repo already carries fail2ban 1.1.0
 # and fail2ban-systemd (verified on the amazonlinux:2023 image).
 
-- name: Install fail2ban on the RedHat family
-  when:
-    - sshb_fail2ban_enabled | bool
-    - ansible_facts['os_family'] == "RedHat"
+- name: Install fail2ban
+  when: sshb_fail2ban_enabled | bool
   block:
+    # Read-only, so it also runs under --check.
+    - name: Check whether fail2ban is already installed
+      ansible.builtin.command: systemctl cat fail2ban.service  # noqa: command-instead-of-module
+      register: sshb_f2b_present
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # Read-only, so it also runs under --check.
+    - name: Check whether nftables is already installed
+      ansible.builtin.command: systemctl cat nftables.service  # noqa: command-instead-of-module
+      register: sshb_nft_present
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
     - name: Install the EPEL release on the RedHat family
       ansible.builtin.dnf:
         name: epel-release
         state: present
-      when: ansible_facts['distribution'] != "Amazon"
+      when:
+        - ansible_facts['os_family'] == "RedHat"
+        - ansible_facts['distribution'] != "Amazon"
 
-    - name: Install the fail2ban packages on the RedHat family
+    - name: Install the fail2ban and nftables packages on the RedHat family
       ansible.builtin.dnf:
-        name: "{{ sshb_fail2ban_packages }}"
+        name: "{{ sshb_fail2ban_packages + ['nftables'] }}"
         state: present
+      when: ansible_facts['os_family'] == "RedHat"
+
+    - name: Install the fail2ban packages on Debian and Ubuntu without starting the service
+      when: ansible_facts['os_family'] == "Debian"
+      block:
+        - name: Check for an existing policy-rc.d
+          ansible.builtin.stat:
+            path: /usr/sbin/policy-rc.d
+          register: sshb_policy_rc
+
+        - name: Forbid package-triggered service starts during the install
+          ansible.builtin.copy:
+            content: |
+              #!/bin/sh
+              # Managed by steadyharden.ssh_baseline v0.1.0. Removed again right after the fail2ban install.
+              exit 101
+            dest: /usr/sbin/policy-rc.d
+            owner: root
+            group: root
+            mode: "0755"
+          when:
+            - not ansible_check_mode
+            - not sshb_policy_rc.stat.exists
+            - sshb_f2b_present.rc != 0 or sshb_nft_present.rc != 0
+
+        - name: Install the fail2ban and nftables packages on Debian and Ubuntu
+          ansible.builtin.apt:
+            name: "{{ sshb_fail2ban_packages + ['nftables'] }}"
+            state: present
+            update_cache: true
+            cache_valid_time: 3600
+      always:
+        - name: Allow service starts again
+          ansible.builtin.file:
+            path: /usr/sbin/policy-rc.d
+            state: absent
+          when:
+            - not ansible_check_mode
+            - not sshb_policy_rc.stat.exists
+            - sshb_f2b_present.rc != 0 or sshb_nft_present.rc != 0
+          changed_when: false
+
+    # A fresh install must not run or start at boot before the role's armed
+    # window enables it (the snapshot then records "not running, not enabled").
+    - name: Keep a freshly installed fail2ban stopped and disabled until the armed window
+      ansible.builtin.systemd_service:
+        name: fail2ban.service
+        state: stopped
+        enabled: false
+      when:
+        - not ansible_check_mode
+        - sshb_f2b_present.rc != 0
+
+    # Debian enables nftables.service when it installs the package. Disable
+    # only (no stop: the unit's stop action flushes the whole ruleset).
+    - name: Keep a freshly installed nftables.service disabled
+      ansible.builtin.systemd_service:
+        name: nftables.service
+        enabled: false
+      when:
+        - not ansible_check_mode
+        - sshb_nft_present.rc != 0

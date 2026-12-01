@@ -1,0 +1,35 @@
+---
+# Decide, without writing anything, whether this run changes the host. Only
+# then is a snapshot taken and the dead man's switch armed, so an unchanged
+# host stays at changed=0 and no backup is written on repeat runs.
+# The two dry runs are real tasks forced into check mode: they report
+# whether the Include line or the drop-in would change.
+
+- name: Probe whether sshd_config needs the Include line
+  ansible.builtin.lineinfile:
+    path: "{{ sshb_sshd_config }}"
+    insertbefore: BOF
+    line: "Include {{ sshb_sshd_config_d }}/*.conf"
+  register: sshb_plan_include
+  check_mode: true
+
+- name: Probe whether the sshd drop-in would change
+  ansible.builtin.template:
+    src: 00-steadyharden.conf.j2
+    dest: "{{ sshb_sshd_config_d }}/00-steadyharden.conf"
+    owner: root
+    group: root
+    mode: "0644"
+  register: sshb_plan_dropin
+  check_mode: true
+  failed_when: false
+
+- name: Decide whether a rollback transaction is needed
+  ansible.builtin.set_fact:
+    sshb_plan_socket: "{{ sshb_ssh_socket_enabled | default(false) | bool and sshb_socket_activation == 'disable' }}"
+    sshb_rollback_needed: >-
+      {{ sshb_plan_include.changed
+         or sshb_plan_dropin.changed | default(true)
+         or sshb_plan_dropin.failed | default(false)
+         or (sshb_ssh_socket_enabled | default(false) | bool and sshb_socket_activation == 'disable')
+         or (sshb_fail2ban_change_needed | default(false) | bool) }}

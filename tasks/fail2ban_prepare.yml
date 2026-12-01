@@ -1,22 +1,20 @@
 ---
-# Record the pre-change fail2ban state and decide whether the fail2ban step
-# needs the rollback timer. Runs after the sshd backup and the rollback script
-# install, and before anything can arm the timer.
-#
-# The state goes into <snapshot>/fail2ban/ (the same immutable snapshot the
-# timer is armed with): steadyharden.local (a copy of the jail, absent if it
-# did not exist), was-active, was-enabled, and 'recorded' written LAST. The
-# rollback script restores from it only when 'recorded' exists, so an
-# interrupted snapshot is never trusted. Every task here is read-only or
-# writes only backup artifacts (changed_when: false), so a second run stays at
-# changed=0. fail2ban.yml (included from apply.yml while the timer is armed)
-# writes the jail and starts the service.
+# Probe whether the fail2ban step needs the rollback transaction. Read-only:
+# the pre-change fail2ban state (jail copy, was-active, was-enabled) is
+# recorded into the snapshot by 'sshb-rollback --begin --fail2ban', before the
+# timer is armed. fail2ban.yml (included from apply.yml while the transaction
+# is pending) writes the jail and starts the service.
 
+# sshb_f2b_was_running is the state BEFORE fail2ban.yml touches the service;
+# fail2ban.yml restarts on "was running and the jail changed", never on the
+# changed flag of the enable task. A fresh install was stopped again by
+# fail2ban_install.yml, so it counts as not running (its start reads the jail).
 - name: Assume the fail2ban step needs no rollback timer
   ansible.builtin.set_fact:
     sshb_fail2ban_change_needed: false
+    sshb_f2b_was_running: false
 
-- name: Record the fail2ban state and probe for changes
+- name: Probe for fail2ban changes
   when:
     - sshb_fail2ban_enabled | bool
     - not ansible_check_mode
@@ -33,11 +31,6 @@
       changed_when: false
       failed_when: false
 
-    - name: Look for an existing steadyharden fail2ban jail
-      ansible.builtin.stat:
-        path: /etc/fail2ban/jail.d/steadyharden.local
-      register: sshb_f2b_jail_stat
-
     # A forced dry run of the real template task: tells whether the jail
     # would change (content, owner or mode) without writing anything.
     - name: Probe whether the fail2ban jail would change
@@ -52,57 +45,6 @@
       diff: false
       failed_when: false
 
-    - name: Refuse to snapshot without a backup directory
-      ansible.builtin.assert:
-        that: sshb_backup_snapshot_dir | default('') | length > 0
-        fail_msg: No backup snapshot is known, so the fail2ban state cannot be recorded.
-        quiet: true
-
-    - name: Clear any earlier fail2ban record in the snapshot
-      ansible.builtin.file:
-        path: "{{ sshb_backup_snapshot_dir }}/fail2ban"
-        state: absent
-      changed_when: false
-
-    - name: Create the fail2ban record directory in the snapshot
-      ansible.builtin.file:
-        path: "{{ sshb_backup_snapshot_dir }}/fail2ban"
-        state: directory
-        mode: "0700"
-      changed_when: false
-
-    - name: Back up the existing fail2ban jail
-      ansible.builtin.copy:
-        src: /etc/fail2ban/jail.d/steadyharden.local
-        dest: "{{ sshb_backup_snapshot_dir }}/fail2ban/steadyharden.local"
-        remote_src: true
-        mode: preserve
-      changed_when: false
-      when: sshb_f2b_jail_stat.stat.exists
-
-    - name: Record that fail2ban was active
-      ansible.builtin.copy:
-        content: ""
-        dest: "{{ sshb_backup_snapshot_dir }}/fail2ban/was-active"
-        mode: "0600"
-      changed_when: false
-      when: sshb_f2b_active.rc == 0
-
-    - name: Record that fail2ban was enabled
-      ansible.builtin.copy:
-        content: ""
-        dest: "{{ sshb_backup_snapshot_dir }}/fail2ban/was-enabled"
-        mode: "0600"
-      changed_when: false
-      when: sshb_f2b_enabled.rc == 0
-
-    - name: Mark the fail2ban record complete
-      ansible.builtin.copy:
-        content: ""
-        dest: "{{ sshb_backup_snapshot_dir }}/fail2ban/recorded"
-        mode: "0600"
-      changed_when: false
-
     # A failed probe (for example a missing jail.d directory) counts as a
     # change: the safe direction is to arm the timer.
     - name: Decide whether the fail2ban step needs the rollback timer
@@ -110,4 +52,9 @@
         sshb_fail2ban_change_needed: >-
           {{ sshb_f2b_jail_probe.changed | default(true)
              or sshb_f2b_jail_probe.failed | default(false)
-             or sshb_f2b_active.rc != 0 }}
+             or sshb_f2b_active.rc != 0
+             or sshb_f2b_enabled.rc != 0 }}
+
+    - name: Remember whether fail2ban was running before this run
+      ansible.builtin.set_fact:
+        sshb_f2b_was_running: "{{ sshb_f2b_active.rc == 0 }}"

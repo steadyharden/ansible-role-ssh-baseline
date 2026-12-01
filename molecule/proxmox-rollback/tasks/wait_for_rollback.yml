@@ -1,0 +1,22 @@
+---
+# Test helper for the proxmox-rollback scenario: wait for the armed rollback
+# timer (180 s by default) to fire and the host to answer again. pause runs
+# controller-side, once for all hosts, and needs no host connection; it is
+# the only thing that guarantees the timer has fired when sshd never died.
+# The banner wait then proves a listener is back before facts are gathered.
+
+- name: Wait for the armed rollback timer to fire
+  ansible.builtin.pause:
+    seconds: 200
+
+- name: Wait for the SSH banner to come back
+  ansible.builtin.wait_for:
+    host: "{{ ansible_host }}"
+    port: 22
+    search_regex: OpenSSH
+    delay: 10
+    timeout: 300
+  delegate_to: localhost
+
+- name: Gather facts after the listener is back
+  ansible.builtin.setup:

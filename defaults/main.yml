@@ -38,7 +38,8 @@ sshb_extra_options: {}
 sshb_socket_activation: "disable"
 # Seconds before the armed rollback fires if no fresh login succeeds.
 sshb_rollback_seconds: 180
-# Install and enable fail2ban with an sshd jail.
+# Install and enable fail2ban with an sshd jail. When false, the role does not
+# install fail2ban at all (an existing install is left alone).
 sshb_fail2ban_enabled: true
 # Ban duration for offenders.
 sshb_fail2ban_bantime: "1h"
@@ -46,7 +47,17 @@ sshb_fail2ban_bantime: "1h"
 sshb_fail2ban_findtime: "10m"
 # Failures within findtime that trigger a ban.
 sshb_fail2ban_maxretry: 5
-# IP addresses and CIDR ranges that are never banned.
+# fail2ban ban action for the sshd jail. Empty means the per-distro value
+# (nftables-multiport; the role installs the nftables package but never
+# enables nftables.service). Set it only to use another action that the
+# installed fail2ban ships.
+sshb_fail2ban_banaction: ""
+# Action fail2ban uses for all-port bans. Empty means nftables-allports.
+sshb_fail2ban_banaction_allports: ""
+# IP addresses and CIDR ranges that are never banned. The default exempts
+# loopback ONLY: add the CIDR of your Ansible controller, bastion or VPN
+# (for example "198.51.100.0/24"), or repeated failed logins from it can ban
+# the host you manage it from. Keep the loopback entries when you override.
 sshb_fail2ban_ignoreip: ["127.0.0.1/8", "::1"]
 # Install and enable automatic updates.
 sshb_auto_updates_enabled: true
@@ -56,5 +67,14 @@ sshb_auto_updates_security_only: true
 sshb_auto_reboot: false
 # Daily auto-reboot time; the minute is spread deterministically per host.
 sshb_auto_reboot_time: "03:{{ '%02d' | format((inventory_hostname | hash('md5'))[:4] | int(base=16) % 60) }}"
-# Directory holding the timestamped sshd config backups and the LATEST pointer file.
+# Directory holding the per-transaction sshd config snapshots, the LATEST and ACTIVE pointers and the rollback lock.
 sshb_backup_root: /var/backups/steadyharden/ssh
+# Test-only. The role refuses to change sshd when the Ansible connection is not
+# SSH (local, docker, ...): the fresh-login proof would not exercise a real SSH
+# login. Set true only in container test scenarios (Molecule Docker).
+sshb_allow_non_ssh_proof: false
+# Test-only. A command the role runs on the host while the rollback timer is
+# armed, after sshd and fail2ban were changed and BEFORE the fresh-login proof
+# (used by the molecule/proxmox-rollback ban scenario). Empty (the default) runs
+# nothing. NEVER set it in production.
+sshb_test_pre_proof_command: ""

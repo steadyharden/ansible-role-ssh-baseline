@@ -1,35 +1,47 @@
 #!/bin/bash
 # Managed by steadyharden.ssh_baseline v0.1.0. Do not edit; see README.
 #
-# Dead man's switch rollback for the SteadyHarden SSH baseline. The role arms
-# this script as sshb-rollback.timer via systemd-run for
-# {{ sshb_rollback_seconds }} seconds (before the ssh.socket switch in
-# tasks/socket.yml, or before the sshd restart in tasks/apply.yml). If no
-# fresh SSH login proves the new state in time, this script restores the
-# backup snapshot it was armed with and restarts the ssh service.
+# Transaction helper and dead man's switch for the SteadyHarden SSH baseline.
+# Every mode below runs under ONE host-side lock (flock on
+# {{ sshb_backup_root }}/.lock), so the role's checks, the commit and a firing
+# rollback are serialized: whichever takes the lock first wins, the other one
+# sees its marker.
 #
-# Usage: sshb-rollback [SNAPSHOT_DIR]
-# The role passes the immutable snapshot directory it armed with, so a later
-# run that writes a new snapshot or repoints LATEST cannot change what a
-# pending timer restores. Without an argument (manual use) the directory
-# LATEST points at is used. Either way the path must resolve to a directory
-# directly below {{ sshb_backup_root }} whose name starts with the year.
+# Modes (the role uses all of them; operators normally only need the last):
+#   --begin --seconds N [--socket] [--fail2ban]
+#       Create a NEW, uniquely named snapshot of the sshd configuration (plus
+#       the socket and fail2ban records when asked), write its COMPLETE marker
+#       LAST, move LATEST, record it in ACTIVE, and arm the rollback timer
+#       (systemd-run) with it. Prints SNAPSHOT=<dir>. Refuses while another
+#       transaction is pending, running, failed or unresolved.
+#   --check SNAPSHOT
+#       Exit 0 only while the transaction is still pending: COMPLETE, no
+#       ROLLBACK_STARTED/COMMITTED marker, timer still waiting.
+#   --run SNAPSHOT -- COMMAND...
+#       --check, then run COMMAND while still holding the lock.
+#   --commit SNAPSHOT
+#       Atomically: refuse (exit 20) if the rollback started or finished,
+#       otherwise write COMMITTED, stop the timer and its service, and clear
+#       ACTIVE. A rollback that fires later finds COMMITTED and does nothing.
+#   --status
+#       Print one word: none, pending, running, rolled-back, rollback-failed
+#       or unresolved (ACTIVE is set but nothing is armed, for example after a
+#       reboot lost the transient timer).
+#   [--timer] [SNAPSHOT]
+#       Roll back (this is what the timer runs). Without SNAPSHOT the one
+#       LATEST points at is used. A snapshot without COMPLETE is refused.
 #
-# When the armed run also switched ssh.socket activation to the plain
-# service, the backup directory carries a 'socket-switched' marker and this
-# script reverts the switch instead of the plain restart: it restores the
-# backed-up socket drop-ins and links, reloads systemd, stops and disables
-# {{ sshb_service }}.service, then enables and starts {{ sshb_service }}.socket
-# and verifies it is active. The revert only applies where that socket unit
-# exists (Ubuntu 24.04+); the marker is never written elsewhere.
+# Exit codes: 0 ok, 1 error, 20 rollback already started/finished, 21 not
+# pending, 22 snapshot not complete, 23 could not stop the timer, 24 another
+# transaction is not finished, 25 flock missing, 26 lock timeout.
 #
-# fail2ban: the role configures fail2ban while the timer is armed, before the
-# fresh-login proof, so a bad jail or a ban of the controller also ends here.
-# When the snapshot has a fail2ban/ record, this script first puts the jail
-# back (restores the copy, or removes the file if it did not exist), unbans
-# everything, and restarts fail2ban (or stops it, and disables it, if it was
-# not active or enabled before). That step is best effort and never blocks
-# the sshd restore below.
+# Rollback: restores the snapshot into a staging directory next to the live
+# files, relabels (SELinux), validates with sshd -t, then swaps it in with
+# rename(2) and only then restarts ssh. When the armed run also switched
+# ssh.socket activation the 'socket-switched' marker makes it revert that
+# switch. fail2ban is put back from the snapshot's fail2ban/ record (best
+# effort, never blocks the sshd restore). Markers in the snapshot:
+# ROLLBACK_STARTED, then ROLLBACK_DONE or ROLLBACK_FAILED.
 # Output lands in the journal:
 #   journalctl -u sshb-rollback.service
 
@@ -40,45 +52,275 @@ sshd_config="{{ sshb_sshd_config }}"
 sshd_config_d="{{ sshb_sshd_config_d }}"
 backup_root="{{ sshb_backup_root }}"
 service="{{ sshb_service }}"
+port="{{ sshb_port }}"
 latest_file="${backup_root}/LATEST"
+active_file="${backup_root}/ACTIVE"
+lock_file="${backup_root}/.lock"
 marker_name="socket-switched"
+self="/usr/local/sbin/sshb-rollback"
+timer_unit="sshb-rollback.timer"
+rb_unit="sshb-rollback.service"
+jail="/etc/fail2ban/jail.d/steadyharden.local"
 
 log() {
   echo "sshb-rollback: $*"
+}
+
+die() {
+  local code="$1"
+  shift
+  log "ERROR: $*" >&2
+  exit "${code}"
 }
 
 log_status() {
   systemctl status "$1" --no-pager 2>&1 | sed 's/^/sshb-rollback:   /'
 }
 
-snapshot="${1:-}"
-if [[ -z "${snapshot}" ]]; then
-  if [[ ! -f "${latest_file}" ]]; then
-    log "ERROR: no snapshot given and ${latest_file} is missing; nothing restored, nothing restarted."
-    exit 1
+# fd 9 is the lock. Children are started with 9>&- where they could outlive us.
+take_lock() {
+  command -v flock >/dev/null 2>&1 || die 25 "flock is missing (install util-linux)."
+  mkdir -p -- "${backup_root}" || die 1 "cannot create ${backup_root}."
+  exec 9>"${lock_file}" || die 1 "cannot open ${lock_file}."
+  flock -w "$1" 9 || die 26 "could not get the lock ${lock_file} within $1 s."
+}
+
+# A snapshot is only ever a year-named directory directly below backup_root.
+resolve_snapshot() {
+  local given="$1" root_real
+  root_real="$(realpath -e -- "${backup_root}" 2>/dev/null)"
+  snap="$(realpath -e -- "${given}" 2>/dev/null)"
+  if [[ -z "${root_real}" || -z "${snap}" || ! -d "${snap}" \
+        || "$(dirname -- "${snap}")" != "${root_real}" \
+        || "$(basename -- "${snap}")" != 2* ]]; then
+    die 1 "'${given}' is not a backup directly under ${backup_root}; refusing."
   fi
-  snapshot="$(tr -d '[:space:]' < "${latest_file}")"
+}
+
+timer_pending() {
+  [[ "$(systemctl show -p ActiveState --value "${timer_unit}" 2>/dev/null)" == "active" \
+     && "$(systemctl show -p SubState --value "${timer_unit}" 2>/dev/null)" == "waiting" ]]
+}
+
+service_busy() {
+  case "$(systemctl is-active "${rb_unit}" 2>/dev/null)" in
+    active | activating | deactivating) return 0 ;;
+  esac
+  return 1
+}
+
+# One word describing snapshot $1 (caller holds the lock).
+snapshot_state() {
+  local s="$1"
+  if [[ -e "${s}/COMMITTED" ]]; then echo committed
+  elif [[ -e "${s}/ROLLBACK_DONE" ]]; then echo rolled-back
+  elif [[ -e "${s}/ROLLBACK_FAILED" ]]; then echo rollback-failed
+  elif [[ -e "${s}/ROLLBACK_STARTED" ]]; then echo started
+  elif [[ ! -e "${s}/COMPLETE" ]]; then echo incomplete
+  elif timer_pending; then echo pending
+  elif service_busy; then echo running
+  else echo unresolved
+  fi
+}
+
+active_snapshot() {
+  local a=""
+  [[ -f "${active_file}" ]] && a="$(tr -d '[:space:]' < "${active_file}")"
+  [[ -n "${a}" && -d "${a}" ]] && echo "${a}"
+  return 0
+}
+
+write_file() {
+  local tmp="$1.tmp.$$"
+  printf '%s\n' "$2" > "${tmp}" && mv -f -- "${tmp}" "$1"
+}
+
+# Exit unless snapshot $1 is still pending (caller holds the lock).
+require_pending() {
+  local st
+  st="$(snapshot_state "$1")"
+  case "${st}" in
+    pending) return 0 ;;
+    started | rolled-back | rollback-failed | running)
+      die 20 "the rollback of ${1} has started or finished (state: ${st}); the host may be back on its previous configuration. Nothing was changed by this step." ;;
+    incomplete) die 22 "snapshot ${1} has no COMPLETE marker; refusing." ;;
+    *) die 21 "the rollback transaction for ${1} is not pending (state: ${st}); the timer is gone or its deadline passed. Nothing was changed by this step." ;;
+  esac
+}
+
+mode_status() {
+  local a st
+  [[ -f "${lock_file}" ]] || { echo none; return 0; }
+  exec 9<"${lock_file}"
+  flock -n 9 || { echo running; return 0; }
+  a="$(active_snapshot)"
+  if [[ -z "${a}" ]]; then
+    if timer_pending || service_busy; then echo unresolved; else echo none; fi
+    return 0
+  fi
+  st="$(snapshot_state "${a}")"
+  case "${st}" in
+    committed) echo none ;;
+    started) echo rollback-failed ;;
+    incomplete) echo unresolved ;;
+    *) echo "${st}" ;;
+  esac
+}
+
+record_fail2ban() {
+  local d="$1/fail2ban"
+  mkdir -m 0700 -- "${d}" || return 1
+  if [[ -f "${jail}" ]]; then cp -a -- "${jail}" "${d}/steadyharden.local" || return 1; fi
+  if systemctl is-active fail2ban.service >/dev/null 2>&1; then : > "${d}/was-active"; fi
+  if systemctl is-enabled fail2ban.service >/dev/null 2>&1; then : > "${d}/was-enabled"; fi
+  : > "${d}/recorded"
+}
+
+mode_begin() {
+  local seconds="" want_socket=0 want_f2b=0 st a
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --seconds) seconds="${2:-}"; shift ;;
+      --socket) want_socket=1 ;;
+      --fail2ban) want_f2b=1 ;;
+      *) die 1 "unknown --begin option '$1'." ;;
+    esac
+    shift
+  done
+  [[ "${seconds}" =~ ^[0-9]+$ && "${seconds}" -ge 30 ]] || die 1 "--seconds needs a number of at least 30."
+  take_lock 60
+
+  a="$(active_snapshot)"
+  if [[ -n "${a}" ]]; then
+    st="$(snapshot_state "${a}")"
+    case "${st}" in
+      committed | rolled-back) ;;
+      *) die 24 "the transaction ${a} is not finished (state: ${st}). Run '${self} ${a}' by hand or wait for its timer, then run the role again." ;;
+    esac
+  fi
+  if timer_pending || service_busy; then
+    die 24 "a ${timer_unit} is pending or ${rb_unit} is running; not starting another transaction."
+  fi
+  # Leftover elapsed or failed units of a finished transaction block the unit name.
+  systemctl stop "${timer_unit}" "${rb_unit}" >/dev/null 2>&1 || true
+  systemctl reset-failed "${timer_unit}" "${rb_unit}" >/dev/null 2>&1 || true
+
+  snap="$(mktemp -d "${backup_root}/$(date +%Y%m%dT%H%M%S)-XXXXXX")" || die 1 "cannot allocate a snapshot directory."
+  armed=0
+  trap '[[ "${armed}" -eq 1 ]] || rm -rf -- "${snap}"' EXIT
+
+  cp -a -- "${sshd_config}" "${snap}/sshd_config" || die 1 "cannot back up ${sshd_config}."
+  mkdir -m 0700 -- "${snap}/sshd_config.d" || die 1 "cannot create the drop-in backup."
+  cp -a -- "${sshd_config_d}/." "${snap}/sshd_config.d/" || die 1 "cannot back up ${sshd_config_d}."
+  if [[ "${want_socket}" -eq 1 ]]; then
+    mkdir -m 0700 -- "${snap}/socket" || die 1 "cannot create the socket backup."
+    local p
+    for p in "/etc/systemd/system/${service}.socket.d" \
+             "/etc/systemd/system/${service}.service.requires/${service}.socket"; do
+      if [[ -e "${p}" || -L "${p}" ]]; then
+        cp -a --parents -- "${p}" "${snap}/socket/" || die 1 "cannot back up ${p}."
+      fi
+    done
+    printf '%s\n' "${service}.socket was switched to ${service}.service by this run; sshb-rollback reverts the switch." \
+      > "${snap}/${marker_name}" || die 1 "cannot write the socket marker."
+  fi
+  if [[ "${want_f2b}" -eq 1 ]]; then
+    record_fail2ban "${snap}" || die 1 "cannot record the fail2ban state."
+  fi
+  # Every record is on disk: only now is the snapshot complete and trusted.
+  date -u +%Y-%m-%dT%H:%M:%SZ > "${snap}/COMPLETE" || die 1 "cannot write COMPLETE."
+  write_file "${active_file}" "${snap}" || die 1 "cannot record ACTIVE."
+  armed=1
+  if ! systemd-run --unit=sshb-rollback --description="SteadyHarden ssh baseline rollback" \
+       --on-active="${seconds}" "${self}" --timer "${snap}" 9>&-; then
+    rm -f -- "${active_file}"
+    armed=0
+    die 1 "systemd-run could not arm the rollback timer."
+  fi
+  if ! timer_pending; then
+    die 1 "the rollback timer is not waiting after arming (kept armed; run '${self} ${snap}' by hand if unsure)."
+  fi
+  # LATEST moves last, only for a complete, armed snapshot, and under the lock.
+  write_file "${latest_file}" "${snap}" || log "WARN: could not move LATEST."
+  echo "SNAPSHOT=${snap}"
+}
+
+mode_check() {
+  take_lock 60
+  resolve_snapshot "$1"
+  require_pending "${snap}"
+}
+
+mode_run() {
+  local given="$1"
+  shift
+  [[ "${1:-}" == "--" ]] || die 1 "--run needs: --run SNAPSHOT -- COMMAND..."
+  shift
+  [[ $# -gt 0 ]] || die 1 "--run needs a command."
+  take_lock 60
+  resolve_snapshot "${given}"
+  require_pending "${snap}"
+  # The lock is held while the command runs; 9>&- keeps it from any daemon.
+  "$@" 9>&-
+}
+
+mode_commit() {
+  take_lock 120
+  resolve_snapshot "$1"
+  if [[ -e "${snap}/COMMITTED" ]]; then
+    log "${snap} is already committed."
+    return 0
+  fi
+  if [[ -e "${snap}/ROLLBACK_STARTED" || -e "${snap}/ROLLBACK_DONE" || -e "${snap}/ROLLBACK_FAILED" ]]; then
+    die 20 "the rollback of ${snap} started or finished before the commit; the host may be on its previous configuration. NOT committed."
+  fi
+  [[ -e "${snap}/COMPLETE" ]] || die 22 "snapshot ${snap} has no COMPLETE marker; refusing to commit."
+  # COMMITTED first: a rollback that still fires finds it and does nothing.
+  write_file "${snap}/COMMITTED" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" || die 1 "cannot write COMMITTED."
+  if [[ "$(active_snapshot)" == "${snap}" ]]; then rm -f -- "${active_file}"; fi
+  systemctl stop "${timer_unit}" >/dev/null 2>&1 || true
+  systemctl stop "${rb_unit}" >/dev/null 2>&1 || true
+  systemctl reset-failed "${timer_unit}" "${rb_unit}" >/dev/null 2>&1 || true
+  if [[ "$(systemctl show -p ActiveState --value "${timer_unit}" 2>/dev/null)" == "active" ]]; then
+    die 23 "committed ${snap}, but ${timer_unit} is still active; run 'systemctl stop ${timer_unit}'. A late rollback is a no-op."
+  fi
+  log "committed ${snap}; the rollback timer is stopped."
+}
+
+# ---- rollback -------------------------------------------------------------
+
+{% if ansible_facts['os_family'] == 'RedHat' %}
+selinux_mode="Disabled"
+if command -v getenforce >/dev/null 2>&1; then
+  selinux_mode="$(getenforce 2>/dev/null || echo Disabled)"
+fi
+if [[ "$(cat /sys/fs/selinux/enforce 2>/dev/null)" == "1" ]]; then
+  selinux_mode="Enforcing"
 fi
 
-# Restore only from a timestamped directory directly below backup_root; the
-# timestamp starts with the year (YYYY...). Resolving the path first rules
-# out '..' and symlinks that point elsewhere.
-backup_root_real="$(realpath -e -- "${backup_root}" 2>/dev/null)"
-latest="$(realpath -e -- "${snapshot}" 2>/dev/null)"
-if [[ -z "${backup_root_real}" || -z "${latest}" || ! -d "${latest}" \
-      || "$(dirname -- "${latest}")" != "${backup_root_real}" \
-      || "$(basename -- "${latest}")" != 2* ]]; then
-  log "ERROR: '${snapshot}' is not a backup directly under ${backup_root}; refusing to restore."
-  exit 1
-fi
+# Relabel $@ to the policy defaults. Mandatory where SELinux is Enforcing:
+# confined sshd cannot read a file that keeps the backup's label.
+relabel() {
+  if [[ "${selinux_mode}" == "Enforcing" ]]; then
+    command -v restorecon >/dev/null 2>&1 || { log "ERROR: SELinux is Enforcing but restorecon is missing."; return 1; }
+    restorecon -RF "$@" || { log "ERROR: restorecon failed on $* (SELinux Enforcing)."; return 1; }
+  elif [[ "${selinux_mode}" == "Permissive" ]] && command -v restorecon >/dev/null 2>&1; then
+    restorecon -RF "$@" || log "WARN: restorecon failed on $* (SELinux Permissive); continuing."
+  fi
+  return 0
+}
+{% else %}
+relabel() {
+  return 0
+}
+{% endif %}
 
 # Undo the fail2ban changes of the failed run, from the snapshot's record.
 # Best effort: problems are logged and the sshd restore continues.
 restore_fail2ban() {
-  local f2b="${latest}/fail2ban"
-  local jail="/etc/fail2ban/jail.d/steadyharden.local"
-  if [[ ! -f "${f2b}/recorded" ]]; then
-    log "no fail2ban record in ${latest}; leaving fail2ban alone"
+  local f2b="${snap}/fail2ban"
+    if [[ ! -f "${f2b}/recorded" ]]; then
+    log "no fail2ban record in ${snap}; leaving fail2ban alone"
     return 0
   fi
   log "restoring the fail2ban state from ${f2b}"
@@ -88,11 +330,7 @@ restore_fail2ban() {
   else
     rm -f -- "${jail}" || { log "ERROR: could not remove ${jail}"; return 1; }
   fi
-{% if ansible_facts['os_family'] == 'RedHat' %}
-  if command -v restorecon >/dev/null 2>&1; then
-    restorecon -F "${jail}" 2>/dev/null || true
-  fi
-{% endif %}
+  relabel "${jail}" || log "WARN: could not relabel ${jail}"
   if ! systemctl cat fail2ban.service >/dev/null 2>&1; then
     return 0
   fi
@@ -116,153 +354,182 @@ restore_fail2ban() {
   return 0
 }
 
-restore_fail2ban || log "WARN: fail2ban recovery incomplete; continuing with the sshd restore."
 
-if [[ ! -f "${latest}/sshd_config" || ! -d "${latest}/sshd_config.d" ]]; then
-  log "ERROR: backup ${latest} is incomplete; refusing to restore."
-  exit 1
-fi
 
-{% if ansible_facts['os_family'] == 'RedHat' %}
-# 'cp -a' carries the backup copy's SELinux label (a /var/backups type) onto
-# the restored files, and confined sshd then cannot read its own
-# configuration ("sshd_config: Permission denied"). Where SELinux is
-# Enforcing, relabelling is mandatory: prove restorecon works on the backup
-# copy BEFORE any live file is replaced, and fail (touching nothing) if not.
-selinux_mode="Disabled"
-if command -v getenforce >/dev/null 2>&1; then
-  selinux_mode="$(getenforce 2>/dev/null || echo Disabled)"
-fi
-if [[ "$(cat /sys/fs/selinux/enforce 2>/dev/null)" == "1" ]]; then
-  selinux_mode="Enforcing"
-fi
-
-if [[ "${selinux_mode}" == "Enforcing" ]]; then
-  if ! command -v restorecon >/dev/null 2>&1; then
-    log "ERROR: SELinux is Enforcing but restorecon is missing; nothing restored, nothing restarted."
-    exit 1
-  fi
-  if ! restorecon -RF "${latest}/sshd_config" "${latest}/sshd_config.d"; then
-    log "ERROR: restorecon failed on the backup copy under ${latest} (SELinux Enforcing); nothing restored, nothing restarted."
-    exit 1
-  fi
-elif [[ "${selinux_mode}" == "Permissive" ]] && command -v restorecon >/dev/null 2>&1; then
-  restorecon -RF "${latest}/sshd_config" "${latest}/sshd_config.d" \
-    || log "WARN: restorecon failed on the backup copy (SELinux Permissive); continuing."
-fi
-
-{% endif %}
-log "restoring the sshd configuration from ${latest}"
-
-if ! cp -a "${latest}/sshd_config" "${sshd_config}"; then
-  log "ERROR: could not restore ${sshd_config}; not restarting ${service}."
-  exit 1
-fi
-
-# Replace the drop-in directory wholesale so files added since the backup
-# (for example a broken 00-steadyharden.conf) disappear again.
-if ! rm -rf "${sshd_config_d:?}"; then
-  log "ERROR: could not clear ${sshd_config_d}; not restarting ${service}."
-  exit 1
-fi
-if ! cp -a "${latest}/sshd_config.d" "${sshd_config_d}"; then
-  log "ERROR: could not restore ${sshd_config_d}; not restarting ${service}."
-  exit 1
-fi
-
-{% if ansible_facts['os_family'] == 'RedHat' %}
-# Reset the labels of the restored live files to the policy defaults.
-if [[ "${selinux_mode}" == "Enforcing" ]]; then
-  if ! restorecon -RF "${sshd_config}" "${sshd_config_d}"; then
-    log "ERROR: restorecon failed on the restored files (SELinux Enforcing); confined sshd could not read them. NOT restarting ${service}. Manual repair needed."
-    exit 1
-  fi
-elif [[ "${selinux_mode}" == "Permissive" ]] && command -v restorecon >/dev/null 2>&1; then
-  restorecon -RF "${sshd_config}" "${sshd_config_d}" \
-    || log "WARN: restorecon failed; the restored files may keep a wrong SELinux label."
-fi
-
-{% endif %}
-{% if ansible_facts['os_family'] == 'Debian' %}
-# Debian/Ubuntu sshd needs its privilege-separation directory for 'sshd -t'.
-# A failed ssh service removes it (RuntimeDirectory cleanup), so recreate it.
-# RedHat-family sshd uses /usr/share/empty.sshd, which stays in place.
-install -d -m 0755 -o root -g root /run/sshd
-
-{% endif %}
-# Never restart into a configuration that does not parse: a failed start
-# would leave the host with no sshd at all. This guards BOTH restart paths
-# below (the plain service restart and the socket-switch revert).
-if ! sshd -t; then
-  log "ERROR: the restored configuration fails 'sshd -t'; NOT restarting ${service}. Manual repair needed."
-  exit 1
-fi
-
-if [[ -f "${latest}/${marker_name}" ]]; then
-  log "backup ${latest} switched ${service}.socket activation; reverting the switch"
-
-  # cp -a --parents preserved the paths below the backup's socket/ folder.
-  if [[ -d "${latest}/socket/etc/systemd/system" ]]; then
-    if ! cp -a "${latest}/socket/etc/systemd/system/." /etc/systemd/system/; then
-      log "ERROR: could not restore the ${service}.socket drop-ins and links from ${latest}/socket; continuing with the unit switch."
+# Wait up to ~20 s for a TCP listener on the SSH port.
+wait_listener() {
+  for _ in $(seq 1 20); do
+    if [[ -n "$(ss -ltnH "( sport = :${port} )" 2>/dev/null)" ]]; then
+      log "a listener is up on port ${port}."
+      return 0
     fi
+    sleep 1
+  done
+  log "ERROR: no listener on port ${port} after waiting."
+  return 1
+}
+
+# Stage the snapshot's configuration next to the live files, relabel and
+# validate it, then swap it in with rename(2). Live files are untouched until
+# the staged copy is known good.
+restore_config() {
+  local base stage trash cfg_check
+  base="$(dirname -- "${sshd_config}")"
+  stage="$(mktemp -d "${base}/.sshb-restore.XXXXXX")" || { log "ERROR: cannot create a staging directory in ${base}."; return 1; }
+  trash="${stage}/trash"
+  if ! cp -a -- "${snap}/sshd_config" "${stage}/sshd_config" \
+     || ! cp -a -- "${snap}/sshd_config.d" "${stage}/sshd_config.d"; then
+    log "ERROR: could not stage the snapshot; live files untouched."
+    rm -rf -- "${stage}"
+    return 1
+  fi
+  if ! relabel "${stage}/sshd_config" "${stage}/sshd_config.d"; then
+    log "ERROR: relabelling the staged copy failed; live files untouched."
+    rm -rf -- "${stage}"
+    return 1
+  fi
+{% if ansible_facts['os_family'] == 'Debian' %}
+  # Debian/Ubuntu sshd needs its privilege-separation directory for 'sshd -t'
+  # (a failed ssh service removes it). RedHat-family sshd does not.
+  install -d -m 0755 -o root -g root /run/sshd
+{% endif %}
+  # Validate the staged tree: point the Include at the staged drop-ins.
+  cfg_check="${stage}/sshd_config.check"
+  sed "s#${sshd_config_d}#${stage}/sshd_config.d#g" "${stage}/sshd_config" > "${cfg_check}"
+  if ! sshd -t -f "${cfg_check}"; then
+    log "ERROR: the staged snapshot configuration fails 'sshd -t'; live files untouched, NOT restarting ${service}."
+    rm -rf -- "${stage}"
+    return 1
+  fi
+  rm -f -- "${cfg_check}"
+  mkdir -m 0700 -- "${trash}"
+  # Swap the drop-in directory, then the main file; undo the first on failure.
+  if ! mv -T -- "${sshd_config_d}" "${trash}/sshd_config.d"; then
+    log "ERROR: could not move ${sshd_config_d} aside; live files untouched."
+    rm -rf -- "${stage}"
+    return 1
+  fi
+  if ! mv -T -- "${stage}/sshd_config.d" "${sshd_config_d}"; then
+    log "ERROR: could not install the restored ${sshd_config_d}; putting the old one back."
+    mv -T -- "${trash}/sshd_config.d" "${sshd_config_d}"
+    rm -rf -- "${stage}"
+    return 1
+  fi
+  if ! mv -T -- "${stage}/sshd_config" "${sshd_config}"; then
+    log "ERROR: could not install the restored ${sshd_config}; putting the old drop-ins back."
+    rm -rf -- "${sshd_config_d}"
+    mv -T -- "${trash}/sshd_config.d" "${sshd_config_d}"
+    rm -rf -- "${stage}"
+    return 1
+  fi
+  rm -rf -- "${stage}"
+  # The renamed files carry the staged (already relabelled) context; reset
+  # once more to the policy defaults for the live paths.
+  relabel "${sshd_config}" "${sshd_config_d}" \
+    || { log "ERROR: relabelling the live files failed. NOT restarting ${service}. Manual repair needed."; return 1; }
+  return 0
+}
+
+# Put ssh.service back as the listener when the socket cannot take over.
+service_fallback() {
+  log "restoring a listener: starting ${service}.service again"
+  systemctl reset-failed "${service}.service" >/dev/null 2>&1 || true
+  systemctl enable "${service}.service" >/dev/null 2>&1 \
+    || log "WARN: could not enable ${service}.service; it will not survive a reboot."
+  if systemctl start "${service}.service" && wait_listener; then
+    log "WARN: ${service}.service is listening again (enabled), but ${service}.socket activation was NOT restored. Manual repair needed."
+  else
+    log "ERROR: could not bring ${service}.service up either; there may be no SSH listener. Manual repair needed."
+  fi
+  log_status "${service}.socket"
+  log_status "${service}.service"
+}
+
+revert_socket() {
+  log "backup ${snap} switched ${service}.socket activation; reverting the switch"
+  # cp -a --parents preserved the paths below the backup's socket/ folder.
+  if [[ -d "${snap}/socket/etc/systemd/system" ]]; then
+    cp -a "${snap}/socket/etc/systemd/system/." /etc/systemd/system/ \
+      || log "ERROR: could not restore the ${service}.socket drop-ins and links from ${snap}/socket; continuing with the unit switch."
   else
     log "no ${service}.socket drop-ins or links in the backup; nothing to restore there"
   fi
-
-  if ! systemctl daemon-reload; then
-    log "ERROR: systemctl daemon-reload failed; not switching the SSH listener back."
-    exit 1
+  systemctl daemon-reload || { log "ERROR: systemctl daemon-reload failed; not switching the SSH listener back."; return 1; }
+  # Port ${port} has one owner: stop the service, then bind the socket at once.
+  systemctl stop "${service}.service" || { log "ERROR: could not stop ${service}.service; ${service}.socket cannot take port ${port}."; return 1; }
+  systemctl disable "${service}.service" || log "WARN: could not disable ${service}.service; continuing."
+  local ok=1
+  if ! systemctl enable "${service}.socket"; then log "ERROR: could not enable ${service}.socket."; ok=0
+  elif ! systemctl start "${service}.socket"; then log "ERROR: could not start ${service}.socket."; ok=0
+  elif ! systemctl is-active "${service}.socket" >/dev/null; then log "ERROR: ${service}.socket is not active after the revert."; ok=0
+  elif ! wait_listener; then ok=0
   fi
-
-  # Port {{ sshb_port }} can have only one owner: stop the service first, then
-  # bind the socket again immediately after, so port {{ sshb_port }} is
-  # without a listener only for the moment between the two commands.
-  if ! systemctl stop "${service}.service"; then
-    log "ERROR: could not stop ${service}.service; ${service}.socket cannot take port {{ sshb_port }}."
-    exit 1
+  if [[ "${ok}" -ne 1 ]]; then
+    service_fallback
+    return 1
   fi
-  if ! systemctl disable "${service}.service"; then
-    log "WARN: could not disable ${service}.service; continuing."
-  fi
-  # From here the service is stopped: if the socket cannot take over, start
-  # the service again so the host is not left without a listener.
-  socket_ok=1
-  if ! systemctl enable "${service}.socket"; then
-    log "ERROR: could not enable ${service}.socket."
-    socket_ok=0
-  elif ! systemctl start "${service}.socket"; then
-    log "ERROR: could not start ${service}.socket."
-    socket_ok=0
-  elif ! systemctl is-active "${service}.socket" >/dev/null; then
-    log "ERROR: ${service}.socket is not active after the revert."
-    socket_ok=0
-  fi
-  if [[ "${socket_ok}" -ne 1 ]]; then
-    log "restoring a listener: starting ${service}.service again"
-    if systemctl start "${service}.service"; then
-      log "WARN: ${service}.service is listening again, but ${service}.socket activation was NOT restored. Manual repair needed."
-    else
-      log "ERROR: could not start ${service}.service either; there may be no SSH listener. Manual repair needed."
-    fi
-    log_status "${service}.socket"
-    log_status "${service}.service"
-    exit 1
-  fi
-
   log "rollback complete: sshd configuration restored and ${service}.socket activation is back."
-  exit 0
-fi
+}
 
-# An interrupted run can leave the service failed or in the start-limit
-# state (the broken configuration made it crash-loop); systemd refuses a
-# plain restart then. reset-failed clears only that bookkeeping.
-systemctl reset-failed "${service}.service" >/dev/null 2>&1 || true
+do_rollback() {
+  restore_fail2ban || log "WARN: fail2ban recovery incomplete; continuing with the sshd restore."
+  [[ -f "${snap}/sshd_config" && -d "${snap}/sshd_config.d" ]] || { log "ERROR: backup ${snap} is incomplete; refusing to restore."; return 1; }
+  log "restoring the sshd configuration from ${snap}"
+  restore_config || return 1
+{% if ansible_facts['os_family'] == 'Debian' %}
+  install -d -m 0755 -o root -g root /run/sshd
+{% endif %}
+  # Never restart into a configuration that does not parse.
+  sshd -t || { log "ERROR: the restored configuration fails 'sshd -t'; NOT restarting ${service}. Manual repair needed."; return 1; }
+  if [[ -f "${snap}/${marker_name}" ]]; then
+    revert_socket
+    return $?
+  fi
+  # A failed or start-limited service refuses a plain restart: clear that first.
+  systemctl reset-failed "${service}.service" >/dev/null 2>&1 || true
+  if ! systemctl restart "${service}.service"; then
+    log "ERROR: systemctl restart ${service} failed:"
+    log_status "${service}.service"
+    return 1
+  fi
+  wait_listener || return 1
+  log "rollback complete: the pre-change sshd configuration is active again."
+}
 
-if ! systemctl restart "${service}.service"; then
-  log "ERROR: systemctl restart ${service} failed:"
-  log_status "${service}.service"
-  exit 1
-fi
+mode_rollback() {
+  local from_timer="$1" given="${2:-}"
+  # Recovery beats exclusivity: after 120 s without the lock, go on without it.
+  if command -v flock >/dev/null 2>&1 && mkdir -p -- "${backup_root}" && exec 9>"${lock_file}"; then
+    flock -w 120 9 || log "WARN: could not get the lock within 120 s; rolling back without it."
+  fi
+  if [[ -z "${given}" ]]; then
+    [[ -f "${latest_file}" ]] || die 1 "no snapshot given and ${latest_file} is missing; nothing restored, nothing restarted."
+    given="$(tr -d '[:space:]' < "${latest_file}")"
+  fi
+  resolve_snapshot "${given}"
+  if [[ "${from_timer}" -eq 1 && -e "${snap}/COMMITTED" ]]; then
+    log "${snap} was committed; the timer rollback does nothing."
+    return 0
+  fi
+  [[ -e "${snap}/COMPLETE" ]] \
+    || die 22 "snapshot ${snap} has no COMPLETE marker, so it may be partial; refusing to restore. If you checked it by hand, create the file COMPLETE in it and run again."
+  rm -f -- "${snap}/ROLLBACK_DONE" "${snap}/ROLLBACK_FAILED"
+  date -u +%Y-%m-%dT%H:%M:%SZ > "${snap}/ROLLBACK_STARTED"
+  if do_rollback; then
+    date -u +%Y-%m-%dT%H:%M:%SZ > "${snap}/ROLLBACK_DONE"
+    return 0
+  fi
+  date -u +%Y-%m-%dT%H:%M:%SZ > "${snap}/ROLLBACK_FAILED"
+  return 1
+}
 
-log "rollback complete: the pre-change sshd configuration is active again."
+case "${1:-}" in
+  --status) mode_status ;;
+  --begin) shift; mode_begin "$@" ;;
+  --check) [[ -n "${2:-}" ]] || die 1 "--check needs a snapshot."; mode_check "$2" ;;
+  --run) [[ -n "${2:-}" ]] || die 1 "--run needs a snapshot."; mode_run "${@:2}" ;;
+  --commit) [[ -n "${2:-}" ]] || die 1 "--commit needs a snapshot."; mode_commit "$2" ;;
+  --timer) mode_rollback 1 "${2:-}" ;;
+  -*) die 1 "unknown option '$1'." ;;
+  *) mode_rollback 0 "${1:-}" ;;
+esac

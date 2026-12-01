@@ -1,10 +1,12 @@
 # Managed by steadyharden.ssh_baseline v0.1.0. Do not edit; see README.
-# SteadyHarden auto-reboot: reboots the host when installed updates require
-# it (needs-restarting -r exits 1 when a reboot is needed, so the || branch
-# fires systemctl reboot only then). Runs from sshb-auto-reboot.timer.
+# SteadyHarden auto-reboot: reboots the host only when needs-restarting -r
+# exits 1, its documented "reboot required" code. Exit 0 means no reboot is
+# needed; any other exit code is an error (missing command, broken rpmdb):
+# it is logged and the unit fails without rebooting. $$ is systemd's escape
+# for a literal $. Runs from sshb-auto-reboot.timer.
 [Unit]
 Description=SteadyHarden reboot when updates require it
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'needs-restarting -r || systemctl reboot'
+ExecStart=/bin/sh -c 'needs-restarting -r; rc=$$?; if [ $$rc -eq 1 ]; then systemctl reboot; elif [ $$rc -ne 0 ]; then echo needs-restarting -r failed with exit code $$rc, not rebooting >&2; exit 1; fi'

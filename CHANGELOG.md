@@ -7,8 +7,213 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Nothing has been tagged or published yet: `v0.1.0` does not exist. All of the
+entries below, including the ones that used to sit under a dated `0.1.0`
+heading, are pre-release work towards the first release, so they live in one
+`Unreleased` section. When the release is tagged this section becomes
+`[0.1.0]` with the tag date. Some "Fixed" entries repair behaviour that was
+written earlier in the same unreleased series; they stay listed because they
+record why the current design is what it is.
+
+### Added
+
+- fail2ban now pins `banaction = nftables-multiport` and
+  `banaction_allports = nftables-allports` in the sshd jail (per-distro values
+  in `vars/`, overridable with `sshb_fail2ban_banaction` and
+  `sshb_fail2ban_banaction_allports`). When fail2ban is enabled the role
+  installs the `nftables` package if missing, before the rollback timer is
+  armed; it never starts or enables `nftables.service` and never touches
+  firewalld. A rollback leaves the package installed. Rollback case A also
+  asserts the ban appears in the nft ruleset.
+  The rollback scenario also asserts `nftables.service` is not enabled after
+  the good baseline and after case A, and the README states that the role
+  coexists with ufw and firewalld (no `/etc/nftables.conf` edit, no flush).
+
+- Test-only role variable `sshb_test_pre_proof_command` (default empty, a
+  no-op; never set it in production): a command run while the rollback timer
+  is armed, before the fresh-login proof. The Proxmox rollback scenario's case
+  A uses it to ban the controller synchronously instead of with a polling
+  helper that lost the race on six of nine hosts; the pending check still
+  gates it and no safeguard changes.
+- Rollback scenario test changes (`molecule/proxmox-rollback`, Docker
+  scenarios): the broken-apply rescue now asserts the failure came from the
+  fresh-login proof ("Wait for a brand-new SSH login to work") instead of
+  absorbing any failure; every role include passes the same fail2ban
+  `ignoreip` (the controller address is read from `SSH_CONNECTION`),
+  including the second one; the `AllowUsers` lockout is split into a
+  negative case (refused by the admin-access check before arming, host
+  unchanged) and a real lockout (`AllowUsers user@<wrong source>`); cycle 2
+  uses the script's real `--begin` interface and logs the injected
+  `ListenAddress 203.0.113.1`, and asserts the timer guard refuses a run
+  while pending and allows one after a completed rollback; two new cases:
+  A, fail2ban ban recovery (the controller is banned inside the armed
+  window, the rollback restores the jail and unbans), and B, a failure in
+  the middle of the `ssh.socket` switch (Ubuntu 24.04+ only; the rollback
+  reverts the socket). The Docker scenarios (`default`, `almalinux10`,
+  `amazonlinux2023`) set `sshb_allow_non_ssh_proof: true`.
+- Proxmox rollback Molecule scenario (`molecule/proxmox-rollback`, task
+  A10): an automated proof that the dead man's switch restores SSH access
+  after a lockout. On real VMs it converges a good baseline, applies a
+  config whose `AllowUsers` names a nonexistent user (the role's own
+  fresh-login proof fails with the timer armed), waits for the timer, and
+  asserts the restore: fresh key login works, the drop-in matches the
+  `LATEST` backup, the bad option is gone, and exactly one `sshd` process
+  owns the SSH port. A second cycle simulates an interrupted run (broken
+  `ListenAddress` drop-in, timer armed, dead listener, no disarm) and
+  asserts the same restore. `create.yml`/`destroy.yml` are symlinks to the
+  proxmox scenario; `idempotence` is dropped from the sequence because the
+  converge is meant to fail internally. Proxmox-only, so CI does not run
+  it.
+- Proxmox VM Molecule scenario (`molecule/proxmox`, build-plan task A9):
+  real VMs cloned from the lab templates as linked clones (VMIDs guarded to
+  SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX, static IPs from the lab block) and converged over real SSH.
+  The verify step proves a fresh key login works from the controller, that
+  a password-only login is refused, and that the login still works after a
+  reboot; on Ubuntu it also asserts exactly one listener process owns the
+  SSH port after the socket switch. Lab-specific values (API auth, node,
+  template VMIDs, static IP block, pool) come only from environment
+  variables documented in `molecule/proxmox/README.md`; nothing lab
+  specific is committed.
+- Amazon Linux 2023 support: the OS assert accepts `Amazon` with major
+  version `2023`, and the Galaxy metadata lists the Amazon platform
+  (`all`, because Galaxy's platform list has no 2023 entry; the assert
+  enforces the real scope). AL2023 reports `os_family: RedHat` and ships
+  dnf 4.14, so dnf-automatic keeps the EL package name,
+  `/etc/dnf/automatic.conf`, and `dnf-automatic.timer`. Its stock
+  amazonlinux repository carries fail2ban 1.1.0 and fail2ban-systemd, so
+  the EPEL install is skipped there and no third-party repo is added.
+  AL2023 has no crypto-policies; the role still never writes Ciphers/MACs
+  on the RedHat family. OpenSSH is 9.9p1 with the same layout as EL 10.
+  A new `molecule/amazonlinux2023` scenario builds a local image from the
+  official `amazonlinux:2023` base (which ships neither systemd nor sudo;
+  Dockerfile.j2 adds both) and reuses the default scenario's playbooks.
+  The CI Molecule matrix grows to 8 images.
+- EL 10 support (Rocky Linux 10 and AlmaLinux 10 only; EL 10 support work):
+  the OS assert and the Galaxy metadata now accept EL 10, and the CI
+  Molecule matrix gains `rockylinux10` and `almalinux10`. Rocky 10 uses
+  `geerlingguy/docker-rockylinux10-ansible` like the rest of the matrix;
+  AlmaLinux 10 has no geerlingguy build, so a new `molecule/almalinux10`
+  scenario builds a local image from the official `almalinux:10` base
+  (adding sudo, which the shared playbooks' `become` needs and the minimal
+  base image lacks), boots systemd as the container command, and reuses the
+  default scenario's playbooks via `import_playbook`. Verified on the 10.3
+  container images: EL 10 still ships DNF 4, so dnf-automatic keeps the
+  EL 9 package name, `/etc/dnf/automatic.conf`, and `dnf-automatic.timer`;
+  EPEL 10 carries fail2ban 1.1.0 and installs without CRB; OpenSSH is
+  9.9p1 (sshd-session split, 0600 host keys), which changes nothing for
+  the role — it never writes Ciphers/MACs on the RedHat family
+  (crypto-policies owns them) and never touches host key modes. Note for
+  x86_64 testers: official EL 10 images require an x86-64-v3 CPU; the
+  images are multi-arch, so arm64 hosts run the native arm64 variant.
+- SSH hardening through a single drop-in,
+  `/etc/ssh/sshd_config.d/00-steadyharden.conf`: key-only authentication,
+  no root login, bounded auth attempts and login grace time, keepalive
+  timeouts, and forwarding off by default. Optional explicit cipher/MAC
+  lists on Debian/Ubuntu via `sshb_crypto: modern` (the RedHat family keeps
+  crypto-policies). Extra settings through `sshb_extra_options`.
+- Ubuntu 24.04+ socket-activation handling: switch from `ssh.socket` to a
+  plain `ssh.service` before any config change (`sshb_socket_activation`,
+  default `disable`), including cleanup of leftover socket drop-ins and
+  links.
+- fail2ban with an sshd jail (EPEL on the RedHat family).
+- Automatic security updates: unattended-upgrades on Debian/Ubuntu,
+  dnf-automatic on the RedHat family, security-only by default, with an
+  opt-in auto-reboot (`sshb_auto_reboot`).
+- Lockout protection on every run: preflight refuses hosts whose admin
+  users do not exist or lack an authorized key; every change is backed up
+  to a timestamped directory under `/var/backups/steadyharden/ssh` with a
+  `LATEST` pointer; a `systemd-run` dead man's switch (default 180
+  seconds) restores the previous configuration — socket switch included —
+  unless a brand-new SSH login proves the new one works.
+- A local fact at `/etc/ansible/facts.d/steadyharden_ssh.fact` with the
+  role version and a settings hash.
+- Initial supported targets: Ubuntu 24.04 and 26.04, Debian 12 and 13, Rocky
+  Linux 9, AlmaLinux 9 (EL 10 and Amazon Linux 2023 are added above). See the
+  README "Tested on" table for confirmed runs.
+- Molecule Docker test scenario with idempotence and refusal (negative)
+  tests, and a GitHub Actions CI workflow (lint, Docker matrix, Galaxy
+  import on `v*` tags).
+
 ### Fixed
 
+- Staging: the staged `sshd_config` no longer contains a literal backslash-n (Debian/Ubuntu `sshd -t` failure), and the staging cleanup tolerates an unreachable host after a failed login proof; stale `stage.*` directories are removed on the next run.
+- Audit round 2 (no safeguard weakened):
+  - H3: the login proof now covers more than the Ansible connection. Before a
+    snapshot or timer exists, the staged candidate configuration is asked
+    (`sshd -T -C user=<admin>,...`) what it does for every user in
+    `sshb_admin_users`; the run fails if the effective AllowUsers, AllowGroups,
+    DenyUsers or DenyGroups exclude one, if public-key login is off, or if root
+    is an admin while `PermitRootLogin no`. The role also refuses to change sshd
+    when `ansible_connection` is not an SSH plugin, unless the new test-only
+    `sshb_allow_non_ssh_proof` is true (default false; the Molecule Docker
+    scenarios need it).
+  - H5: fail2ban is installed only when `sshb_fail2ban_enabled` is true, on every
+    OS family (it was installed on Debian and Ubuntu even when disabled, and
+    before the snapshot). On Debian and Ubuntu a temporary `policy-rc.d`
+    (exit 101, removed in an `always` block) stops the package from starting
+    the service, and a fresh install is stopped and disabled again, so the
+    snapshot records it as not running and not enabled and a rollback puts it
+    back that way. First activation happens only in the armed window. The
+    Debian fail2ban packages moved to a new `sshb_fail2ban_packages` list.
+  - M2: the fail2ban restart now depends on "was running before this run and the
+    jail changed", not on the enable task's changed flag, so a running but
+    disabled fail2ban still loads a changed jail.
+  - M3: checked that an unchanged run writes no snapshot and no fail2ban record
+    (plan.yml gates the transaction). Also made the probe treat an active but
+    not enabled fail2ban as a change, so enabling it always runs inside a
+    transaction.
+  - M4: with `sshb_auto_reboot` false (or automatic updates off) the RedHat
+    role stops, disables and removes a role-managed `sshb-auto-reboot` timer and
+    service left by an earlier run. The service reboots only when
+    `needs-restarting -r` exits 1; any other non-zero exit is logged and the
+    unit fails without rebooting.
+  - M5: CI lint now also runs on ansible-core 2.16 (Python 3.12), and two
+    Molecule legs (Ubuntu 24.04, Rocky 9) run on ansible-core 2.16, matching
+    `min_ansible_version: "2.16"`.
+  - Docs: README rewritten for the per-transaction snapshots, apply order,
+    rollback script modes, unfinished-transaction states, check-mode behaviour,
+    fail2ban opt-out and controller `ignoreip` guidance, non-SSH refusal,
+    auto-reboot off behaviour; the supported-platform and tested-on tables list
+    all nine platforms and the recorded Proxmox rollback (A10) result of
+    2026-11-30 (earlier code; the current code is not VM-tested yet).
+- Lockout-transaction audit fixes (no safeguard weakened):
+  - C1: every mutating step after arming (socket switch, Include line,
+    drop-in, fail2ban jail and start, sshd restart) is preceded by
+    `sshb-rollback --check`, which fails hard once the timer's deadline has
+    passed or the rollback has started; the script and the checks share one
+    `flock` lock, the rollback writes `ROLLBACK_STARTED` and then
+    `ROLLBACK_DONE` or `ROLLBACK_FAILED` into the snapshot, and the sshd
+    restart runs under the lock (`--run`). A slow apply can no longer write
+    new configuration after the rollback restored the old one.
+  - H1: the candidate configuration is rendered into a staging directory and
+    validated with `sshd -t` first; the Include line and drop-in go live
+    only after the timer is armed, on both the socket and the non-socket
+    path. A rejected candidate changes nothing on the host.
+  - H2: the fired-timer check and the disarm are now one locked step,
+    `sshb-rollback --commit`: it fails with exit 20 if the rollback already
+    started or finished, otherwise records `COMMITTED`, stops the timer and
+    its service, and a late rollback finds `COMMITTED` and does nothing. The
+    pre-run guard reads `sshb-rollback --status` (pending, running,
+    rolled-back, rollback-failed, unresolved) instead of trusting
+    `systemctl is-active`, which stays active for an elapsed one-shot timer.
+    A completed rollback lets the next run proceed; every other unfinished
+    state refuses.
+  - H4: each transaction gets a new, uniquely named snapshot directory
+    (timestamp plus random suffix, never merged into an existing one); the
+    sshd, socket and fail2ban records are all written before a `COMPLETE`
+    marker, which is written last, and the rollback refuses a snapshot
+    without it. `LATEST` moves only after the timer is armed, under the lock.
+    A run that changes nothing writes no snapshot at all.
+  - H6: the rollback stages the restored configuration next to the live
+    files, relabels it (SELinux Enforcing must succeed), validates it with
+    `sshd -t`, and swaps it in with `mv -T`; the live drop-in tree is no
+    longer deleted before its replacement exists. The socket fallback runs
+    `reset-failed`, enables and starts `ssh.service`, and waits for a
+    listener on the SSH port; the plain restart path waits for the listener
+    too.
+  - M1: check mode no longer writes to the host: the snapshot and socket
+    backup writes moved into the transaction (skipped in check mode), and
+    the fail2ban service tasks are skipped under `--check`.
 - Ubuntu socket switch race: stopping `ssh.socket` first made systemd
   deactivate `ssh.service` without reaping the socket-triggered sshd
   (journal: "Found left-over process … remains running after unit
@@ -100,100 +305,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Molecule `proxmox` scenario: the banner wait in `create.yml` now uses
   `ignore_errors: true` instead of `failed_when: false`, so the reboot-once
   fallback actually triggers (Ubuntu 26.04 first-boot NIC rename race).
-
-### Added
-
-- Proxmox rollback Molecule scenario (`molecule/proxmox-rollback`, task
-  A10): an automated proof that the dead man's switch restores SSH access
-  after a lockout. On real VMs it converges a good baseline, applies a
-  config whose `AllowUsers` names a nonexistent user (the role's own
-  fresh-login proof fails with the timer armed), waits for the timer, and
-  asserts the restore: fresh key login works, the drop-in matches the
-  `LATEST` backup, the bad option is gone, and exactly one `sshd` process
-  owns the SSH port. A second cycle simulates an interrupted run (broken
-  `ListenAddress` drop-in, timer armed, dead listener, no disarm) and
-  asserts the same restore. `create.yml`/`destroy.yml` are symlinks to the
-  proxmox scenario; `idempotence` is dropped from the sequence because the
-  converge is meant to fail internally. Proxmox-only, so CI does not run
-  it.
-- Proxmox VM Molecule scenario (`molecule/proxmox`, build-plan task A9):
-  real VMs cloned from the lab templates as linked clones (VMIDs guarded to
-  SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX, static IPs from the lab block) and converged over real SSH.
-  The verify step proves a fresh key login works from the controller, that
-  a password-only login is refused, and that the login still works after a
-  reboot; on Ubuntu it also asserts exactly one listener process owns the
-  SSH port after the socket switch. Lab-specific values (API auth, node,
-  template VMIDs, static IP block, pool) come only from environment
-  variables documented in `molecule/proxmox/README.md`; nothing lab
-  specific is committed.
-- Amazon Linux 2023 support: the OS assert accepts `Amazon` with major
-  version `2023`, and the Galaxy metadata lists the Amazon platform
-  (`all`, because Galaxy's platform list has no 2023 entry; the assert
-  enforces the real scope). AL2023 reports `os_family: RedHat` and ships
-  dnf 4.14, so dnf-automatic keeps the EL package name,
-  `/etc/dnf/automatic.conf`, and `dnf-automatic.timer`. Its stock
-  amazonlinux repository carries fail2ban 1.1.0 and fail2ban-systemd, so
-  the EPEL install is skipped there and no third-party repo is added.
-  AL2023 has no crypto-policies; the role still never writes Ciphers/MACs
-  on the RedHat family. OpenSSH is 9.9p1 with the same layout as EL 10.
-  A new `molecule/amazonlinux2023` scenario builds a local image from the
-  official `amazonlinux:2023` base (which ships neither systemd nor sudo;
-  Dockerfile.j2 adds both) and reuses the default scenario's playbooks.
-  The CI Molecule matrix grows to 8 images.
-- EL 10 support (Rocky Linux 10 and AlmaLinux 10 only; EL 10 support work):
-  the OS assert and the Galaxy metadata now accept EL 10, and the CI
-  Molecule matrix gains `rockylinux10` and `almalinux10`. Rocky 10 uses
-  `geerlingguy/docker-rockylinux10-ansible` like the rest of the matrix;
-  AlmaLinux 10 has no geerlingguy build, so a new `molecule/almalinux10`
-  scenario builds a local image from the official `almalinux:10` base
-  (adding sudo, which the shared playbooks' `become` needs and the minimal
-  base image lacks), boots systemd as the container command, and reuses the
-  default scenario's playbooks via `import_playbook`. Verified on the 10.3
-  container images: EL 10 still ships DNF 4, so dnf-automatic keeps the
-  EL 9 package name, `/etc/dnf/automatic.conf`, and `dnf-automatic.timer`;
-  EPEL 10 carries fail2ban 1.1.0 and installs without CRB; OpenSSH is
-  9.9p1 (sshd-session split, 0600 host keys), which changes nothing for
-  the role — it never writes Ciphers/MACs on the RedHat family
-  (crypto-policies owns them) and never touches host key modes. Note for
-  x86_64 testers: official EL 10 images require an x86-64-v3 CPU; the
-  images are multi-arch, so arm64 hosts run the native arm64 variant.
-
-## [0.1.0] - 2026-11-28
-
-First release.
-
-### Added
-
-- SSH hardening through a single drop-in,
-  `/etc/ssh/sshd_config.d/00-steadyharden.conf`: key-only authentication,
-  no root login, bounded auth attempts and login grace time, keepalive
-  timeouts, and forwarding off by default. Optional explicit cipher/MAC
-  lists on Debian/Ubuntu via `sshb_crypto: modern` (the RedHat family keeps
-  crypto-policies). Extra settings through `sshb_extra_options`.
-- Ubuntu 24.04+ socket-activation handling: switch from `ssh.socket` to a
-  plain `ssh.service` before any config change (`sshb_socket_activation`,
-  default `disable`), including cleanup of leftover socket drop-ins and
-  links.
-- fail2ban with an sshd jail (EPEL on the RedHat family).
-- Automatic security updates: unattended-upgrades on Debian/Ubuntu,
-  dnf-automatic on the RedHat family, security-only by default, with an
-  opt-in auto-reboot (`sshb_auto_reboot`).
-- Lockout protection on every run: preflight refuses hosts whose admin
-  users do not exist or lack an authorized key; every change is backed up
-  to a timestamped directory under `/var/backups/steadyharden/ssh` with a
-  `LATEST` pointer; a `systemd-run` dead man's switch (default 180
-  seconds) restores the previous configuration — socket switch included —
-  unless a brand-new SSH login proves the new one works.
-- A local fact at `/etc/ansible/facts.d/steadyharden_ssh.fact` with the
-  role version and a settings hash.
-- Supported targets: Ubuntu 24.04 and 26.04, Debian 12 and 13, Rocky Linux
-  9, AlmaLinux 9. See the README "Tested on" table for confirmed runs.
-- Molecule Docker test scenario with idempotence and refusal (negative)
-  tests, and a GitHub Actions CI workflow (lint, Docker matrix, Galaxy
-  import on `v*` tags).
-
-### Fixed
-
 - EL 9: create the dnf-automatic timer drop-in directory before writing
   the drop-in.
 - Create `/etc/ansible/facts.d` when the host does not have it.

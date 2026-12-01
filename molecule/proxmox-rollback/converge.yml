@@ -1,53 +1,123 @@
 ---
-# Converge for the Proxmox rollback scenario (build-plan task A10). Two
-# phases: a normal good-baseline converge (which itself passes the dead
-# man's switch), then a deliberately broken configuration
-# (AllowUsers for a user that does not exist, so sshd restarts fine but no
-# login is possible). The broken apply is expected to fail its fresh-login
-# proof; the block/rescue catches that expected failure so the scenario
-# continues while the rollback timer stays armed. This file is the only
-# place a failure is intentionally absorbed; the role's safeguards are
-# untouched.
+# Converge for the Proxmox rollback scenario (build-plan task A10). Three
+# plays:
+#   1. a good-baseline converge (which itself passes the dead man's switch);
+#   2. a NEGATIVE case: an AllowUsers that excludes the admin user. The role's
+#      admin-access check must refuse it BEFORE arming anything, so the host
+#      must be byte-for-byte unchanged (no snapshot, no timer, same files);
+#   3. a REAL lockout the static check cannot see: AllowUsers names the admin
+#      user, but only from a source address the controller does not have
+#      (user@host patterns are matched on the user part only by the check, by
+#      design). sshd -t passes, sshd restarts, no login works, and the role's
+#      own fresh-login proof fails with the rollback timer armed.
+# The block/rescue in play 3 absorbs only that one expected failure: the
+# rescue asserts it came from the fresh-login proof and fails the scenario
+# for any other failing task. This file is the only place a failure is
+# intentionally absorbed; the role's safeguards are untouched.
 
 - name: Converge the good baseline
   hosts: all
   become: true
   tasks:
-    - name: Learn the controller's source IP from this SSH connection
+    - name: Learn the controller address and the fail2ban exemption for it
       # The broken apply below fails its fresh-login proof with real auth
       # failures, and the freshly installed fail2ban would ban the
-      # controller, turning later checks into "connection refused". The
-      # scenario therefore adds the controller's own IP to the jail's
-      # ignore list (computed at runtime from the established connection;
-      # nothing lab-specific committed).
-      ansible.builtin.command: "ss -tnH '( sport = :22 )'"
-      register: sshb_rb_connections
-      changed_when: false
+      # controller, turning later checks into "connection refused". Every
+      # role include of this scenario therefore passes the same ignore list.
+      ansible.builtin.include_tasks: tasks/controller_ip.yml
 
     - name: Apply the role from this checkout
       ansible.builtin.include_role:
         name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
       vars:
-        sshb_fail2ban_ignoreip: >-
-          {{ ['127.0.0.1/8', '::1',
-              sshb_rb_connections.stdout | regex_search(':\d+\s+(\d+\.\d+\.\d+\.\d+):', '\1') | first ~ '/32'] }}
+        sshb_fail2ban_ignoreip: "{{ sshb_rb_ignoreip }}"
 
-- name: Break logins with the rollback timer armed
+    - name: Assert the good baseline left nftables.service not enabled
+      ansible.builtin.include_tasks: tasks/nftables_not_enabled.yml
+
+- name: Refuse an AllowUsers lockout before arming, then break logins for real
   hosts: all
   become: true
   vars:
     # The baseline already switched socket activation; keep it out of the
-    # broken run so the break changes exactly one thing (the drop-in).
+    # broken runs so each one changes exactly one thing (the drop-in).
     sshb_socket_activation: keep
   tasks:
-    - name: Apply the role with an AllowUsers entry that locks everyone out
+    # ---- negative case: refused before anything is armed ----
+    - name: Record the host state before the refused apply
+      ansible.builtin.include_tasks: tasks/host_state.yml
+      vars:
+        sshb_rb_state_key: before_refusal
+
+    - name: Expect the refusal
+      ansible.builtin.set_fact:
+        sshb_rb_refused: false
+
+    - name: Apply the role with an AllowUsers entry that excludes the admin user
       block:
-        - name: Apply the role with a breaking AllowUsers option
+        - name: Apply the role with an AllowUsers that lists nobody useful
           ansible.builtin.include_role:
             name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
           vars:
+            sshb_fail2ban_ignoreip: "{{ sshb_rb_ignoreip }}"
             sshb_extra_options:
               AllowUsers: "sshb-rollback-proof-nobody"
+      rescue:
+        - name: Assert the refusal came from the admin-access check
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name is search("does not lock out any admin user")
+              - ansible_failed_result | to_json is search("would lock out admin user")
+            fail_msg: >-
+              The apply failed, but not in the admin-access check. Failed task:
+              {{ ansible_failed_task.name }}; result: {{ ansible_failed_result | to_json }}
+            success_msg: "Refused by the admin-access check before anything was armed."
+
+        - name: Remember that the role refused
+          ansible.builtin.set_fact:
+            sshb_rb_refused: true
+
+    - name: Assert the role refused the AllowUsers that excludes the admin user
+      ansible.builtin.assert:
+        that:
+          - sshb_rb_refused | bool
+        fail_msg: "The role accepted an AllowUsers that excludes the admin user; the admin-access check did not refuse it."
+
+    - name: Record the host state after the refused apply
+      ansible.builtin.include_tasks: tasks/host_state.yml
+      vars:
+        sshb_rb_state_key: after_refusal
+
+    - name: Assert the refusal changed nothing (no snapshot, no timer, same config)
+      ansible.builtin.assert:
+        that:
+          - sshb_rb_state.after_refusal == sshb_rb_state.before_refusal
+          - sshb_rb_state.after_refusal is search("timer=inactive")
+          - sshb_rb_state.after_refusal is search("stages=0")
+        fail_msg: |-
+          The refused apply changed the host.
+          before:
+          {{ sshb_rb_state.before_refusal }}
+          after:
+          {{ sshb_rb_state.after_refusal }}
+
+    # ---- real lockout: only the fresh-login proof can see it ----
+    - name: Expect the lockout failure
+      ansible.builtin.set_fact:
+        sshb_rb_lockout_failed: false
+
+    - name: Apply the role with a source-restricted AllowUsers that locks the controller out
+      block:
+        - name: Apply the role with an AllowUsers entry for the wrong source address
+          ansible.builtin.include_role:
+            name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+          vars:
+            sshb_fail2ban_ignoreip: "{{ sshb_rb_ignoreip }}"
+            # 203.0.113.77 is a documentation address (TEST-NET-3). The
+            # admin-access check matches user@host on the user part only,
+            # so it passes; sshd then refuses every real login.
+            sshb_extra_options:
+              AllowUsers: "{{ ansible_user }}@203.0.113.77"
       rescue:
         # Expected: the role restarts sshd with the broken config and its
         # own fresh-login proof (wait_for_connection) fails - which also
@@ -58,10 +128,30 @@
         # rollback timer stays armed and must restore the good
         # configuration on its own; the verify playbook checks that after
         # the timer fires. NOTE: tasks in this rescue run
-        # without a host connection - the VM is locked out by design.
+        # without a host connection - the VM is locked out by design, so
+        # only controller-side modules (assert, set_fact, debug) are used.
+        - name: Assert the failure came from the fresh-login proof
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name is search("brand-new SSH login")
+            fail_msg: >-
+              The apply failed, but not in the fresh-login proof. Failed task:
+              {{ ansible_failed_task.name }}; result: {{ ansible_failed_result | to_json }}
+            success_msg: "Expected failure: the fresh-login proof failed with the timer armed."
+
         - name: Note the expected lockout failure
           ansible.builtin.debug:
             msg: >-
               Expected failure: the role's fresh-login proof failed with the
-              broken AllowUsers config; the armed rollback timer now owns
-              the recovery.
+              source-restricted AllowUsers config; the armed rollback timer
+              now owns the recovery.
+
+        - name: Remember that the lockout happened
+          ansible.builtin.set_fact:
+            sshb_rb_lockout_failed: true
+
+    - name: Assert the broken apply failed instead of succeeding
+      ansible.builtin.assert:
+        that:
+          - sshb_rb_lockout_failed | bool
+        fail_msg: "The source-restricted AllowUsers apply did not fail its fresh-login proof; the lockout was not exercised."

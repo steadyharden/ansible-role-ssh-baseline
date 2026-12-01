@@ -1,13 +1,41 @@
 ---
-# Refuse to continue while an earlier rollback timer is still armed (or its
-# rollback is running). A pending timer owns the recovery of the last failed
-# run; taking a new backup or repointing LATEST now, or arming a second
-# timer, could change what that rollback restores. This never stops, disables
-# or resets the pending timer: the play fails and the old timer stays armed.
-# Read-only, so it also runs under --check.
+# Refuse to continue while an earlier rollback transaction is unfinished. The
+# state comes from 'sshb-rollback --status' (one word, read under the same
+# lock the rollback uses) plus the live units, so an elapsed one-shot timer
+# that still reports "active" is not mistaken for a pending one:
+#   none / committed  -> go on.
+#   pending           -> REFUSE: its timer still owns the recovery.
+#   running           -> REFUSE: a rollback is running (or the lock is held).
+#   rollback-failed   -> REFUSE: a rollback started and did not finish; the
+#                        host may be half restored. Look at the journal and
+#                        repair by hand.
+#   unresolved        -> REFUSE: a transaction is recorded but no timer is
+#                        armed (for example a reboot lost the transient timer
+#                        mid-change). Restore with
+#                        'sshb-rollback <snapshot>', then run the role again.
+#   rolled-back       -> ALLOW (safest useful choice): the rollback completed
+#                        and the host is back on the snapshot's state, which is
+#                        what a rerun needs. A notice is printed; the new
+#                        transaction replaces the record.
+# Read-only, so it also runs under --check. It never stops, resets or arms a
+# unit. A script from before this check existed has no --status; the unit
+# checks below still cover its pending timer.
 
-- name: Check whether the rollback timer is still armed
-  ansible.builtin.command: systemctl is-active sshb-rollback.timer  # noqa: command-instead-of-module
+- name: Look for the rollback script
+  ansible.builtin.stat:
+    path: /usr/local/sbin/sshb-rollback
+  register: sshb_guard_script
+
+- name: Read the rollback transaction state
+  ansible.builtin.command: /usr/local/sbin/sshb-rollback --status
+  register: sshb_guard_status
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: sshb_guard_script.stat.exists
+
+- name: Read the rollback timer state
+  ansible.builtin.command: systemctl show -p SubState --value sshb-rollback.timer  # noqa: command-instead-of-module
   register: sshb_guard_timer
   changed_when: false
   failed_when: false
@@ -20,15 +48,46 @@
   failed_when: false
   check_mode: false
 
-- name: Refuse to continue while an earlier rollback timer is armed
+- name: Work out the transaction state
+  ansible.builtin.set_fact:
+    sshb_guard_state: >-
+      {{ (sshb_guard_status.stdout | default('') | trim)
+         if (sshb_guard_status.rc | default(1) == 0
+             and (sshb_guard_status.stdout | default('') | trim)
+                 in ['none', 'pending', 'running', 'rolled-back', 'rollback-failed', 'unresolved'])
+         else 'none' }}
+    sshb_guard_units_busy: >-
+      {{ (sshb_guard_timer.stdout | default('') | trim) == 'waiting'
+         or (sshb_guard_service.stdout | default('') | trim) in ['active', 'activating', 'deactivating'] }}
+
+- name: Refuse to continue while an earlier rollback transaction is unfinished
   ansible.builtin.fail:
     msg: >-
-      An earlier sshb-rollback timer is still armed or its rollback is still
-      running (timer: {{ sshb_guard_timer.stdout | trim }}, service:
-      {{ sshb_guard_service.stdout | trim }}). No backup was taken and LATEST
-      was not changed. Wait for it to fire and finish (about
-      {{ sshb_rollback_seconds }} seconds), check 'journalctl -u
-      sshb-rollback.service', then run the role again.
-  when: >-
-    sshb_guard_timer.rc == 0
-    or (sshb_guard_service.stdout | trim) in ['active', 'activating', 'deactivating']
+      An earlier sshb-rollback transaction is not finished (state:
+      {{ sshb_guard_shown }}; timer: {{ sshb_guard_timer.stdout | default('') | trim }},
+      service: {{ sshb_guard_service.stdout | default('') | trim }}). Nothing was
+      changed and no timer was touched. {{ sshb_guard_hints[sshb_guard_shown] }}
+  vars:
+    sshb_guard_shown: "{{ sshb_guard_state if sshb_guard_state != 'none' else 'pending' }}"
+    sshb_guard_hints:
+      pending: >-
+        Wait for the timer to fire and finish (up to {{ sshb_rollback_seconds }}
+        seconds), check journalctl -u sshb-rollback.service, then run the role again.
+      running: A rollback is running; wait for it to finish, then run the role again.
+      rollback-failed: >-
+        A rollback started but did not finish, so the host may be half restored.
+        Read journalctl -u sshb-rollback.service and repair /etc/ssh by hand, or
+        run /usr/local/sbin/sshb-rollback again with the snapshot named in
+        {{ sshb_backup_root }}/ACTIVE.
+      unresolved: >-
+        A change was recorded but no rollback timer is armed (a reboot loses
+        it). Run /usr/local/sbin/sshb-rollback with the snapshot named in
+        {{ sshb_backup_root }}/ACTIVE to restore it, then run the role again.
+  when: sshb_guard_state in ['pending', 'running', 'rollback-failed', 'unresolved'] or sshb_guard_units_busy | bool
+
+- name: Note that an earlier rollback already restored the host
+  ansible.builtin.debug:
+    msg: >-
+      An earlier run was rolled back by sshb-rollback and the host is on that
+      snapshot's configuration. Continuing with a new transaction.
+  when: sshb_guard_state == 'rolled-back'

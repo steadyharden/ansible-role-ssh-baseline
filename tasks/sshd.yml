@@ -1,88 +1,40 @@
 ---
-# Write the sshd drop-in and prove the whole configuration still parses.
-# The 00- prefix makes the drop-in win over later files such as
-# 50-cloud-init.conf, because OpenSSH keeps the first value it reads.
-# sshd is NOT restarted here: apply.yml restarts it only after the rollback
-# timer is armed (task A5). There is deliberately no restart handler.
+# Publish the Include line and the sshd drop-in, inside the armed window.
+# The candidate was already validated with 'sshd -t' in stage.yml, and each
+# module also validates what it writes. sshd is NOT restarted here: apply.yml
+# restarts it. There is deliberately no restart handler. A failure here leaves
+# the timer armed, so the host restores itself from the snapshot.
+# OpenSSH keeps the first value it reads, so the Include must come before any
+# setting for drop-ins such as 00-steadyharden.conf to take effect (the default
+# layout on Ubuntu, Debian, EL, and Amazon Linux 2023). The 00- prefix makes the
+# drop-in win over later files such as 50-cloud-init.conf.
 
-- name: Write and validate the sshd drop-in
-  block:
-    # Runs after the backup and after the rollback script is installed, so a
-    # failure here is restored from the snapshot by the rescue below. OpenSSH
-    # keeps the first value it reads, so the Include must come before any
-    # setting for drop-ins such as 00-steadyharden.conf to take effect. This
-    # matches the default sshd_config layout on Ubuntu, Debian, EL, and
-    # Amazon Linux 2023. A change here arms the rollback timer (apply.yml).
-    - name: Ensure sshd_config includes the drop-in directory
-      ansible.builtin.lineinfile:
-        path: "{{ sshb_sshd_config }}"
-        insertbefore: BOF
-        line: "Include {{ sshb_sshd_config_d }}/*.conf"
-        validate: "sshd -t -f %s"
-      register: sshb_sshd_include
+- name: Check the rollback transaction before touching sshd_config
+  ansible.builtin.include_tasks: pending_check.yml
 
-    - name: Template the 00-steadyharden.conf sshd drop-in
-      ansible.builtin.template:
-        src: 00-steadyharden.conf.j2
-        dest: "{{ sshb_sshd_config_d }}/00-steadyharden.conf"
-        owner: root
-        group: root
-        mode: "0644"
-        validate: sshd -t -f %s
-      register: sshb_sshd_dropin
+- name: Ensure sshd_config includes the drop-in directory
+  ansible.builtin.lineinfile:
+    path: "{{ sshb_sshd_config }}"
+    insertbefore: BOF
+    line: "Include {{ sshb_sshd_config_d }}/*.conf"
+    validate: "sshd -t -f %s"
+  register: sshb_sshd_include
 
-    - name: Validate the complete sshd configuration
-      ansible.builtin.command: sshd -t
-      register: sshb_sshd_validate
-      changed_when: false
-      check_mode: false
+- name: Check the rollback transaction before writing the drop-in
+  ansible.builtin.include_tasks: pending_check.yml
 
-  rescue:
-    # Restore the pre-change configuration from the LATEST backup, so a
-    # rejected drop-in never stays on disk. The drop-in is removed first
-    # because copying the backup directory back does not delete new files.
-    - name: Read the LATEST backup pointer for the restore
-      ansible.builtin.slurp:
-        path: "{{ sshb_backup_root }}/LATEST"
-      register: sshb_rescue_latest
+- name: Template the 00-steadyharden.conf sshd drop-in
+  ansible.builtin.template:
+    src: 00-steadyharden.conf.j2
+    dest: "{{ sshb_sshd_config_d }}/00-steadyharden.conf"
+    owner: root
+    group: root
+    mode: "0644"
+    validate: sshd -t -f %s
+  register: sshb_sshd_dropin
 
-    - name: Store the backup directory to restore from
-      ansible.builtin.set_fact:
-        sshb_rescue_dir: "{{ sshb_rescue_latest.content | b64decode | trim }}"
-
-    - name: Remove the rejected drop-in
-      ansible.builtin.file:
-        path: "{{ sshb_sshd_config_d }}/00-steadyharden.conf"
-        state: absent
-
-    - name: Restore sshd_config from the backup
-      ansible.builtin.copy:
-        src: "{{ sshb_rescue_dir }}/sshd_config"
-        dest: "{{ sshb_sshd_config }}"
-        remote_src: true
-        mode: preserve
-
-    - name: Restore sshd_config.d from the backup
-      ansible.builtin.copy:
-        src: "{{ sshb_rescue_dir }}/sshd_config.d/"
-        dest: "{{ sshb_sshd_config_d }}/"
-        remote_src: true
-        mode: preserve
-
-    - name: Confirm the restored configuration parses
-      ansible.builtin.command: sshd -t
-      register: sshb_rescue_sshd_t
-      changed_when: false
-      check_mode: false
-      failed_when: false
-
-    - name: Fail with the validator output after restoring the backup
-      ansible.builtin.fail:
-        msg: >-
-          sshd rejected the new configuration, so the previous configuration
-          was restored from {{ sshb_rescue_dir }} (restored config passes
-          'sshd -t': {{ sshb_rescue_sshd_t.rc == 0 }}).
-          sshd -t output:
-          {{ sshb_sshd_validate.stderr | default('') | trim or
-             sshb_sshd_validate.stdout | default('') | trim or
-             sshb_sshd_dropin.stderr | default('no output') }}
+- name: Validate the complete sshd configuration
+  ansible.builtin.command: sshd -t
+  register: sshb_sshd_validate
+  changed_when: false
+  check_mode: false

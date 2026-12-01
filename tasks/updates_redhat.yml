@@ -2,9 +2,11 @@
 # Security-only automatic updates on Rocky/Alma (build-plan task A6):
 # dnf-automatic with upgrade_type = security and apply_updates = yes, run
 # daily from a timer drop-in whose OnCalendar resets the packaged schedule.
-# When sshb_auto_reboot is on, a second timer runs
-# 'needs-restarting -r || systemctl reboot' at sshb_auto_reboot_time, so a
-# host reboots for new kernels or libraries only when something needs it.
+# When sshb_auto_reboot is on, a second timer runs 'needs-restarting -r' at
+# sshb_auto_reboot_time and reboots only on its "reboot required" exit code 1,
+# so a host reboots for new kernels or libraries only when something needs it.
+# When it is off (or automatic updates are off), a role-managed reboot timer
+# from an earlier run is stopped, disabled and removed.
 
 - name: Configure dnf-automatic on the RedHat family
   when: sshb_auto_updates_enabled | bool
@@ -110,3 +112,36 @@
         name: sshb-auto-reboot.timer
         enabled: true
         state: started
+
+# Opting out must really switch it off: an earlier run with sshb_auto_reboot on
+# left an enabled timer behind, and removing the variable would not stop it.
+- name: Remove the automatic reboot when it is not wanted
+  when: not ((sshb_auto_updates_enabled | bool) and (sshb_auto_reboot | bool))
+  block:
+    - name: Check for the role-managed auto-reboot timer unit
+      ansible.builtin.stat:
+        path: /etc/systemd/system/sshb-auto-reboot.timer
+      register: sshb_reboot_timer_unit
+
+    - name: Stop and disable the auto-reboot timer
+      ansible.builtin.systemd_service:
+        name: sshb-auto-reboot.timer
+        state: stopped
+        enabled: false
+      when: sshb_reboot_timer_unit.stat.exists
+
+    - name: Remove the role-managed auto-reboot units
+      ansible.builtin.file:
+        path: "/etc/systemd/system/{{ item }}"
+        state: absent
+      loop:
+        - sshb-auto-reboot.timer
+        - sshb-auto-reboot.service
+      register: sshb_reboot_units_removed
+
+    # noqa next line: no-handler -- the units must be gone from systemd's view
+    # before the role ends; a handler is not needed for a one-off cleanup.
+    - name: Reload systemd after removing the auto-reboot units  # noqa: no-handler
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: sshb_reboot_units_removed.changed

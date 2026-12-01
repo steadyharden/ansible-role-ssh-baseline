@@ -1,0 +1,100 @@
+---
+# Render the candidate sshd configuration into a staging directory and prove
+# it parses with 'sshd -t' BEFORE anything live is touched and before the
+# timer is armed. The staged main file carries an Include for the staged
+# drop-in directory instead of the live one, so the check sees the new
+# drop-in together with the existing ones. A failure here leaves the host
+# exactly as it was; the staging directory is removed by main.yml.
+
+- name: Reset the staging fact
+  ansible.builtin.set_fact:
+    sshb_stage_dir: ""
+
+# A previous run that lost its connection (the host restored itself) can leave
+# a stage.* directory behind. Only directories this role created are removed.
+- name: Find stale staging directories from earlier runs
+  ansible.builtin.find:
+    paths: "{{ sshb_backup_root }}"
+    patterns: "stage.*"
+    file_type: directory
+    use_regex: false
+  register: sshb_stale_stage
+
+- name: Remove stale staging directories from earlier runs
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ sshb_stale_stage.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+  changed_when: false
+
+- name: Stage and validate the candidate configuration
+  block:
+    - name: Create the staging directory
+      ansible.builtin.tempfile:
+        state: directory
+        path: "{{ sshb_backup_root }}"
+        prefix: stage.
+      register: sshb_stage_tmp
+      changed_when: false
+
+    - name: Remember the staging directory
+      ansible.builtin.set_fact:
+        sshb_stage_dir: "{{ sshb_stage_tmp.path }}"
+
+    - name: Stage the existing sshd drop-ins
+      ansible.builtin.copy:
+        src: "{{ sshb_sshd_config_d }}/"
+        dest: "{{ sshb_stage_dir }}/sshd_config.d/"
+        remote_src: true
+        mode: preserve
+      changed_when: false
+
+    - name: Stage the 00-steadyharden.conf drop-in
+      ansible.builtin.template:
+        src: 00-steadyharden.conf.j2
+        dest: "{{ sshb_stage_dir }}/sshd_config.d/00-steadyharden.conf"
+        owner: root
+        group: root
+        mode: "0644"
+      changed_when: false
+
+    - name: Read the live sshd_config
+      ansible.builtin.slurp:
+        path: "{{ sshb_sshd_config }}"
+      register: sshb_stage_live_config
+
+    # The role's Include line is always first; any other Include of the live
+    # drop-in directory is dropped so the staged tree does not read it twice.
+    # A for loop emits real newlines: join('\n') inside an Ansible template
+    # leaves a literal backslash-n in the file.
+    - name: Stage the sshd_config with the Include pointing at the staged drop-ins
+      ansible.builtin.copy:
+        content: |
+          Include {{ sshb_stage_dir }}/sshd_config.d/*.conf
+          {% for line in (sshb_stage_live_config.content | b64decode).splitlines()
+             | reject('search', sshb_sshd_config_d | regex_escape) %}
+          {{ line }}
+          {% endfor %}
+        dest: "{{ sshb_stage_dir }}/sshd_config"
+        owner: root
+        group: root
+        mode: "0600"
+      changed_when: false
+
+    - name: Validate the staged configuration with sshd -t
+      ansible.builtin.command: "sshd -t -f {{ sshb_stage_dir }}/sshd_config"
+      register: sshb_stage_validate
+      changed_when: false
+      check_mode: false
+  rescue:
+    - name: Fail with the validator output; nothing live was changed
+      ansible.builtin.fail:
+        msg: >-
+          sshd rejected the candidate configuration, so nothing was changed
+          on this host (no snapshot, no timer, no live file written).
+          sshd -t output:
+          {{ sshb_stage_validate.stderr | default('') | trim or
+             sshb_stage_validate.stdout | default('') | trim or
+             sshb_stage_validate.msg | default('no output') }}

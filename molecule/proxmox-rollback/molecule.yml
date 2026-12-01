@@ -4,7 +4,9 @@
 # good baseline converge, a deliberately broken sshd config locks logins
 # out; the armed rollback timer then restores the previous configuration
 # and a fresh login works again. A second cycle simulates an interrupted
-# run (drop-in written, connection lost before disarm). The same env vars
+# run (a real --begin transaction, then a dead listener, no disarm), then a
+# fail2ban ban recovery case and an ssh.socket switch failure case (Ubuntu).
+# See molecule/proxmox/README.md for the list. The same env vars
 # and safety guards as molecule/proxmox apply (see its README); create.yml
 # and destroy.yml are symlinks to that scenario. idempotence is left out
 # of the sequence on purpose: the converge is meant to fail internally.

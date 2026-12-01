@@ -1,0 +1,29 @@
+---
+# Test helper for the proxmox-rollback scenario. Records one comparable text
+# block describing the rollback transaction state and the live sshd files
+# under sshb_rb_state[<sshb_rb_state_key>], so a test can assert that a
+# refused role run changed nothing (same LATEST/ACTIVE, same snapshot count,
+# no staging directory, same file hashes, same status, same timer state).
+# Read-only; needs root.
+
+- name: Record the rollback transaction state and the sshd file hashes
+  ansible.builtin.shell: |
+    set -o pipefail
+    root=/var/backups/steadyharden/ssh
+    echo "latest=$(cat "$root/LATEST" 2>/dev/null)"
+    echo "active=$(cat "$root/ACTIVE" 2>/dev/null)"
+    echo "snapshots=$(find "$root" -maxdepth 1 -name '2*' | wc -l)"
+    echo "stages=$(find "$root" -maxdepth 1 -name 'stage.*' | wc -l)"
+    echo "dropin=$(sha256sum /etc/ssh/sshd_config.d/00-steadyharden.conf | cut -d' ' -f1)"
+    echo "sshd_config=$(sha256sum /etc/ssh/sshd_config | cut -d' ' -f1)"
+    echo "status=$(/usr/local/sbin/sshb-rollback --status)"
+    echo "timer=$(systemctl show -p ActiveState --value sshb-rollback.timer)"
+  args:
+    executable: /bin/bash
+  register: sshb_rb_state_probe
+  changed_when: false
+  become: true
+
+- name: Store the state block under its key
+  ansible.builtin.set_fact:
+    sshb_rb_state: "{{ (sshb_rb_state | default({})) | combine({sshb_rb_state_key: sshb_rb_state_probe.stdout}) }}"

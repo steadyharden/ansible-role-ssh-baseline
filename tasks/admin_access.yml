@@ -1,0 +1,91 @@
+---
+# Audit fix H3(a). Before anything live is written or the timer is armed, ask
+# the STAGED candidate configuration what it would do for every admin user
+# the role promises to keep (sshb_admin_users):
+#   sshd -T -f <staged sshd_config> -C user=<u>,host=localhost,addr=127.0.0.1
+# The effective AllowUsers, AllowGroups, DenyUsers and DenyGroups (including
+# values from other drop-ins and Match blocks) must not exclude the user, and
+# public-key login and (for root) PermitRootLogin must not be switched off.
+# The user's non-empty authorized_keys file is already checked by preflight.yml.
+# Read-only: reads the staged copy only. Runs inside the transaction block, so
+# not in check mode.
+# ASSUMPTION: an Allow/DenyUsers entry of the form user@host is matched on its
+# user part only (the source address of the real login is not known here).
+
+- name: Look up the groups of each admin user
+  ansible.builtin.command:
+    argv: [id, -Gn, "{{ item }}"]
+  register: sshb_login_groups
+  changed_when: false
+  check_mode: false
+  loop: "{{ sshb_admin_users }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Read the effective staged sshd configuration for each admin user
+  ansible.builtin.command:
+    argv:
+      - sshd
+      - -T
+      - -f
+      - "{{ sshb_stage_dir }}/sshd_config"
+      - -C
+      - "user={{ item }},host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport={{ sshb_port }}"
+  register: sshb_login_effective
+  changed_when: false
+  check_mode: false
+  loop: "{{ sshb_admin_users }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Assert the staged configuration does not lock out any admin user
+  ansible.builtin.assert:
+    that:
+      - sshb_login_verdict | trim == 'ok'
+    fail_msg: >-
+      The new configuration would lock out admin user {{ item.item }}
+      ({{ sshb_login_verdict | trim }}). Nothing was changed: no snapshot, no
+      timer, no live file written. Fix sshb_allow_groups, sshb_extra_options or
+      the other sshd drop-ins first.
+    success_msg: "The staged configuration lets {{ item.item }} in."
+  loop: "{{ sshb_login_effective.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  vars:
+    sshb_login_user: "{{ item.item }}"
+    sshb_login_cfg: "{{ item.stdout }}"
+    sshb_login_user_groups: >-
+      {{ (sshb_login_groups.results | selectattr('item', 'equalto', item.item) | first).stdout.split() }}
+    sshb_login_verdict: |
+      {% macro hit(patterns, names) -%}
+      {%- set ns = namespace(pos=false, neg=false) -%}
+      {%- for p in patterns -%}
+      {%- set negated = p.startswith('!') -%}
+      {%- set core = (p[1:] if negated else p).split('@')[0] -%}
+      {%- set rx = '^' ~ (core | regex_escape | replace('\*', '.*') | replace('\?', '.')) ~ '$' -%}
+      {%- for n in names if n is match(rx) -%}
+      {%- if negated %}{% set ns.neg = true %}{% else %}{% set ns.pos = true %}{% endif -%}
+      {%- endfor -%}
+      {%- endfor -%}
+      {{ 'yes' if ns.pos and not ns.neg else 'no' }}
+      {%- endmacro -%}
+      {%- set cfg = sshb_login_cfg -%}
+      {%- set allowu = (cfg | regex_findall('(?m)^allowusers (.+)$') | join(' ')).split() -%}
+      {%- set denyu = (cfg | regex_findall('(?m)^denyusers (.+)$') | join(' ')).split() -%}
+      {%- set allowg = (cfg | regex_findall('(?m)^allowgroups (.+)$') | join(' ')).split() -%}
+      {%- set denyg = (cfg | regex_findall('(?m)^denygroups (.+)$') | join(' ')).split() -%}
+      {%- if sshb_login_user == 'root' and cfg | regex_search('(?m)^permitrootlogin no$') -%}
+      PermitRootLogin is no for root
+      {%- elif not (cfg | regex_search('(?m)^pubkeyauthentication yes$')) -%}
+      public-key authentication is not enabled
+      {%- elif denyu | length > 0 and hit(denyu, [sshb_login_user]) | trim == 'yes' -%}
+      excluded by DenyUsers {{ denyu | join(' ') }}
+      {%- elif allowu | length > 0 and hit(allowu, [sshb_login_user]) | trim != 'yes' -%}
+      not listed in AllowUsers {{ allowu | join(' ') }}
+      {%- elif denyg | length > 0 and hit(denyg, sshb_login_user_groups) | trim == 'yes' -%}
+      a group of the user is in DenyGroups {{ denyg | join(' ') }}
+      {%- elif allowg | length > 0 and hit(allowg, sshb_login_user_groups) | trim != 'yes' -%}
+      not in any group of AllowGroups {{ allowg | join(' ') }}
+      {%- else -%}
+      ok
+      {%- endif -%}

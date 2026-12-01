@@ -1,92 +1,193 @@
 ---
-# Verification for the Proxmox rollback scenario (build-plan task A10).
-# Cycle 1: the converge armed the timer and broke logins; this playbook
-# waits for the timer to fire, then proves the restore. Cycle 2 simulates
-# an interrupted run: a broken drop-in is written, the timer is armed the
-# same way the role arms it, sshd is restarted into a dead listener (an
-# unbindable ListenAddress), and no disarm happens - the timer must
-# restore everything on its own. The SSH client checks are delegated to
-# localhost because they prove the login from the controller's side.
+# Verification for the Proxmox rollback scenario (build-plan task A10). All
+# nine hosts run every play in parallel; each rollback wait is ~200 s.
+#
+#   Cycle 1  the converge locked the controller out with the timer armed;
+#            wait for the timer, then prove the restore.
+#   Re-run   a rolled-back state must not block a new run.
+#   Cycle 2  an interrupted run: a real 'sshb-rollback --begin' snapshot, the
+#            guard refuses a role run while it is pending, then a broken
+#            ListenAddress drop-in kills the listener and nothing disarms.
+#   Case A   fail2ban ban recovery: the controller is banned inside the armed
+#            window, so the fresh-login proof fails and the timer restores
+#            the jail and unbans.
+#   Case B   a failure in the middle of the ssh.socket switch (Ubuntu only).
+#
+# The SSH client checks run on the controller (delegate_to localhost) because
+# they prove the login from the controller's side. Shared steps live in tasks/
+# wait_for_rollback.yml, rolled_back_proof.yml, controller_ip.yml and
+# host_state.yml next to this file.
 
-- name: Verify the rollback after the broken converge (cycle 1)
+- name: Verify the rollback after the real lockout (cycle 1)
   hosts: all
   gather_facts: false
-  vars:
-    sshb_verify_ssh_opts: >-
-      -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
-      -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
   pre_tasks:
-    # sshd never died in cycle 1 (AllowUsers refuses auth, the listener
-    # stays up), so only the pause guarantees the 180 s timer has fired.
-    # pause runs controller-side and needs no connection.
-    - name: Wait for the armed rollback timer to fire
-      ansible.builtin.pause:
-        seconds: 200
-
-    # Gathering facts needs the restored listener; wait for the banner
-    # (from the controller, no agent facts needed) first.
-    - name: Wait for the SSH banner to come back
-      ansible.builtin.wait_for:
-        host: "{{ ansible_host }}"
-        port: 22
-        search_regex: OpenSSH
-        delay: 10
-        timeout: 300
-      delegate_to: localhost
-
-    - name: Gather facts after the listener is back
-      ansible.builtin.setup:
+    - name: Wait for the rollback timer and the listener
+      ansible.builtin.include_tasks: tasks/wait_for_rollback.yml
   tasks:
-    - name: Fresh SSH login works after the rollback
-      ansible.builtin.command: >-
-        ssh {{ sshb_verify_ssh_opts }} -i {{ ansible_private_key_file }}
-        {{ ansible_user }}@{{ ansible_host }} true
-      changed_when: false
-      delegate_to: localhost
-
-    - name: Read the rollback journal
-      ansible.builtin.command: "journalctl -u sshb-rollback.service --no-pager"
-      register: sshb_rollback_log
+    # The broken apply moved LATEST last (--begin), so LATEST is its snapshot.
+    - name: Read the snapshot of the broken apply
+      ansible.builtin.command: "cat /var/backups/steadyharden/ssh/LATEST"
+      register: sshb_rb_latest1
       changed_when: false
       become: true
 
-    - name: Assert the rollback timer fired and completed
+    - name: Remember the cycle 1 snapshot
+      ansible.builtin.set_fact:
+        sshb_rb_snap1: "{{ sshb_rb_latest1.stdout | trim }}"
+
+    - name: Prove the rollback of the cycle 1 snapshot
+      ansible.builtin.include_tasks: tasks/rolled_back_proof.yml
+      vars:
+        sshb_rb_snap: "{{ sshb_rb_snap1 }}"
+
+- name: Re-running the role after a completed rollback is allowed
+  hosts: all
+  become: true
+  vars:
+    sshb_socket_activation: keep
+  tasks:
+    - name: Learn the controller address and the fail2ban exemption for it
+      ansible.builtin.include_tasks: tasks/controller_ip.yml
+
+    - name: Record the host state before the re-run
+      ansible.builtin.include_tasks: tasks/host_state.yml
+      vars:
+        sshb_rb_state_key: before_rerun
+
+    - name: Assert the timer guard sees the rolled-back state
       ansible.builtin.assert:
         that:
-          - sshb_rollback_log.stdout is search("rollback complete")
-        fail_msg: "The rollback timer did not complete: {{ sshb_rollback_log.stdout_lines }}"
+          - sshb_rb_state.before_rerun is search("status=rolled-back")
+        fail_msg: "Expected status=rolled-back before the re-run: {{ sshb_rb_state.before_rerun }}"
 
-    - name: Assert the drop-in matches the LATEST backup
-      ansible.builtin.shell: >-
-        diff /etc/ssh/sshd_config.d/00-steadyharden.conf
-        "$(cat /var/backups/steadyharden/ssh/LATEST)/sshd_config.d/00-steadyharden.conf"
-      changed_when: false
-      become: true
+    # timer_guard.yml allows 'rolled-back' (and prints a notice); a refusal
+    # here would fail this include and the scenario.
+    - name: Run the role again (the timer guard must allow it)
+      ansible.builtin.include_role:
+        name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+      vars:
+        sshb_fail2ban_ignoreip: "{{ sshb_rb_ignoreip }}"
 
-    - name: Assert the breaking AllowUsers entry is gone
-      ansible.builtin.command: "grep AllowUsers /etc/ssh/sshd_config.d/00-steadyharden.conf"
-      register: sshb_allowusers_leftover
-      changed_when: false
-      failed_when: sshb_allowusers_leftover.rc == 0
-      become: true
+    - name: Record the host state after the re-run
+      ansible.builtin.include_tasks: tasks/host_state.yml
+      vars:
+        sshb_rb_state_key: after_rerun
 
-    - name: Assert exactly one listener process owns the SSH port
-      ansible.builtin.command: "ss -ltnpH '( sport = :22 )'"
-      register: sshb_listeners_after_rollback
-      changed_when: false
-      become: true
-
-    - name: Check the listener count and owner
+    - name: Assert the re-run found the restored host already converged
       ansible.builtin.assert:
         that:
-          - sshb_listeners_after_rollback.stdout | length > 0
-          - sshb_listeners_after_rollback.stdout | regex_findall('\("([^"]+)",pid=') | unique == ["sshd"]
-        fail_msg: "Unexpected listeners on the SSH port: {{ sshb_listeners_after_rollback.stdout_lines }}"
+          - sshb_rb_state.after_rerun == sshb_rb_state.before_rerun
+        fail_msg: |-
+          The re-run after the rollback changed the host (a new snapshot or
+          a different config means the rollback did not restore the baseline).
+          before:
+          {{ sshb_rb_state.before_rerun }}
+          after:
+          {{ sshb_rb_state.after_rerun }}
+
+# ---------------------------------------------------------------------------
+# Cycle 2: interrupted run with a real transaction
+# ---------------------------------------------------------------------------
 
 - name: Simulate an interrupted run with a dead listener (cycle 2)
   hosts: all
   become: true
+  vars:
+    sshb_socket_activation: keep
   tasks:
+    - name: Learn the controller address and the fail2ban exemption for it
+      ansible.builtin.include_tasks: tasks/controller_ip.yml
+
+    # The script's real interface, so the COMPLETE/ACTIVE markers and the
+    # timer exist exactly as in a role run (no hand-armed systemd-run).
+    - name: Begin a real rollback transaction (snapshot, then arm)
+      ansible.builtin.command: /usr/local/sbin/sshb-rollback --begin --seconds 180
+      register: sshb_rb_begin2
+      changed_when: true
+
+    - name: Remember the cycle 2 snapshot
+      ansible.builtin.set_fact:
+        sshb_rb_snap2: "{{ sshb_rb_begin2.stdout_lines | select('match', '^SNAPSHOT=') | first | regex_replace('^SNAPSHOT=', '') }}"
+
+    - name: Read the transaction pointers and state
+      ansible.builtin.shell: |
+        set -o pipefail
+        root=/var/backups/steadyharden/ssh
+        echo "active=$(tr -d '[:space:]' < "$root/ACTIVE")"
+        echo "latest=$(tr -d '[:space:]' < "$root/LATEST")"
+        echo "complete=$(test -e "{{ sshb_rb_snap2 }}/COMPLETE" && echo yes || echo no)"
+        echo "status=$(/usr/local/sbin/sshb-rollback --status)"
+      args:
+        executable: /bin/bash
+      register: sshb_rb_begin2_state
+      changed_when: false
+
+    - name: Assert the transaction is pending with ACTIVE, LATEST and COMPLETE in place
+      ansible.builtin.assert:
+        that:
+          - sshb_rb_begin2_state.stdout is search("active=" ~ sshb_rb_snap2)
+          - sshb_rb_begin2_state.stdout is search("latest=" ~ sshb_rb_snap2)
+          - sshb_rb_begin2_state.stdout is search("complete=yes")
+          - sshb_rb_begin2_state.stdout is search("status=pending")
+        fail_msg: "The --begin transaction is not in the expected state: {{ sshb_rb_begin2_state.stdout }}"
+
+    # While the transaction is pending, the role's timer guard must refuse.
+    - name: Expect the refusal while the transaction is pending
+      ansible.builtin.set_fact:
+        sshb_rb_pending_refused: false
+
+    - name: Record the host state before the refused run
+      ansible.builtin.include_tasks: tasks/host_state.yml
+      vars:
+        sshb_rb_state_key: before_pending_refusal
+
+    - name: Run the role while the transaction is pending
+      block:
+        - name: Apply the role while the rollback transaction is pending
+          ansible.builtin.include_role:
+            name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+          vars:
+            sshb_fail2ban_ignoreip: "{{ sshb_rb_ignoreip }}"
+      rescue:
+        - name: Assert the refusal came from the timer guard
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name is search("earlier rollback transaction is unfinished")
+              - ansible_failed_result.msg is search("state:\s+pending")
+            fail_msg: >-
+              The run failed, but not in the timer guard. Failed task:
+              {{ ansible_failed_task.name }}; result: {{ ansible_failed_result | to_json }}
+            success_msg: "Refused by the timer guard while the transaction is pending."
+
+        - name: Remember that the role refused
+          ansible.builtin.set_fact:
+            sshb_rb_pending_refused: true
+
+    - name: Assert the role refused to run over a pending transaction
+      ansible.builtin.assert:
+        that:
+          - sshb_rb_pending_refused | bool
+        fail_msg: "The role ran while a rollback transaction was pending; the timer guard did not refuse."
+
+    - name: Record the host state after the refused run
+      ansible.builtin.include_tasks: tasks/host_state.yml
+      vars:
+        sshb_rb_state_key: after_pending_refusal
+
+    - name: Assert the refused run left the pending transaction alone
+      ansible.builtin.assert:
+        that:
+          - sshb_rb_state.after_pending_refusal == sshb_rb_state.before_pending_refusal
+          - sshb_rb_state.after_pending_refusal is search("status=pending")
+          - sshb_rb_state.after_pending_refusal is search("timer=active")
+        fail_msg: |-
+          The refused run touched the pending transaction.
+          before:
+          {{ sshb_rb_state.before_pending_refusal }}
+          after:
+          {{ sshb_rb_state.after_pending_refusal }}
+
     - name: Write a drop-in whose ListenAddress cannot bind
       # 203.0.113.1 is a documentation address (TEST-NET-3); sshd cannot
       # bind it here, so the restart leaves no listener at all.
@@ -101,18 +202,14 @@
         mode: "0644"
         validate: "sshd -t -f %s"
 
-    - name: Clear stale failed rollback units before arming
-      ansible.builtin.command: "systemctl reset-failed sshb-rollback.service sshb-rollback.timer"
+    - name: Read back the injected ListenAddress
+      ansible.builtin.command: "grep -H ListenAddress /etc/ssh/sshd_config.d/00-steadyharden.conf"
+      register: sshb_rb_listen_value
       changed_when: false
-      failed_when: false
 
-    - name: Arm the rollback timer the way the role does
-      ansible.builtin.command: >-
-        systemd-run --unit=sshb-rollback
-        --description="SteadyHarden ssh baseline rollback"
-        --on-active=180
-        /usr/local/sbin/sshb-rollback
-      changed_when: true
+    - name: Log the injected ListenAddress for the evidence
+      ansible.builtin.debug:
+        msg: "Injected ListenAddress 203.0.113.1 into the cycle 2 drop-in: {{ sshb_rb_listen_value.stdout }}"
 
     - name: Restart ssh into the broken configuration
       # The bind fails, ssh.service ends up failed, and port 22 closes; the
@@ -142,14 +239,438 @@
 - name: Verify the interrupted run restored itself (cycle 2)
   hosts: all
   gather_facts: false
-  vars:
-    sshb_verify_ssh_opts: >-
-      -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
-      -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
   pre_tasks:
-    # The interrupted run left port 22 dead; the pause (controller-side)
-    # covers the 180 s timer, then the banner wait proves the listener is
-    # back before facts are gathered.
+    - name: Wait for the rollback timer and the listener
+      ansible.builtin.include_tasks: tasks/wait_for_rollback.yml
+  tasks:
+    - name: Prove the rollback of the cycle 2 snapshot
+      ansible.builtin.include_tasks: tasks/rolled_back_proof.yml
+      vars:
+        sshb_rb_snap: "{{ sshb_rb_snap2 }}"
+
+# ---------------------------------------------------------------------------
+# Case A: fail2ban ban recovery
+# ---------------------------------------------------------------------------
+# Mechanism: the role is run with an ignore list that does NOT cover the
+# controller, a unique bantime (777) and maxretry 1, so the jail it writes is
+# recognisable. The play sets the test-only role variable
+# sshb_test_pre_proof_command to a helper (sshb-test-ban). The role runs it
+# synchronously while the rollback timer is armed, after fail2ban and sshd were
+# changed and BEFORE 'Wait for a brand-new SSH login to work' (tasks/apply.yml).
+# The helper refuses unless the new jail (bantime 777) is loaded and
+# 'sshb-rollback --status' is pending, then runs
+# 'fail2ban-client set sshd banip <controller>' and logs it to the journal. The
+# ban therefore lands before the proof, so the proof fails and the timer fires;
+# the rollback then restores the old jail, runs 'unban --all' and restarts
+# fail2ban. There is no poller and no race. The ban itself expires after 777 s
+# even if everything else failed, so the VM cannot stay locked out. On hosts
+# where the ban also drops the established connection the later role tasks
+# report UNREACHABLE; the play ignores that (ignore_unreachable) because the
+# fresh-login proof is the failure under test.
+
+- name: Ban the controller inside the armed window (case A)
+  hosts: all
+  become: true
+  # Later tasks of the role may lose the connection once the ban lands.
+  ignore_unreachable: true
+  vars:
+    sshb_socket_activation: keep
+  tasks:
+    - name: Learn the controller address and the fail2ban exemption for it
+      ansible.builtin.include_tasks: tasks/controller_ip.yml
+
+    - name: Install the test-only ban helper
+      ansible.builtin.copy:
+        content: |
+          #!/bin/bash
+          # Test-only helper of the proxmox-rollback scenario (case A), run by
+          # the role (sshb_test_pre_proof_command) before its fresh-login proof.
+          # Bans address $1, but only with the role's new jail (bantime 777)
+          # loaded and a rollback transaction pending. Logs to the journal.
+          set -u
+          ip="$1"
+          bantime="$(fail2ban-client get sshd bantime 2>/dev/null)"
+          state="$(/usr/local/sbin/sshb-rollback --status)"
+          if [[ "${bantime}" != "777" || "${state}" != "pending" ]]; then
+            echo "sshb-test-ban: refused: bantime=${bantime} status=${state}" | systemd-cat -t sshb-test-ban -p err
+            echo "sshb-test-ban: refused: bantime=${bantime} status=${state}" >&2
+            exit 1
+          fi
+          fail2ban-client set sshd banip "${ip}"
+          echo "sshb-test-ban: banned ${ip} inside the armed window" | systemd-cat -t sshb-test-ban
+          # The ban must be an nftables entry too (set name depends on the
+          # action, so grep the whole ruleset). The ban is gone after the
+          # rollback, so the evidence is logged here for the verify step.
+          sleep 1
+          if nft list ruleset 2>/dev/null | grep -qF "${ip}"; then
+            echo "sshb-test-ban: nft ruleset contains ${ip}" | systemd-cat -t sshb-test-ban
+          else
+            echo "sshb-test-ban: nft ruleset does NOT contain ${ip}" | systemd-cat -t sshb-test-ban -p err
+          fi
+        dest: /usr/local/sbin/sshb-test-ban
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Expect the fresh-login proof to fail
+      ansible.builtin.set_fact:
+        sshb_rb_ban_failed: false
+
+    - name: Apply a jail that does not exempt the controller
+      block:
+        - name: Apply the role with a jail that has a unique bantime and no controller exemption
+          ansible.builtin.include_role:
+            name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+          vars:
+            # Deliberately NOT sshb_rb_ignoreip: the controller is not
+            # exempt here. Loopback stays, as the role's docs require.
+            sshb_fail2ban_ignoreip: ["127.0.0.1/8", "::1"]
+            sshb_fail2ban_bantime: "777"
+            sshb_fail2ban_findtime: "10m"
+            sshb_fail2ban_maxretry: 1
+            sshb_test_pre_proof_command: "/usr/local/sbin/sshb-test-ban {{ sshb_rb_controller_ip }}"
+      rescue:
+        - name: Assert the failure came from the fresh-login proof
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name is search("brand-new SSH login")
+            fail_msg: >-
+              The apply failed, but not in the fresh-login proof. Failed task:
+              {{ ansible_failed_task.name }}; result: {{ ansible_failed_result | to_json }}
+            success_msg: "Expected failure: the controller was banned, so the fresh-login proof failed."
+
+        - name: Remember that the proof failed
+          ansible.builtin.set_fact:
+            sshb_rb_ban_failed: true
+
+    - name: Assert the apply failed instead of committing
+      ansible.builtin.assert:
+        that:
+          - sshb_rb_ban_failed | bool
+        fail_msg: >-
+          The apply did not fail its fresh-login proof: the ban did not land
+          before the proof (or the jail was never loaded). Check
+          'journalctl -t sshb-test-ban' on the host and run the case again.
+
+- name: Verify the ban recovery (case A)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Wait for the rollback timer and the listener
+      ansible.builtin.include_tasks: tasks/wait_for_rollback.yml
+  tasks:
+    - name: Learn the controller address
+      ansible.builtin.include_tasks: tasks/controller_ip.yml
+
+    - name: Read the snapshot of the banned apply
+      ansible.builtin.command: "cat /var/backups/steadyharden/ssh/LATEST"
+      register: sshb_rb_latest_a
+      changed_when: false
+      become: true
+
+    - name: Remember the case A snapshot
+      ansible.builtin.set_fact:
+        sshb_rb_snap_a: "{{ sshb_rb_latest_a.stdout | trim }}"
+
+    - name: Prove the rollback of the case A snapshot
+      ansible.builtin.include_tasks: tasks/rolled_back_proof.yml
+      vars:
+        sshb_rb_snap: "{{ sshb_rb_snap_a }}"
+
+    - name: Read the ban helper journal
+      ansible.builtin.command: "journalctl -t sshb-test-ban --no-pager"
+      register: sshb_rb_ban_log
+      changed_when: false
+      become: true
+
+    - name: Assert the controller really was banned inside the armed window
+      ansible.builtin.assert:
+        that:
+          - ("banned " ~ sshb_rb_controller_ip ~ " inside the armed window") in sshb_rb_ban_log.stdout
+        fail_msg: "The ban helper never banned the controller: {{ sshb_rb_ban_log.stdout_lines[-10:] }}"
+
+    - name: Assert the ban left nftables.service not enabled
+      ansible.builtin.include_tasks: tasks/nftables_not_enabled.yml
+
+    - name: Assert the ban reached an nftables rule or set
+      ansible.builtin.assert:
+        that:
+          - ("nft ruleset contains " ~ sshb_rb_controller_ip) in sshb_rb_ban_log.stdout
+        fail_msg: "The ban never showed up in 'nft list ruleset': {{ sshb_rb_ban_log.stdout_lines[-10:] }}"
+
+    - name: Assert the rollback restored the fail2ban state
+      ansible.builtin.assert:
+        that:
+          - ('restoring the fail2ban state from ' ~ sshb_rb_snap_a) in sshb_rollback_log.stdout
+        fail_msg: "The rollback did not restore fail2ban: {{ sshb_rollback_log.stdout_lines[-30:] }}"
+
+    - name: Check that the fail2ban sshd jail is back and the controller is not banned
+      ansible.builtin.command: fail2ban-client status sshd
+      register: sshb_rb_f2b_status
+      changed_when: false
+      become: true
+      retries: 10
+      delay: 2
+      until: sshb_rb_f2b_status.rc == 0
+
+    - name: Read the restored jail settings
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "bantime=$(fail2ban-client get sshd bantime)"
+        echo "ignoreip=$(fail2ban-client get sshd ignoreip | tr '\n' ' ')"
+      args:
+        executable: /bin/bash
+      register: sshb_rb_f2b_settings
+      changed_when: false
+      become: true
+
+    - name: Assert fail2ban is back on the previous jail with nobody banned
+      ansible.builtin.assert:
+        that:
+          - sshb_rb_controller_ip not in sshb_rb_f2b_status.stdout
+          - sshb_rb_f2b_status.stdout is search("Currently banned:\s+0")
+          - sshb_rb_f2b_settings.stdout is not search("bantime=777")
+          - sshb_rb_controller_ip in sshb_rb_f2b_settings.stdout
+        fail_msg: |-
+          fail2ban is not back on the previous jail:
+          {{ sshb_rb_f2b_status.stdout }}
+          {{ sshb_rb_f2b_settings.stdout }}
+
+    - name: Assert the jail file matches the snapshot record
+      ansible.builtin.command: >-
+        diff /etc/fail2ban/jail.d/steadyharden.local
+        {{ sshb_rb_snap_a }}/fail2ban/steadyharden.local
+      changed_when: false
+      become: true
+
+    - name: Check the fail2ban service is in its previous state (active and enabled)
+      ansible.builtin.command: "systemctl is-active fail2ban.service"  # noqa: command-instead-of-module
+      register: sshb_rb_f2b_active
+      changed_when: false
+      become: true
+
+    - name: Check the fail2ban service is still enabled
+      ansible.builtin.command: "systemctl is-enabled fail2ban.service"  # noqa: command-instead-of-module
+      register: sshb_rb_f2b_enabled
+      changed_when: false
+      become: true
+
+    - name: Assert the fail2ban service state
+      ansible.builtin.assert:
+        that:
+          - sshb_rb_f2b_active.stdout | trim == "active"
+          - sshb_rb_f2b_enabled.stdout | trim == "enabled"
+
+    - name: Remove the test-only ban helper
+      ansible.builtin.file:
+        path: /usr/local/sbin/sshb-test-ban
+        state: absent
+      become: true
+
+# ---------------------------------------------------------------------------
+# Case B: failure in the middle of the ssh.socket switch (Ubuntu only)
+# ---------------------------------------------------------------------------
+# Mechanism: the test first puts the host back on ssh.socket activation (the
+# stock Ubuntu 24.04+ layout, which the baseline converge had switched away
+# from), then installs a systemd drop-in on ssh.service whose ExecStartPre
+# (a test script) fails while ssh.socket is DISABLED. That is exactly the
+# role's start path: socket.yml stops and disables ssh.socket, then starts
+# ssh.service standalone, and the start fails, leaving no SSH listener, with
+# the timer armed. The rollback's revert path enables ssh.socket BEFORE any
+# service start, so the injection never fires there (and not in its
+# service fallback either: the socket is enabled by then). Three safety
+# nets keep the VM reachable: the injection only fails while the socket is
+# disabled; it expires 170 s after it was written; and an independent
+# transient timer (sshb-test-heal, 330 s) removes it and starts ssh.service
+# if nothing listens. Other platforms skip the case with a message.
+
+- name: Break the ssh.socket switch midway (case B)
+  hosts: all
+  become: true
+  vars:
+    sshb_socket_activation: disable
+  tasks:
+    - name: Learn the controller address and the fail2ban exemption for it
+      ansible.builtin.include_tasks: tasks/controller_ip.yml
+
+    - name: Check whether ssh.socket exists
+      ansible.builtin.command: "systemctl cat ssh.socket"  # noqa: command-instead-of-module
+      register: sshb_rb_socket_unit
+      changed_when: false
+      failed_when: false
+
+    - name: Decide whether case B applies
+      ansible.builtin.set_fact:
+        sshb_rb_case_b: >-
+          {{ ansible_facts['distribution'] == 'Ubuntu'
+             and ansible_facts['distribution_version'] is version('24.04', '>=')
+             and sshb_rb_socket_unit.rc == 0 }}
+
+    - name: Say that case B is skipped on this host
+      ansible.builtin.debug:
+        msg: >-
+          Case B skipped on {{ inventory_hostname }}: it needs Ubuntu 24.04+
+          with an ssh.socket unit (this host is {{ ansible_facts['distribution'] }}
+          {{ ansible_facts['distribution_version'] }}).
+      when: not sshb_rb_case_b | bool
+
+    - name: Break the socket switch on this host
+      when: sshb_rb_case_b | bool
+      block:
+        # Back to the stock layout: ssh.socket enabled and listening, the
+        # service enabled only by socket activation. Mirrors the rollback's
+        # own revert; the live connection survives (KillMode=process).
+        - name: Stop the standalone ssh service
+          ansible.builtin.systemd_service:
+            name: ssh.service
+            state: stopped
+            enabled: false
+
+        - name: Enable and start ssh.socket again
+          ansible.builtin.systemd_service:
+            name: ssh.socket
+            state: started
+            enabled: true
+
+        - name: Prove a fresh login works over socket activation before injecting anything
+          ansible.builtin.command: >-
+            ssh -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
+            -i {{ ansible_private_key_file }} {{ ansible_user }}@{{ ansible_host }} true
+          changed_when: false
+          delegate_to: localhost
+          become: false
+
+        - name: Check that ssh.socket is enabled and active (the role will switch it)
+          ansible.builtin.command: "systemctl is-enabled ssh.socket"  # noqa: command-instead-of-module
+          register: sshb_rb_socket_enabled
+          changed_when: false
+
+        - name: Assert the clean starting state
+          ansible.builtin.assert:
+            that:
+              - sshb_rb_socket_enabled.stdout | trim == "enabled"
+
+        - name: Read the clock for the injection deadline
+          ansible.builtin.command: "date +%s"
+          register: sshb_rb_now
+          changed_when: false
+
+        - name: Install the one-purpose failure injection script
+          ansible.builtin.copy:
+            content: |
+              #!/bin/sh
+              # Test-only (proxmox-rollback scenario, case B). Fails the
+              # standalone ssh.service start the role makes after it disabled
+              # ssh.socket. Passes (does nothing) when ssh.socket is enabled
+              # (socket activation, rollback revert and its service fallback)
+              # and after the deadline in /run/sshb-test-fail-until.
+              until="$(cat /run/sshb-test-fail-until 2>/dev/null || echo 0)"
+              [ "$(date +%s)" -lt "${until}" ] || exit 0
+              systemctl is-enabled --quiet ssh.socket && exit 0
+              echo "sshb-test: injected failure of the standalone ssh.service start" >&2
+              exit 1
+            dest: /usr/local/sbin/sshb-test-fail-start
+            owner: root
+            group: root
+            mode: "0700"
+
+        - name: Install the self-heal script
+          ansible.builtin.copy:
+            content: |
+              #!/bin/sh
+              # Test-only safety net (case B): remove the injection and make
+              # sure something listens on the SSH port.
+              rm -f /etc/systemd/system/ssh.service.d/zz-sshb-test-fail.conf \
+                    /run/sshb-test-fail-until /usr/local/sbin/sshb-test-fail-start
+              rmdir /etc/systemd/system/ssh.service.d 2>/dev/null
+              systemctl daemon-reload
+              if [ -z "$(ss -ltnH '( sport = :22 )')" ]; then
+                systemctl reset-failed ssh.service
+                systemctl start ssh.service
+              fi
+            dest: /usr/local/sbin/sshb-test-heal
+            owner: root
+            group: root
+            mode: "0700"
+
+        - name: Arm the self-heal timer (330 s, after the rollback and the verify window)
+          ansible.builtin.command: >-
+            systemd-run --unit=sshb-test-heal --description="Scenario: remove the case B injection"
+            --on-active=330 /usr/local/sbin/sshb-test-heal
+          changed_when: true
+
+        - name: Write the injection deadline (170 s from now)
+          ansible.builtin.copy:
+            content: "{{ (sshb_rb_now.stdout | int) + 170 }}\n"
+            dest: /run/sshb-test-fail-until
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Create the ssh.service drop-in directory if it does not exist
+          ansible.builtin.file:
+            path: /etc/systemd/system/ssh.service.d
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: Install the ssh.service drop-in that calls the injection script
+          ansible.builtin.copy:
+            content: |
+              # Written by the proxmox-rollback scenario (case B). Test only.
+              [Service]
+              ExecStartPre=/usr/local/sbin/sshb-test-fail-start
+            dest: /etc/systemd/system/ssh.service.d/zz-sshb-test-fail.conf
+            owner: root
+            group: root
+            mode: "0644"
+          register: sshb_rb_inject_dropin
+
+        - name: Reload systemd so the injection is known
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+
+        - name: Expect the socket switch to fail
+          ansible.builtin.set_fact:
+            sshb_rb_switch_failed: false
+
+        - name: Apply the role with the socket switch about to fail
+          block:
+            - name: Apply the role with sshb_socket_activation disable
+              ansible.builtin.include_role:
+                name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+              vars:
+                sshb_fail2ban_ignoreip: "{{ sshb_rb_ignoreip }}"
+          rescue:
+            - name: Assert the failure came from the standalone ssh service start
+              ansible.builtin.assert:
+                that:
+                  - ansible_failed_task.name is search("ssh service did not start")
+                  - ansible_failed_result.msg is search("did not start after switching away from socket activation")
+                fail_msg: >-
+                  The apply failed, but not at the standalone ssh service start.
+                  Failed task: {{ ansible_failed_task.name }}; result:
+                  {{ ansible_failed_result | to_json }}
+                success_msg: "Expected failure: the standalone ssh.service start failed midway through the socket switch."
+
+            - name: Remember that the switch failed
+              ansible.builtin.set_fact:
+                sshb_rb_switch_failed: true
+
+        - name: Assert the socket switch failed instead of succeeding
+          ansible.builtin.assert:
+            that:
+              - sshb_rb_switch_failed | bool
+            fail_msg: "The socket switch did not fail; the injection did not take effect."
+
+- name: Verify the socket switch recovery (case B)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    # pause runs once for all hosts; the banner wait and setup are only for
+    # hosts that ran case B (the others never lost their listener).
     - name: Wait for the armed rollback timer to fire
       ansible.builtin.pause:
         seconds: 200
@@ -162,45 +683,100 @@
         delay: 10
         timeout: 300
       delegate_to: localhost
+      when: sshb_rb_case_b | bool
 
     - name: Gather facts after the listener is back
       ansible.builtin.setup:
+      when: sshb_rb_case_b | bool
   tasks:
-    - name: Fresh SSH login works after the interrupted run restored itself
-      ansible.builtin.command: >-
-        ssh {{ sshb_verify_ssh_opts }} -i {{ ansible_private_key_file }}
-        {{ ansible_user }}@{{ ansible_host }} true
-      changed_when: false
-      delegate_to: localhost
+    - name: Say that case B verification is skipped on this host
+      ansible.builtin.debug:
+        msg: "Case B skipped on {{ inventory_hostname }}: not an Ubuntu 24.04+ ssh.socket host."
+      when: not sshb_rb_case_b | bool
 
-    - name: Read the rollback journal after the interrupted run
-      ansible.builtin.command: "journalctl -u sshb-rollback.service --no-pager"
-      register: sshb_rollback_log_cycle2
-      changed_when: false
-      become: true
+    - name: Verify and clean up case B
+      when: sshb_rb_case_b | bool
+      block:
+        - name: Read the snapshot of the failed socket switch
+          ansible.builtin.command: "cat /var/backups/steadyharden/ssh/LATEST"
+          register: sshb_rb_latest_b
+          changed_when: false
+          become: true
 
-    - name: Assert the timer fired again and completed
-      ansible.builtin.assert:
-        that:
-          - sshb_rollback_log_cycle2.stdout | regex_findall("rollback complete") | length >= 2
-        fail_msg: "Expected two completed rollbacks, got: {{ sshb_rollback_log_cycle2.stdout_lines }}"
+        - name: Remember the case B snapshot
+          ansible.builtin.set_fact:
+            sshb_rb_snap_b: "{{ sshb_rb_latest_b.stdout | trim }}"
 
-    - name: Assert the drop-in matches the LATEST backup again
-      ansible.builtin.shell: >-
-        diff /etc/ssh/sshd_config.d/00-steadyharden.conf
-        "$(cat /var/backups/steadyharden/ssh/LATEST)/sshd_config.d/00-steadyharden.conf"
-      changed_when: false
-      become: true
+        # Socket activation owns the port again, so systemd (and the
+        # socket-started sshd) may own the listener.
+        - name: Prove the rollback of the case B snapshot
+          ansible.builtin.include_tasks: tasks/rolled_back_proof.yml
+          vars:
+            sshb_rb_snap: "{{ sshb_rb_snap_b }}"
+            sshb_rb_listener_allowed: [sshd, systemd]
 
-    - name: Assert exactly one listener process owns the SSH port again
-      ansible.builtin.command: "ss -ltnpH '( sport = :22 )'"
-      register: sshb_listeners_cycle2
-      changed_when: false
-      become: true
+        - name: Check that the socket-switch marker was part of the snapshot
+          ansible.builtin.stat:
+            path: "{{ sshb_rb_snap_b }}/socket-switched"
+          register: sshb_rb_marker_b
+          become: true
 
-    - name: Check the listener count and owner again
-      ansible.builtin.assert:
-        that:
-          - sshb_listeners_cycle2.stdout | length > 0
-          - sshb_listeners_cycle2.stdout | regex_findall('\("([^"]+)",pid=') | unique == ["sshd"]
-        fail_msg: "Unexpected listeners on the SSH port: {{ sshb_listeners_cycle2.stdout_lines }}"
+        - name: Read the ssh.socket state
+          ansible.builtin.shell: |
+            set -o pipefail
+            echo "socket_active=$(systemctl is-active ssh.socket)"
+            echo "socket_enabled=$(systemctl is-enabled ssh.socket)"
+            echo "service_enabled=$(systemctl is-enabled ssh.service || true)"
+          args:
+            executable: /bin/bash
+          register: sshb_rb_socket_state
+          changed_when: false
+          become: true
+
+        - name: Assert the socket switch was reverted
+          ansible.builtin.assert:
+            that:
+              - sshb_rb_marker_b.stat.exists
+              - sshb_rb_socket_state.stdout is search("socket_active=active")
+              - sshb_rb_socket_state.stdout is search("socket_enabled=enabled")
+              - sshb_rb_socket_state.stdout is not search("service_enabled=enabled")
+              - ('reverting the switch') in sshb_rollback_log.stdout
+            fail_msg: |-
+              ssh.socket activation was not restored:
+              {{ sshb_rb_socket_state.stdout }}
+      always:
+        - name: Stop the self-heal timer
+          ansible.builtin.command: "systemctl stop sshb-test-heal.timer"  # noqa: command-instead-of-module
+          changed_when: false
+          failed_when: false
+          become: true
+
+        - name: Remove the case B injection and test scripts
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /etc/systemd/system/ssh.service.d/zz-sshb-test-fail.conf
+            - /run/sshb-test-fail-until
+            - /usr/local/sbin/sshb-test-fail-start
+            - /usr/local/sbin/sshb-test-heal
+          become: true
+
+        - name: Remove the drop-in directory if the injection was all it held
+          ansible.builtin.command: "rmdir /etc/systemd/system/ssh.service.d"
+          changed_when: false
+          failed_when: false
+          become: true
+
+        - name: Reload systemd after removing the injection
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+          become: true
+
+        - name: Prove a fresh login still works after the cleanup
+          ansible.builtin.command: >-
+            ssh -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
+            -i {{ ansible_private_key_file }} {{ ansible_user }}@{{ ansible_host }} true
+          changed_when: false
+          delegate_to: localhost

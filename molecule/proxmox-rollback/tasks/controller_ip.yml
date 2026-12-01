@@ -1,0 +1,25 @@
+---
+# Test helper for the proxmox-rollback scenario, included by converge.yml and
+# verify.yml. Learns the controller's address the way the host sees this SSH
+# connection (sshd sets SSH_CONNECTION for every session) and records the
+# fail2ban exemption every role include of this scenario passes as
+# sshb_fail2ban_ignoreip. Without it the scenario's deliberate failed logins
+# would get the controller banned. Nothing lab-specific is committed: the
+# address is computed at runtime.
+
+- name: Read the SSH connection as the host sees it
+  ansible.builtin.command: printenv SSH_CONNECTION
+  register: sshb_rb_ssh_connection
+  changed_when: false
+  become: false
+
+- name: Check that the connection has the expected four fields
+  ansible.builtin.assert:
+    that:
+      - sshb_rb_ssh_connection.stdout.split() | length == 4
+    fail_msg: "Unexpected SSH_CONNECTION: {{ sshb_rb_ssh_connection.stdout }}"
+
+- name: Remember the controller address and the fail2ban exemption for it
+  ansible.builtin.set_fact:
+    sshb_rb_controller_ip: "{{ sshb_rb_ssh_connection.stdout.split()[0] }}"
+    sshb_rb_ignoreip: "{{ ['127.0.0.1/8', '::1', sshb_rb_ssh_connection.stdout.split()[0]] }}"
