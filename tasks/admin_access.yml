@@ -31,13 +31,22 @@
   failed_when: false
   check_mode: false
   become: false
+  no_log: true  # the controller address stays out of results and -v output
 
 - name: Work out the source addresses to check
+  no_log: true
   ansible.builtin.set_fact:
     sshb_login_sources: >-
       {{ ([{'addr': sshb_login_conn.stdout.split()[0], 'laddr': sshb_login_conn.stdout.split()[2], 'known': true}]
           if sshb_login_conn.stdout | default('') | trim | length > 0 and sshb_login_conn.stdout.split() | length == 4
           else [{'addr': '127.0.0.1', 'laddr': '127.0.0.1', 'known': false}]) }}
+
+- name: Remember the controller address for the rollback record
+  # Passed to sshb-rollback --apply (environment, not the command line) so
+  # a fail2ban rollback can always unban the controller. Kept out of output.
+  ansible.builtin.set_fact:
+    sshb_controller_ips: "{{ sshb_login_sources | selectattr('known') | map(attribute='addr') | list | join(' ') }}"
+  no_log: true
 
 - name: Look up the groups of each admin user
   ansible.builtin.command:
@@ -64,7 +73,7 @@
   no_log: true  # the effective config stays out of results and -v output
   loop: "{{ sshb_admin_users | product(sshb_login_sources) | list }}"
   loop_control:
-    label: "{{ item.0 }} from {{ item.1.addr }}"
+    label: "{{ item.0 }}"
 
 - name: Start the list of admin access verdicts
   ansible.builtin.set_fact:
@@ -75,11 +84,11 @@
   # -v output; only the sanitized verdict is kept.
   ansible.builtin.set_fact:
     sshb_login_verdicts: >-
-      {{ sshb_login_verdicts + [{'user': item.item.0, 'addr': item.item.1.addr, 'verdict': sshb_login_verdict | trim}] }}
+      {{ sshb_login_verdicts + [{'user': item.item.0, 'verdict': sshb_login_verdict | trim}] }}
   no_log: true
   loop: "{{ sshb_login_effective.results }}"
   loop_control:
-    label: "{{ item.item.0 }} from {{ item.item.1.addr }}"
+    label: "{{ item.item.0 }}"
   vars:
     sshb_login_user: "{{ item.item.0 }}"
     sshb_login_cfg: "{{ item.stdout }}"
@@ -144,17 +153,17 @@
       {%- endif -%}
 
 - name: Assert the staged configuration does not lock out any admin user
-  # Only the user, the source address and the short verdict are looped over, so
-  # neither the result nor a failure shows the raw sshd -T text.
+  # Only the user and the short verdict are looped over: neither the result, a
+  # label nor a failure shows the raw sshd -T text or the controller address.
   ansible.builtin.assert:
     that:
       - item.verdict == 'ok'
     fail_msg: >-
-      The new configuration would lock out admin user {{ item.user }}
-      from {{ item.addr }} ({{ item.verdict }}). The SSH change was not made: no
+      The new configuration would lock out admin user {{ item.user }} from the
+      controller's address ({{ item.verdict }}). The SSH change was not made: no
       snapshot, no timer, no live SSH file written. Fix sshb_allow_groups,
       sshb_extra_options or the other sshd drop-ins first.
-    success_msg: "The staged configuration lets {{ item.user }} in from {{ item.addr }}."
+    success_msg: "The staged configuration lets {{ item.user }} in."
   loop: "{{ sshb_login_verdicts }}"
   loop_control:
-    label: "{{ item.user }} from {{ item.addr }}"
+    label: "{{ item.user }}"

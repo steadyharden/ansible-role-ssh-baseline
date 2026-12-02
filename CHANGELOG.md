@@ -19,6 +19,16 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 
 ### Safety
 
+- fail2ban rollback no longer unbans older bans of a jail whose ban list could
+  not be read at snapshot time (marked `@incomplete` in `bans-before`), and
+  leaves all bans alone if the whole status failed. The controller address
+  (passed by the role in `SSHB_CONTROLLER_IPS`, recorded as
+  `fail2ban/controller-ips`, mode 0600) is still unbanned in every jail.
+- The controller address no longer appears in loop labels, results or the
+  failure message of the admin-access check.
+- Harness: proxmox-rollback case A checks only the seeded address
+  (still banned) and the controller (not banned), not the number of bans.
+
 - fail2ban recovery no longer clears every ban. The snapshot records the
   existing bans as `jail ip` lines (`fail2ban/bans-before`, mode 0600); rollback
   unbans only addresses banned since, so a controller banned during the run is

@@ -30,6 +30,9 @@
     --stage {{ sshb_stage_dir }}
     {{ '--socket' if sshb_plan_socket | bool else '' }}
     {{ '--fail2ban' if sshb_fail2ban_enabled | bool else '' }}
+  environment:
+    # Not in the command line: lets a fail2ban rollback unban the controller.
+    SSHB_CONTROLLER_IPS: "{{ sshb_controller_ips | default('') }}"
   register: sshb_apply
   changed_when: true
 

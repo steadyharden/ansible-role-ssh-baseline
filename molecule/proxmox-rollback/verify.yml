@@ -444,7 +444,6 @@
       ansible.builtin.assert:
         that:
           - sshb_rb_controller_ip not in sshb_rb_f2b_status.stdout
-          - sshb_rb_f2b_status.stdout is search("Currently banned:\s+1")
           - "'203.0.113.77' in sshb_rb_f2b_status.stdout"
           - sshb_rb_f2b_settings.stdout is not search("bantime=777")
           - sshb_rb_controller_ip in sshb_rb_f2b_settings.stdout

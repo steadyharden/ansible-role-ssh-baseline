@@ -248,26 +248,64 @@ mode_status() {
 }
 
 # Print every active ban as a 'jail ip' line. Fails when fail2ban does not answer.
+# A jail whose own query fails prints '@incomplete <jail>' instead: its list is
+# partial, so rollback must not judge its bans.
 fail2ban_bans() {
   local out jails jail ip
   fail2ban-client ping >/dev/null 2>&1 || return 1
   out="$(fail2ban-client status 2>/dev/null)" || return 1
   jails="$(printf '%s\n' "${out}" | sed -n 's/^.*Jail list:[[:space:]]*//p' | tr ',' ' ')"
   for jail in ${jails}; do
-    out="$(fail2ban-client status "${jail}" 2>/dev/null)" || continue
+    out="$(fail2ban-client status "${jail}" 2>/dev/null)" || { printf '@incomplete %s\n' "${jail}"; continue; }
     for ip in $(printf '%s\n' "${out}" | sed -n 's/^.*Banned IP list:[[:space:]]*//p'); do
       printf '%s %s\n' "${jail}" "${ip}"
     done
   done
 }
 
-# Unban what is banned now but was not in ${1} (the pre-run list). A missing list
-# means nothing was recorded: nothing is unbanned. A vanished jail is skipped.
+# The controller's source address(es), for the snapshot's controller-ips file.
+# The role passes SSHB_CONTROLLER_IPS (read from SSH_CONNECTION before sudo drops
+# it); run by hand over SSH, SSH_CONNECTION itself is used. Only address
+# characters are kept. Prints nothing when unknown.
+controller_ips() {
+  local v="${SSHB_CONTROLLER_IPS:-}" t
+  if [[ -z "${v}" && -n "${SSH_CONNECTION:-}" ]]; then v="${SSH_CONNECTION%% *}"; fi
+  for t in ${v}; do
+    [[ "${t}" =~ ^[0-9A-Fa-f:.]+$ ]] && printf '%s\n' "${t}"
+  done
+  return 0
+}
+
+# Unban what is banned now but was not in the pre-run record under ${1}. The
+# controller's own address(es) (${1}/controller-ips) are ALWAYS unbanned in every
+# jail when currently banned, even when the record is missing or a jail is
+# incomplete: that keeps the next login possible. Other bans are touched only
+# for jails with a complete record; a missing record or an incomplete jail
+# leaves them alone. A vanished jail is skipped.
 unban_new_bans() {
-  local before="$1" jail ip
-  [[ -f "${before}" ]] || { log "no ban record; leaving all bans alone"; return 0; }
+  local dir="$1" before="$1/bans-before" cfile="$1/controller-ips" jail ip cip have=1
+  if [[ ! -f "${before}" ]]; then
+    log "no complete ban record; leaving other bans alone"
+    have=0
+  elif grep -q '^@incomplete ' "${before}"; then
+    log "a jail's ban list could not be read at snapshot; leaving that jail's other bans alone"
+  fi
+  if [[ -f "${cfile}" ]]; then
+    while read -r cip; do
+      [[ -n "${cip}" ]] || continue
+      # Not every fail2ban has the all-jails form; the per-jail pass below also covers it.
+      fail2ban-client unban "${cip}" >/dev/null 2>&1 || true
+    done < "${cfile}"
+  fi
   while read -r jail ip; do
-    [[ -n "${jail}" && -n "${ip}" ]] || continue
+    [[ -n "${jail}" && -n "${ip}" && "${jail}" != @* ]] || continue
+    if [[ -f "${cfile}" ]] && grep -qxF -- "${ip}" "${cfile}"; then
+      fail2ban-client set "${jail}" unbanip "${ip}" >/dev/null 2>&1 \
+        || log "WARN: could not unban the controller address (the jail may be gone)"
+      continue
+    fi
+    [[ "${have}" -eq 1 ]] || continue
+    if grep -qxF -- "@incomplete ${jail}" "${before}"; then continue; fi
     if grep -qxF -- "${jail} ${ip}" "${before}"; then continue; fi
     fail2ban-client set "${jail}" unbanip "${ip}" >/dev/null 2>&1 \
       || log "WARN: could not unban an address (the jail may be gone)"
@@ -280,10 +318,18 @@ record_fail2ban() {
   if [[ -f "${jail}" ]]; then cp -a -- "${jail}" "${d}/steadyharden.local" || return 1; fi
   if systemctl is-active fail2ban.service >/dev/null 2>&1; then : > "${d}/was-active"; fi
   if systemctl is-enabled fail2ban.service >/dev/null 2>&1; then : > "${d}/was-enabled"; fi
+  # The controller's address(es): rollback always unbans these (0600, root).
+  local cips
+  cips="$(controller_ips)"
+  if [[ -n "${cips}" ]]; then
+    printf '%s\n' "${cips}" > "${d}/controller-ips" && chmod 0600 -- "${d}/controller-ips" || return 1
+  fi
   # Bans already in place before the run, as 'jail ip' lines (0600, root). Rollback
   # unbans only what is banned beyond this list. Best effort: no fail2ban, no file.
   # A fail2ban that was not running has no live bans: the record is then empty. One that
-  # was running but did not answer leaves no record (rollback unbans nothing).
+  # was running but did not answer leaves no record (rollback unbans nothing but the
+  # controller). A jail whose query failed has an '@incomplete <jail>' line: rollback
+  # leaves that jail's bans alone apart from the controller.
   if fail2ban_bans > "${d}/bans-before.tmp" 2>/dev/null || [[ ! -f "${d}/was-active" ]]; then
     chmod 0600 -- "${d}/bans-before.tmp" && mv -f -- "${d}/bans-before.tmp" "${d}/bans-before" || return 1
   else
@@ -765,8 +811,8 @@ restore_fail2ban() {
   fi
   # Bans survive a restart through fail2ban's database: unban the ones added
   # during this run first so the controller is not banned again by the restart.
-  # Bans that existed before the run stay.
-  unban_new_bans "${f2b}/bans-before"
+  # Bans that existed before the run stay (and so do those of an incomplete jail).
+  unban_new_bans "${f2b}"
   if [[ -f "${f2b}/was-active" ]]; then
     systemctl reset-failed fail2ban.service >/dev/null 2>&1 || true
     systemctl restart fail2ban.service \
