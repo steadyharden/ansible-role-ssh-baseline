@@ -4,12 +4,13 @@
 # package install (fail2ban_install.yml) and at the end of the role (main.yml).
 # One ownership rule: a block is the role's only if it carries the role's own
 # marker; an admin's policy-rc.d or mask is never touched.
-#   - Debian and Ubuntu: /usr/sbin/policy-rc.d whose content has the line
-#     "Managed by steadyharden.ssh_baseline".
+#   - Debian and Ubuntu: /usr/sbin/policy-rc.d whose content is byte-for-byte
+#     sshb_policy_rc_content (vars/Debian.yml). A changed file is left alone.
 #   - RedHat family: a runtime mask (/run/systemd/system/<unit>, gone at
 #     reboot) is the role's only while the marker file
-#     /run/sshb-inhibit.<unit> exists; the role writes that marker before it
-#     sets the mask, and only when no mask existed.
+#     /run/sshb-inhibit.<unit> exists with exactly sshb_inhibit_marker_content;
+#     the role writes that marker before it sets the mask, and only when no
+#     mask existed.
 
 - name: Look for a policy-rc.d
   ansible.builtin.stat:
@@ -32,7 +33,7 @@
   when:
     - ansible_facts['os_family'] == "Debian"
     - sshb_rec_policy.stat.exists
-    - "'Managed by steadyharden.ssh_baseline' in (sshb_rec_policy_cur.content | b64decode)"
+    - (sshb_rec_policy_cur.content | b64decode) == sshb_policy_rc_content
 
 - name: Look for runtime masks this role left behind
   ansible.builtin.stat:
@@ -41,24 +42,37 @@
   loop: [fail2ban.service, nftables.service]
   when: ansible_facts['os_family'] == "RedHat"
 
-- name: Remove the runtime mask this role left behind
-  ansible.builtin.command: "systemctl unmask --runtime {{ item.item }}"  # noqa: command-instead-of-module
-  changed_when: true
+- name: Read the markers of the runtime masks
+  ansible.builtin.slurp:
+    path: "/run/sshb-inhibit.{{ item.item }}"
+  register: sshb_rec_marks_cur
   loop: "{{ sshb_rec_marks.results | default([]) }}"
   loop_control:
     label: "{{ item.item }}"
+  when:
+    - ansible_facts['os_family'] == "RedHat"
+    - item.stat.exists | default(false)
+
+- name: Remove the runtime mask this role left behind
+  ansible.builtin.command: "systemctl unmask --runtime {{ item.item.item }}"  # noqa: command-instead-of-module
+  changed_when: true
+  loop: "{{ sshb_rec_marks_cur.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.item }}"
   when:
     - ansible_facts['os_family'] == "RedHat"
     - not ansible_check_mode
-    - item.stat.exists | default(false)
+    - not (item.skipped | default(false))
+    - (item.content | b64decode) == sshb_inhibit_marker_content
 
 - name: Remove the markers of the runtime masks this role left behind
   ansible.builtin.file:
-    path: "/run/sshb-inhibit.{{ item.item }}"
+    path: "/run/sshb-inhibit.{{ item.item.item }}"
     state: absent
-  loop: "{{ sshb_rec_marks.results | default([]) }}"
+  loop: "{{ sshb_rec_marks_cur.results | default([]) }}"
   loop_control:
-    label: "{{ item.item }}"
+    label: "{{ item.item.item }}"
   when:
     - ansible_facts['os_family'] == "RedHat"
-    - item.stat.exists | default(false)
+    - not (item.skipped | default(false))
+    - (item.content | b64decode) == sshb_inhibit_marker_content

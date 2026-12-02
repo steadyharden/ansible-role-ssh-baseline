@@ -36,3 +36,7 @@ sshb_f2b_banaction_allports_distro: nftables-allports
 sshb_sshd_config: /etc/ssh/sshd_config
 # sshd drop-in config directory for the 00-steadyharden.conf template.
 sshb_sshd_config_d: /etc/ssh/sshd_config.d
+# Exact content of the /run/sshb-inhibit.<unit> marker the role writes before it
+# sets a runtime mask. Cleanup treats a mask as the role's only when the marker
+# is byte-for-byte this text.
+sshb_inhibit_marker_content: "Managed by steadyharden.ssh_baseline: runtime mask set during the package install.\n"

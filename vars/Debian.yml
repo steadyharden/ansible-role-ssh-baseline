@@ -27,3 +27,10 @@ sshb_f2b_banaction_allports_distro: nftables-allports
 sshb_sshd_config: /etc/ssh/sshd_config
 # sshd drop-in config directory for the 00-steadyharden.conf template.
 sshb_sshd_config_d: /etc/ssh/sshd_config.d
+# Exact content of the temporary /usr/sbin/policy-rc.d the role writes during the
+# fail2ban install. Cleanup deletes the file only when its content is
+# byte-for-byte this text; a changed or admin-made file is left alone.
+sshb_policy_rc_content: |
+  #!/bin/sh
+  # Managed by steadyharden.ssh_baseline v0.1.0. Removed again right after the fail2ban install.
+  exit 101

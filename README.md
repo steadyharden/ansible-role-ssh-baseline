@@ -19,8 +19,9 @@ activation — locks you out, the run still reports success and you find out
 when your next login fails.
 
 This role's promise is different: **it only finishes when a brand-new SSH
-login works.** It backs up your configuration first, validates every change
-with `sshd -t`, and arms a timed self-restore before it restarts SSH. If the
+login works.** It snapshots your SSH configuration before it changes it,
+validates every change with `sshd -t`, and arms a timed self-restore before it
+restarts SSH. If the
 fresh-login check fails, the host puts its old configuration back on its own.
 
 ## Safety features
@@ -48,7 +49,10 @@ fresh-login check fails, the host puts its old configuration back on its own.
   options, PAM, a locked account) are not evaluated; a host-name or IPv6
   `user@host` pattern is assumed to match. When the source is unknown, a
   `user@host` entry is not held against the admin.
-- **Backup before any change, one snapshot per transaction.** Each run that
+- **SSH snapshot per transaction.** The snapshot covers the SSH transaction
+  (it is taken before the first live sshd, socket or jail file changes);
+  package installs and the files listed under "Non-SSH files" below come
+  earlier or sit outside it. Each run that
   needs a change creates a NEW directory under
   `/var/backups/steadyharden/ssh/` (timestamp plus a random suffix; an
   existing snapshot is never reused or merged). It holds `sshd_config`,
@@ -56,8 +60,18 @@ fresh-login check fails, the host puts its old configuration back on its own.
   the fail2ban jail plus whether fail2ban was running and enabled. A
   `COMPLETE` marker is written last; the rollback refuses a snapshot
   without it. `LATEST` points at the newest complete, armed snapshot and
-  `ACTIVE` at the transaction still in flight. A run that changes nothing
-  writes no snapshot.
+  `ACTIVE` at the transaction still in flight; both hold the canonical
+  (`realpath`) snapshot path, so a symlinked `sshb_backup_root` works. A run
+  that changes nothing writes no snapshot.
+- **Non-SSH files get a sibling backup.** Before the role overwrites
+  `/etc/apt/apt.conf.d/20auto-upgrades` and
+  `/etc/apt/apt.conf.d/52steadyharden-unattended-upgrades` (Debian/Ubuntu) or
+  `/etc/dnf/automatic.conf` (Rocky/Alma/Amazon Linux), it copies the live file
+  to `<file>.sshb-orig` next to it. The copy is made only if the file exists,
+  is not already written by this role (no "Managed by steadyharden.ssh_baseline"
+  line) and no `.sshb-orig` exists yet, so an earlier original is never
+  overwritten. These copies are not part of the SSH rollback transaction:
+  `sshb-rollback` never restores them, and you restore them by hand.
 - **One locked step for the whole change.** Ansible only plans, stages,
   validates (`sshd -t`) and checks the admin users; it writes no live sshd,
   socket or jail file. One root-run `sshb-rollback --apply` then holds the
@@ -173,7 +187,11 @@ finished successfully.
 ## Variables
 
 All variables are optional except `sshb_admin_users`. Defaults are safe for
-a generic server; anything that could disrupt workloads is off by default.
+a generic server. Most behavior that could disrupt workloads is opt-in, but
+not all of it: `sshb_allow_tcp_forwarding` defaults to `"no"`, which can break
+`ProxyJump`, `ssh -L`/`-R` forwards and VS Code Remote SSH (see
+[TCP forwarding](#tcp-forwarding-proxyjump-and-vs-code-remote-ssh)). Review the
+table below before the first run.
 
 | Variable | Default | Description |
 |---|---|---|
@@ -299,9 +317,9 @@ and make no claim.
 - Docker results are local `molecule test` runs: converge, idempotence
   (`changed=0`), and verify, including the refusal (negative) tests. They
   predate the transaction rework of this release candidate and are being
-  re-run: **tests are pending for this release candidate.** Nothing in this
-  table has been run against the current transaction design (single locked
-  `--apply`, boot unit, round-2 audit fixes).
+  re-run: **Docker tests are pending for this release candidate.** The Docker
+  and GitHub Actions columns make no claim about the current transaction
+  design; only the Proxmox column does (footnote ⁴).
 - ¹ Last run before the `ansible_facts` refactor; the refactor itself was
   re-verified on Ubuntu 24.04 and Rocky Linux 9.
 - ² EL 10 runs used the native arm64 image variants (Apple Silicon host);
@@ -313,11 +331,8 @@ and make no claim.
   also on arm64. fail2ban comes from the stock amazonlinux repository;
   the EPEL step is skipped there.
 - ⁴ The Proxmox rollback scenario (lockout, dead man's switch restores
-  login) passed on real VMs for all nine platforms on 2026-11-30. That run
-  was against the code before the per-transaction snapshot, locking and
-  staging rework and before the single locked `--apply` run, so the current
-  code has not been run on VMs yet. The reboot-recovery boot unit was proven
-  on VMs on all nine platforms (A10 r10, case C), also against earlier code. The
+  login) passed on real VMs. The current transaction design, including the
+  boot unit, has been tested on all nine Proxmox platforms (A10). The
   other Proxmox scenario (`proxmox`, full converge plus reboot) has no
   recorded result here.
 - The GitHub Actions workflow exists but has not run yet; its cells stay
@@ -335,8 +350,11 @@ change something, the apply order is:
    package is installed. Preflight fails early if `ss`, `flock` or `timeout`
    is missing. Then install the required packages, fail2ban and nftables if
    enabled, the rollback script and the boot unit. These steps DO change the
-   host before the timer exists; none of them changes sshd's configuration or
-   starts or restarts sshd. The fail2ban install runs with a verified start
+   host before the timer exists and before the SSH snapshot, and SSH rollback
+   leaves installed packages in place. Only the fail2ban and nftables install
+   runs under a verified start inhibit; the other package tasks (for example
+   `openssh-server`) are not inhibited and are not covered by the snapshot.
+   The fail2ban install runs with a verified start
    inhibit (Debian/Ubuntu: a `policy-rc.d` that answers 101 for fail2ban and
    nftables, checked before the install; EL: a runtime mask of both units,
    checked before the install) and the role refuses to install if it cannot establish one, so
@@ -352,8 +370,11 @@ change something, the apply order is:
    `sshb_rollback_seconds`) for that exact directory and moves `LATEST`.
 3. Still in that run, each step first checking that the timer for this
    snapshot is still waiting (and that the run has not exceeded its 120 s step
-   budget), every external command wrapped in `timeout -k` (the banner and
-   listener polls share one deadline inside that budget): switch `ssh.socket`
+   budget; the budget is checked between steps, not inside one), the
+   script's `systemctl`, `journalctl`, `systemd-run`, `sync`, `sshd`, `ss`,
+   `fail2ban-client` and `restorecon` calls wrapped in `timeout -k` (the banner
+   and listener polls share one deadline inside that budget; plain file
+   operations such as `cp`, `mv` and `rm` are not time-limited): switch `ssh.socket`
    (Ubuntu 24.04+), publish the staged candidate (the same bytes that were
    validated; only the `Include` path is rewritten to the live drop-in
    directory), install the fail2ban jail and (re)start fail2ban, restart sshd
@@ -376,9 +397,10 @@ change something, the apply order is:
 
 A rollback never runs without the lock: if the apply run is still inside its
 change when the timer fires, the rollback waits for it and then restores. The
-apply stops starting new steps after 120 s and the external commands of the
-script (`systemctl`, `sshd`, `ss`, `sync` and so on) are killed after their
-timeout (60 s for `systemctl`), so the lock is released in bounded time. If the lock is still not free after 3 x 300 s while the transaction is
+apply stops starting new steps after 120 s and the listed external commands of
+the script (`systemctl`, `sshd`, `ss`, `sync` and so on) are killed after their
+timeout (60 s for `systemctl`), so the lock is normally released in bounded
+time (see [Known limitations](#known-limitations)). If the lock is still not free after 3 x 300 s while the transaction is
 `ACTIVE`, the rollback exits 26 (the unit shows as failed) and the boot unit or
 a manual `sshb-rollback` still restores the snapshot. If the host reboots before the commit, `sshb-rollback-boot.service`
 restores the snapshot at boot (journal: `journalctl -u sshb-rollback-boot.service`).
@@ -475,6 +497,22 @@ these modes, all under one lock:
 
 If you hit a problem, please open a GitHub issue with the failure output
 (see Support below).
+
+## Known limitations
+
+- Recovery checks for a local SSH banner on one listening address. The apply
+  flow separately verifies a fresh controller login.
+- Package installation precedes the SSH transaction. SSH rollback leaves
+  installed packages in place.
+- Complex nested SSH `Include` chains can resolve through live paths during
+  staging.
+- Interrupted restores resume from the retained snapshot on boot or manual
+  retry.
+- Concurrent runs against the same host are unsupported.
+- Non-SSH files the role overwrites get a `.sshb-orig` sibling copy, which
+  `sshb-rollback` does not restore.
+- The 120 s apply budget is checked between steps, and plain file operations
+  are not time-limited.
 
 ## Want the whole baseline?
 

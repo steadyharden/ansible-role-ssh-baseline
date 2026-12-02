@@ -11,6 +11,12 @@
 - name: Configure dnf-automatic on the RedHat family
   when: sshb_auto_updates_enabled | bool
   block:
+    # Not part of the SSH rollback: see backup_foreign.yml.
+    - name: Keep a copy of /etc/dnf/automatic.conf before the role overwrites it
+      ansible.builtin.include_tasks: backup_foreign.yml
+      vars:
+        sshb_bk_path: /etc/dnf/automatic.conf
+
     - name: Write the dnf-automatic configuration
       ansible.builtin.template:
         src: dnf-automatic-override.conf.j2

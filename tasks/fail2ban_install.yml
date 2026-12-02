@@ -101,7 +101,7 @@
         # (unmask of a mask that does not exist is harmless).
         - name: Mark the masks this run is about to set
           ansible.builtin.copy:
-            content: "Managed by steadyharden.ssh_baseline: runtime mask set during the package install.\n"
+            content: "{{ sshb_inhibit_marker_content }}"
             dest: "/run/sshb-inhibit.{{ item.item }}"
             owner: root
             group: root
@@ -167,10 +167,6 @@
     - name: Install the fail2ban packages on Debian and Ubuntu without starting the service
       when: ansible_facts['os_family'] == "Debian"
       vars:
-        sshb_policy_rc_content: |
-          #!/bin/sh
-          # Managed by steadyharden.ssh_baseline v0.1.0. Removed again right after the fail2ban install.
-          exit 101
         sshb_inhibit_needed: "{{ sshb_f2b_present.rc != 0 or sshb_nft_present.rc != 0 }}"
       block:
         # Any role-owned leftover was removed by the reconcile at the top of

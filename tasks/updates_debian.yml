@@ -11,6 +11,15 @@
 - name: Configure unattended upgrades on Debian and Ubuntu
   when: sshb_auto_updates_enabled | bool
   block:
+    # Not part of the SSH rollback: see backup_foreign.yml.
+    - name: Keep a copy of the APT files this role overwrites
+      ansible.builtin.include_tasks: backup_foreign.yml
+      vars:
+        sshb_bk_path: "{{ item }}"
+      loop:
+        - /etc/apt/apt.conf.d/20auto-upgrades
+        - /etc/apt/apt.conf.d/52steadyharden-unattended-upgrades
+
     - name: Write the APT periodic configuration
       ansible.builtin.template:
         src: 20auto-upgrades.j2

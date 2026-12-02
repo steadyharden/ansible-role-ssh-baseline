@@ -1,0 +1,32 @@
+---
+# Keep a copy of a non-SSH file this role is about to overwrite (loop var
+# sshb_bk_path). The copy is <file>.sshb-orig next to the file. It is made only
+# when the live file exists, is not already the role's own output (it has no
+# "Managed by steadyharden.ssh_baseline" line) and no .sshb-orig exists yet, so
+# an earlier original is never clobbered and the role's own output is never
+# saved as an "original". These copies are NOT part of the SSH rollback
+# transaction: sshb-rollback never restores them.
+
+- name: Look for {{ sshb_bk_path }}
+  ansible.builtin.stat:
+    path: "{{ sshb_bk_path }}"
+  register: sshb_bk_stat
+
+- name: Read {{ sshb_bk_path }}
+  ansible.builtin.slurp:
+    path: "{{ sshb_bk_path }}"
+  register: sshb_bk_cur
+  when: sshb_bk_stat.stat.exists
+
+- name: Keep a copy before the role overwrites {{ sshb_bk_path }}
+  ansible.builtin.copy:
+    src: "{{ sshb_bk_path }}"
+    dest: "{{ sshb_bk_path }}.sshb-orig"
+    remote_src: true
+    mode: preserve
+    owner: root
+    group: root
+    force: false
+  when:
+    - sshb_bk_stat.stat.exists
+    - "'Managed by steadyharden.ssh_baseline' not in (sshb_bk_cur.content | b64decode)"

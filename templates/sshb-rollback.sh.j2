@@ -185,10 +185,13 @@ snapshot_state() {
   fi
 }
 
+# Prints the canonical (realpath) ACTIVE snapshot. Every comparison with it
+# (resolve_snapshot also yields a canonical path) is between canonical
+# identities, so a symlinked backup_root cannot make them disagree.
 active_snapshot() {
   local a=""
   [[ -f "${active_file}" ]] && a="$(tr -d '[:space:]' < "${active_file}")"
-  [[ -n "${a}" && -d "${a}" ]] && echo "${a}"
+  [[ -n "${a}" && -d "${a}" ]] && realpath -e -- "${a}" 2>/dev/null
   return 0
 }
 
@@ -282,7 +285,11 @@ begin_core() {
   systemctl stop "${timer_unit}" "${rb_unit}" >/dev/null 2>&1 || true
   systemctl reset-failed "${timer_unit}" "${rb_unit}" >/dev/null 2>&1 || true
 
-  snap="$(mktemp -d "${backup_root}/$(date +%Y%m%dT%H%M%S)-XXXXXX")" || die 1 "cannot allocate a snapshot directory."
+  # Snapshots are created under the canonical root, so the path written to
+  # ACTIVE, the timer description and the SNAPSHOT= output are canonical.
+  local root_real
+  root_real="$(realpath -e -- "${backup_root}" 2>/dev/null)" || die 1 "cannot resolve ${backup_root}."
+  snap="$(mktemp -d "${root_real}/$(date +%Y%m%dT%H%M%S)-XXXXXX")" || die 1 "cannot allocate a snapshot directory."
   armed=0
   trap '[[ "${armed}" -eq 1 ]] || rm -rf -- "${snap}"' EXIT
 

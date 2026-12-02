@@ -17,6 +17,22 @@ record why the current design is what it is.
 
 ### Safety
 
+- `sshb_backup_root` is canonicalized with `realpath`: snapshots are created
+  under the canonical root, and `ACTIVE` is compared in canonical form by
+  `--check`, the timer and the boot unit, so a symlinked backup root no longer
+  makes automatic recovery decline a valid snapshot. New offline check
+  `molecule/offline/symlink_root_check.sh` (no VM, no Docker).
+- Non-SSH files the role overwrites (`20auto-upgrades`,
+  `52steadyharden-unattended-upgrades`, `/etc/dnf/automatic.conf`) get a
+  `<file>.sshb-orig` sibling copy first, only when the live file exists, is not
+  the role's own output, and no copy exists yet. Not restored by
+  `sshb-rollback`.
+- The `policy-rc.d` and EL mask-marker cleanups now delete only a file whose
+  content is byte-for-byte what the role wrote; a changed file is left alone.
+- README: corrected the backup-timing, package-inhibit, timeout-coverage,
+  `AllowTcpForwarding` default and Proxmox-status wording; added a "Known
+  limitations" section. No default changed.
+
 - Rollback now makes sure the privilege-separation directory exists before
   every `sshd -t` (apply, timer, boot and resume paths), through one helper:
   the package's tmpfiles snippet if present, otherwise `/run/sshd` on
