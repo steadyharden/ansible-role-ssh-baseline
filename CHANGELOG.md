@@ -33,6 +33,10 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
   known controller address) and calls unbanning best effort; the nftables
   table is created at the first ban; `--commit` records `COMMITTED` before
   stopping the timer; new Known limitation about manual rollback and bans.
+- README: rollback restores the drop-in and `Include` as they were in the snapshot
+  (removed only on a first run); an unknown controller address skips only the
+  controller-specific unban. Proxmox harness README notes that the
+  unattended-upgrades origin check can pass on a failed dry run.
 
 ### Harness
 

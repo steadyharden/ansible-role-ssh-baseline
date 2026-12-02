@@ -479,8 +479,9 @@ In order, it:
   Ubuntu it recreates `/run/sshd`;
 - re-checks the staged configuration with `sshd -t` and does not touch the
   live files or restart sshd if it fails; then swaps it in with `mv -T`,
-  which removes the role's `00-steadyharden.conf` drop-in and the `Include`
-  line it added;
+  which puts the role's `00-steadyharden.conf` drop-in and the `Include`
+  line back as they were in the snapshot (on a first run they are removed; on
+  a re-run over an already managed host the previous managed copies return);
 - if the run had switched `ssh.socket` to `ssh.service`, reverts that
   switch (restores the socket drop-ins and links, reloads systemd, stops and
   disables `ssh.service`, enables and starts `ssh.socket`, and checks it is
@@ -557,11 +558,13 @@ If you hit a problem, please open a GitHub issue with the failure output
 ## Known limitations
 
 - If fail2ban is running but its status check fails when the snapshot is
-  taken, rollback leaves bans alone apart from unbanning the controller
-  (best effort). If a
-  single jail's query fails then, rollback leaves that jail's bans alone apart
+  taken, there is no complete ban record, so rollback leaves bans alone apart
+  from unbanning the controller (best effort). If a single jail's query fails
+  then, rollback leaves that jail's bans alone (it is marked incomplete) apart
   from the controller. The controller address is the one the role read from
-  `SSH_CONNECTION`; without one (no SSH connection) nothing is unbanned.
+  `SSH_CONNECTION`; without one (no SSH connection) only the
+  controller-specific unban is skipped: bans added during the run are still
+  removed from every jail whose snapshot record is complete.
 - Recovery checks for a local SSH banner on one listening address. The apply
   flow separately verifies a fresh controller login.
 - Package installation precedes the SSH transaction. SSH rollback leaves

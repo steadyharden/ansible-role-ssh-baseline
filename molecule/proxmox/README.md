@@ -187,6 +187,12 @@ molecule test -s proxmox-rollback --platform-name u2404
 This scenario needs Proxmox, so CI does not run it (the CI workflow covers
 Docker only); it stays a local/owner-run proof.
 
+## Known limitations
+
+- The unattended-upgrades origin check reads the dry-run output and only
+  checks that an exit code exists, so it can pass if the expected origin text
+  was printed before a failed or timed-out dry run.
+
 ## EL first-boot upgrade skew
 
 On Rocky/Alma/Amazon Linux the template's cloud-init `package_upgrade` can fail
