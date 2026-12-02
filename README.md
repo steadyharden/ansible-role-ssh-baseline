@@ -136,7 +136,10 @@ transaction and the fresh-login proof.
   itself (staging, the admin-access check, arming, the publish and restart,
   the fresh-login proof) is skipped, so a check run does not show the sshd or
   fail2ban change and cannot tell you whether the real run will pass those
-  steps.
+  steps. The planning probes do run in check mode, so `--diff` can show an
+  SSH diff for the `Include` line in `sshd_config` and for the managed sshd
+  drop-in (`tasks/plan.yml`). The complete staged candidate configuration and
+  its `sshd -t` validation are skipped.
 
 ## Requirements
 
@@ -386,9 +389,12 @@ change something, the apply order is:
    socket artifacts, fail2ban state), writes `COMPLETE`, records it as
    `ACTIVE`, arms the rollback timer (default 180 seconds,
    `sshb_rollback_seconds`) for that exact directory and moves `LATEST`.
-3. Still in that run, each step first checking that the timer for this
-   snapshot is still waiting (the 120 s apply budget is checked only at those
-   pending checks, not inside a step and not on every operation), the
+3. Still in that run, the script checks that the timer for this snapshot is
+   still waiting before the socket switch, the publish, the fail2ban step and
+   the sshd restart, and before some inner steps. It does not check again
+   before writing `APPLIED` or during the fresh-login probe in step 4. The
+   120 s apply budget is checked only at those pending checks, not inside a
+   step and not on every operation. The
    script's `systemctl`, `journalctl`, `systemd-run`, `sync`, `sshd`, `ss`,
    `fail2ban-client` and `restorecon` calls wrapped in `timeout -k`, a separate
    per-command limit from the apply budget (the banner
@@ -529,7 +535,12 @@ If you hit a problem, please open a GitHub issue with the failure output
   retry.
 - Concurrent runs against the same host are unsupported.
 - Non-SSH file backups (`<file>.<pid>.<date>@<time>~`, `*.removed~`) are not
-  restored by `sshb-rollback` and are never pruned.
+  restored by `sshb-rollback` and are never pruned. This includes the backups
+  of the rollback script and the boot unit, which are written before the SSH
+  snapshot, and the archived auto-reboot units (`<unit>.<epoch>.<random>.removed~`;
+  each name is unique and an existing archive is never overwritten).
+- Fail2ban recovery clears active bans across all jails, including bans that
+  were already in place before the run.
 - The 120 s apply budget is checked only at the pending checks, and plain file
   operations are not time-limited.
 - A `sshb_backup_root` whose canonical target contains whitespace is

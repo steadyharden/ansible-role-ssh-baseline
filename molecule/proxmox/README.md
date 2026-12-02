@@ -151,8 +151,15 @@ with `cannot install the best update candidate` / `nothing provides` when the
 mirror serves mismatched AppStream and BaseOS packages. `create.yml` then
 retries `sudo dnf -y upgrade --nobest` (and `--skip-broken` if that is not
 enough), prints the skipped packages, and carries on; cloud-init may stay at
-`status: error`. Any other dnf or cloud-init error, and any non-`done` status on
-Debian/Ubuntu, still fails create.
+`status: error`. Recovery is gated on the VM's combined cloud-init status and
+log output matching all of: an EL/dnf platform (Rocky, Alma, Amazon Linux), a
+`package_upgrade` / `dnf upgrade` trace, and a `cannot install the best update
+candidate` / `nothing provides` / `best update candidate` message. A VM whose
+output does not match all three fails create, including any non-`done` status
+on Debian/Ubuntu. A VM that does match is treated as the known skew even if
+the output also holds an unrelated cloud-init error: that error does not fail
+create by itself, and create passes if the `dnf` retry succeeds. Only a
+failing retry fails create.
 
 ## Running
 

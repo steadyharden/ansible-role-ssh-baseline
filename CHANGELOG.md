@@ -221,6 +221,21 @@ record why the current design is what it is.
 
 ### Fixed
 
+- Leftover `policy-rc.d` and runtime-mask marker checks now compare the file
+  on the host (`cmp -s` against the expected content, `no_log: true`) instead
+  of reading it with `slurp`, so file contents never enter Ansible results.
+  Removal still needs an exact full-content match.
+- The rollback script and the boot-time rollback unit are written with
+  `backup: true` and the task keyword `diff: false`, so a site edit is kept
+  as a `~` backup and contents stay out of `--diff` output.
+- Archived auto-reboot units get a unique name
+  (`<unit>.<epoch>.<random>.removed~`); an existing archive is never
+  overwritten.
+- README: the apply walkthrough now lists exactly which steps re-check the
+  rollback timer; check mode is documented as able to show the `Include` line
+  and managed drop-in diffs from the planning probes; the Proxmox harness
+  README describes the real EL first-boot skew heuristic. New known
+  limitation: fail2ban recovery clears active bans in all jails.
 - Molecule Proxmox `create.yml`: the EL first-boot cloud-init `package_upgrade`
   (`dnf -y upgrade`) can fail on AppStream/BaseOS mirror skew (best update
   candidate / `nothing provides`). The harness no longer fails on

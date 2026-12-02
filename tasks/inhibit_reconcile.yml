@@ -18,10 +18,22 @@
   register: sshb_rec_policy
   when: ansible_facts['os_family'] == "Debian"
 
-- name: Read the policy-rc.d
-  ansible.builtin.slurp:
-    path: /usr/sbin/policy-rc.d
-  register: sshb_rec_policy_cur
+# The comparison runs on the host (cmp -s against the expected content on
+# stdin, prints nothing); host file contents never enter Ansible results,
+# diffs or verbose output. Only the exit status is kept. no_log: true also
+# hides the invocation (the expected content on stdin) from task output; the
+# registered rc stays readable by the later tasks.
+# Exit 0 = identical, 1 = different. Any other status fails the task.
+- name: Check whether the policy-rc.d is the one this role wrote
+  ansible.builtin.command:
+    argv: [cmp, -s, /usr/sbin/policy-rc.d, "-"]
+    stdin: "{{ sshb_policy_rc_content }}"
+    stdin_add_newline: false
+  register: sshb_rec_policy_cmp
+  changed_when: false
+  failed_when: sshb_rec_policy_cmp.rc not in [0, 1]
+  check_mode: false
+  no_log: true
   when:
     - ansible_facts['os_family'] == "Debian"
     - sshb_rec_policy.stat.exists
@@ -33,7 +45,7 @@
   when:
     - ansible_facts['os_family'] == "Debian"
     - sshb_rec_policy.stat.exists
-    - (sshb_rec_policy_cur.content | b64decode) == sshb_policy_rc_content
+    - sshb_rec_policy_cmp.rc == 0
 
 - name: Look for runtime masks this role left behind
   ansible.builtin.stat:
@@ -42,13 +54,19 @@
   loop: [fail2ban.service, nftables.service]
   when: ansible_facts['os_family'] == "RedHat"
 
-- name: Read the markers of the runtime masks
-  ansible.builtin.slurp:
-    path: "/run/sshb-inhibit.{{ item.item }}"
+- name: Check whether each marker is the one this role wrote
+  ansible.builtin.command:
+    argv: [cmp, -s, "/run/sshb-inhibit.{{ item.item }}", "-"]
+    stdin: "{{ sshb_inhibit_marker_content }}"
+    stdin_add_newline: false
   register: sshb_rec_marks_cur
   loop: "{{ sshb_rec_marks.results | default([]) }}"
   loop_control:
     label: "{{ item.item }}"
+  changed_when: false
+  failed_when: sshb_rec_marks_cur.rc not in [0, 1]
+  check_mode: false
+  no_log: true
   when:
     - ansible_facts['os_family'] == "RedHat"
     - item.stat.exists | default(false)
@@ -63,7 +81,7 @@
     - ansible_facts['os_family'] == "RedHat"
     - not ansible_check_mode
     - not (item.skipped | default(false))
-    - (item.content | b64decode) == sshb_inhibit_marker_content
+    - item.rc | default(1) == 0
 
 - name: Remove the markers of the runtime masks this role left behind
   ansible.builtin.file:
@@ -75,4 +93,4 @@
   when:
     - ansible_facts['os_family'] == "RedHat"
     - not (item.skipped | default(false))
-    - (item.content | b64decode) == sshb_inhibit_marker_content
+    - item.rc | default(1) == 0

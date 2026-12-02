@@ -28,6 +28,10 @@
 - name: Install fail2ban
   ansible.builtin.include_tasks: fail2ban_install.yml
 
+# Both role-owned helper files below are written before any SSH snapshot, so
+# they use backup: true (Ansible keeps <file>.<pid>.<date>@<time>~ next to the
+# original, only when the content changes; a failed backup fails the task) and
+# the task keyword diff: false (local file contents stay out of --diff).
 # The script owns snapshots, the lock and the timer, so it is installed first.
 # The install replaces the file by rename, so a rollback running from the old
 # copy is not disturbed.
@@ -45,6 +49,8 @@
     owner: root
     group: root
     mode: "0700"
+    backup: true
+  diff: false
 
 # Persistent safety unit: a reboot loses the transient rollback timer, so this
 # unit restores an uncommitted snapshot at boot. It does nothing when there is
@@ -56,6 +62,8 @@
     owner: root
     group: root
     mode: "0644"
+    backup: true
+  diff: false
 
 - name: Enable the boot-time rollback unit
   ansible.builtin.systemd_service:
