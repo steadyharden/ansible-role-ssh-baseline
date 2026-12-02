@@ -1,15 +1,18 @@
 ---
 # Molecule Proxmox VM scenario for steadyharden.ssh_baseline (build-plan task A9).
 # Real VMs (linked clones of the lab templates) are converged over real SSH;
-# the verify step proves a fresh key login works, password login is refused,
-# and the login still works after a reboot. See molecule/proxmox/README.md.
+# the verify step checks a fresh key login, a key-less password attempt that
+# does not get in, the effective sshd settings, and the login after a reboot. See molecule/proxmox/README.md.
 #
-# Every lab-specific value comes from environment variables only; the
-# defaults below are documentation-range placeholders, NOT the real lab:
+# Every lab-specific value comes from environment variables only. Where the
+# harness has a default it is a documentation-range placeholder, NOT the real
+# lab (see the README for which inputs are required, defaulted or inherited):
 #   PROXMOX_HOST, PROXMOX_USER, PROXMOX_TOKEN_ID, PROXMOX_TOKEN_SECRET  - API auth
 #   PROXMOX_NODE       - Proxmox node name (example default: pve-node)
-#   PROXMOX_STORAGE    - template storage the linked clones share (example: local-lvm)
-#   PROXMOX_BRIDGE     - bridge the templates' NICs attach to (example: vmbr0)
+#   PROXMOX_VALIDATE_CERTS - unset/empty verifies certificates; only an explicit
+#     false/no/0/off turns verification off
+#   (storage and bridge are inherited from the template; the harness does not read
+#   PROXMOX_STORAGE or PROXMOX_BRIDGE)
 #   SHB_TEST_POOL      - target pool for the clones (default: molecule-test)
 #   SHB_TEST_NET, SHB_TEST_PREFIX, SHB_TEST_GW, SHB_TEST_FIRST, SHB_TEST_LAST
 #     - static IP block (example defaults: 192.0.2.0/24, gateway .1, hosts 110-119)

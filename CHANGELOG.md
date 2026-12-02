@@ -17,6 +17,16 @@ record why the current design is what it is.
 
 ### Safety
 
+- Review follow-up: preflight refuses a symlinked `sshd_config` or managed
+  drop-in; the planning probes use `diff: false`; the admin-access check
+  loops over sanitized verdicts (user, source, short reason) under `no_log`,
+  not raw `sshd -T` output; "nothing was changed" failure texts are scoped to
+  the SSH change. The Proxmox harness now fails create on an occupied VMID,
+  tags what it creates (`shb_molecule`, plus pool membership), destroys only
+  VMs carrying that tag in the test pool, and treats an unset or empty
+  `PROXMOX_VALIDATE_CERTS` as verify-on. README recovery, update opt-out and
+  harness wording trimmed to match the code; new Known limitations added.
+
 - Live `sshd_config` content no longer reaches Ansible output: the slurp that
   builds the staged candidate and the task that writes it carry
   `no_log: true` and `diff: false`, the slurped content is cleared right

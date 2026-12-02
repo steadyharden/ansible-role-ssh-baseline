@@ -10,9 +10,10 @@
   gather_facts: false
   module_defaults:
     group/community.proxmox.proxmox:
-      # Follows PROXMOX_VALIDATE_CERTS (default true); the lab sets it to
-      # false while its API serves a self-signed certificate.
-      validate_certs: "{{ lookup('ansible.builtin.env', 'PROXMOX_VALIDATE_CERTS') | default(true) | bool }}"
+      # Follows PROXMOX_VALIDATE_CERTS. Unset or empty means true; only an
+      # explicit false/no/0/off turns verification off (a lab with a
+      # self-signed API certificate).
+      validate_certs: "{{ (lookup('ansible.builtin.env', 'PROXMOX_VALIDATE_CERTS') | trim | lower) not in ['false', 'no', '0', 'off'] }}"
   vars:
     sshb_vmid_guard_min: "{{ lookup('ansible.builtin.env', 'SHB_TEST_VMID_MIN') | int }}"
     sshb_vmid_guard_max: "{{ lookup('ansible.builtin.env', 'SHB_TEST_VMID_MAX') | int }}"
@@ -24,6 +25,7 @@
     sshb_first: "{{ lookup('ansible.builtin.env', 'SHB_TEST_FIRST') | default('110', true) | int }}"
     sshb_last: "{{ lookup('ansible.builtin.env', 'SHB_TEST_LAST') | default('119', true) | int }}"
     sshb_ssh_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/.ssh"
+    sshb_owner_tag: shb_molecule
     sshb_pubkey: "{{ lookup('ansible.builtin.file', sshb_ssh_dir ~ '/molecule_pve.pub') | trim }}"
   tasks:
     - name: Assert every clone VMID is inside the SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX guard range
@@ -77,6 +79,30 @@
       loop_control:
         label: "{{ item.name }}"
 
+    - name: Look up each clone VMID before anything is created
+      community.proxmox.proxmox_vm_info:
+        vmid: "{{ item.vmid }}"
+      register: sshb_vmid_lookup
+      loop: "{{ sshb_platforms }}"
+      loop_control:
+        label: "molecule-{{ item.name }} ({{ item.vmid }})"
+
+    - name: Refuse to touch a VMID that is already in use
+      # The harness only configures VMs it clones itself. An occupied VMID
+      # (even one carrying the harness tag, for example after an interrupted
+      # run) stops create; run 'molecule destroy -s proxmox' first or free it.
+      ansible.builtin.assert:
+        that:
+          - item.proxmox_vms | length == 0
+        fail_msg: >-
+          VMID {{ item.item.vmid }} for platform {{ item.item.name }} is already in use on the
+          cluster. Nothing was created or changed. Remove or move that VM yourself
+          (or run 'molecule destroy -s proxmox' if it is a leftover test VM).
+        success_msg: "VMID {{ item.item.vmid }} is free."
+      loop: "{{ sshb_vmid_lookup.results }}"
+      loop_control:
+        label: "{{ item.item.vmid }}"
+
     - name: Clone the template into the test pool
       # vmid is the SOURCE template VMID; the module requires clone but
       # ignores its value when vmid is set (community.proxmox.proxmox_kvm
@@ -110,6 +136,8 @@
         name: "molecule-{{ item.name }}"
         memory: 2048
         ciuser: molecule
+        tags: ["{{ sshb_owner_tag }}"]
+        description: "Created by the steadyharden.ssh_baseline molecule harness; safe to destroy."
         sshkeys: "{{ sshb_pubkey }}"
         ipconfig:
           ipconfig0: "ip={{ item.address }}/{{ sshb_prefix }},gw={{ sshb_gw }}"
@@ -119,6 +147,29 @@
       loop: "{{ sshb_platforms }}"
       loop_control:
         label: "molecule-{{ item.name }}"
+
+    - name: Read back the owner tag and pool of each clone
+      community.proxmox.proxmox_vm_info:
+        vmid: "{{ item.vmid }}"
+        config: current
+      register: sshb_owned_lookup
+      loop: "{{ sshb_platforms }}"
+      loop_control:
+        label: "molecule-{{ item.name }} ({{ item.vmid }})"
+
+    - name: Assert every clone carries the owner tag and is in the test pool
+      # Destroy only removes VMs that pass this same check.
+      ansible.builtin.assert:
+        that:
+          - item.proxmox_vms | length == 1
+          - sshb_owner_tag in ((item.proxmox_vms[0].config.tags | default('')) | replace(',', ';')).split(';')
+          - item.proxmox_vms[0].pool | default('') == sshb_pool
+        fail_msg: >-
+          VMID {{ item.item.vmid }} is missing the {{ sshb_owner_tag }} tag or is not in pool
+          {{ sshb_pool }}. It is not started; the harness will not manage it.
+      loop: "{{ sshb_owned_lookup.results }}"
+      loop_control:
+        label: "{{ item.item.vmid }}"
 
     - name: Start the VM
       community.proxmox.proxmox_kvm:

@@ -66,16 +66,17 @@
   loop_control:
     label: "{{ item.0 }} from {{ item.1.addr }}"
 
-- name: Assert the staged configuration does not lock out any admin user
-  ansible.builtin.assert:
-    that:
-      - sshb_login_verdict | trim == 'ok'
-    fail_msg: >-
-      The new configuration would lock out admin user {{ item.item.0 }}
-      from {{ item.item.1.addr }} ({{ sshb_login_verdict | trim }}). Nothing was changed: no snapshot, no
-      timer, no live file written. Fix sshb_allow_groups, sshb_extra_options or
-      the other sshd drop-ins first.
-    success_msg: "The staged configuration lets {{ item.item.0 }} in from {{ item.item.1.addr }}."
+- name: Start the list of admin access verdicts
+  ansible.builtin.set_fact:
+    sshb_login_verdicts: []
+
+- name: Judge the staged configuration for each admin user
+  # no_log: the effective config (raw sshd -T text) stays out of results and
+  # -v output; only the sanitized verdict is kept.
+  ansible.builtin.set_fact:
+    sshb_login_verdicts: >-
+      {{ sshb_login_verdicts + [{'user': item.item.0, 'addr': item.item.1.addr, 'verdict': sshb_login_verdict | trim}] }}
+  no_log: true
   loop: "{{ sshb_login_effective.results }}"
   loop_control:
     label: "{{ item.item.0 }} from {{ item.item.1.addr }}"
@@ -131,13 +132,29 @@
       {%- elif not (cfg | regex_search('(?m)^pubkeyauthentication yes$')) -%}
       public-key authentication is not enabled
       {%- elif denyu | length > 0 and hit(denyu, [sshb_login_user], sshb_login_src) | trim == 'yes' -%}
-      excluded by DenyUsers {{ denyu | join(' ') }}
+      excluded by DenyUsers
       {%- elif allowu | length > 0 and hit(allowu, [sshb_login_user], sshb_login_src) | trim != 'yes' -%}
-      not listed in AllowUsers {{ allowu | join(' ') }}
+      not listed in AllowUsers
       {%- elif denyg | length > 0 and hit(denyg, sshb_login_user_groups, '') | trim == 'yes' -%}
-      a group of the user is in DenyGroups {{ denyg | join(' ') }}
+      a group of the user is in DenyGroups
       {%- elif allowg | length > 0 and hit(allowg, sshb_login_user_groups, '') | trim != 'yes' -%}
-      not in any group of AllowGroups {{ allowg | join(' ') }}
+      not in any group of AllowGroups
       {%- else -%}
       ok
       {%- endif -%}
+
+- name: Assert the staged configuration does not lock out any admin user
+  # Only the user, the source address and the short verdict are looped over, so
+  # neither the result nor a failure shows the raw sshd -T text.
+  ansible.builtin.assert:
+    that:
+      - item.verdict == 'ok'
+    fail_msg: >-
+      The new configuration would lock out admin user {{ item.user }}
+      from {{ item.addr }} ({{ item.verdict }}). The SSH change was not made: no
+      snapshot, no timer, no live SSH file written. Fix sshb_allow_groups,
+      sshb_extra_options or the other sshd drop-ins first.
+    success_msg: "The staged configuration lets {{ item.user }} in from {{ item.addr }}."
+  loop: "{{ sshb_login_verdicts }}"
+  loop_control:
+    label: "{{ item.user }} from {{ item.addr }}"

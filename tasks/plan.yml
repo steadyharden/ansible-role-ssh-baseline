@@ -12,6 +12,7 @@
     line: "Include {{ sshb_sshd_config_d }}/*.conf"
   register: sshb_plan_include
   check_mode: true
+  diff: false  # task keyword: site SSH config stays out of --diff output
 
 - name: Probe whether the sshd drop-in would change
   ansible.builtin.template:
@@ -22,6 +23,7 @@
     mode: "0644"
   register: sshb_plan_dropin
   check_mode: true
+  diff: false  # task keyword: the rendered drop-in stays out of --diff output
   failed_when: false
 
 - name: Decide whether a rollback transaction is needed

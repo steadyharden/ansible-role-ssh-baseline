@@ -14,7 +14,7 @@
     fail_msg: >-
       The Ansible connection is '{{ ansible_connection | default('ssh') }}', not SSH, so the
       fresh-login proof would not test a real SSH login and the role cannot promise
-      that you are not locked out. Nothing was changed. Run the role over SSH. Only
+      that you are not locked out. No SSH change was made. Run the role over SSH. Only
       test scenarios (containers) may set sshb_allow_non_ssh_proof: true.
     success_msg: "The Ansible connection can prove a fresh SSH login."
   vars:

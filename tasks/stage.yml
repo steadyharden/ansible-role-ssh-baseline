@@ -156,11 +156,12 @@
       changed_when: false
       check_mode: false
   rescue:
-    - name: Fail with the validator output; nothing live was changed
+    - name: Fail with the validator output; no live SSH file was changed
       ansible.builtin.fail:
         msg: >-
-          sshd rejected the candidate configuration, so nothing was changed
-          on this host (no snapshot, no timer, no live file written).
+          sshd rejected the candidate configuration, so the SSH change was not
+          made (no snapshot, no timer, no live SSH file written; packages and role
+          helpers may already be installed).
           sshd -t output:
           {{ sshb_stage_validate.stderr | default('') | trim or
              sshb_stage_validate.stdout | default('') | trim or

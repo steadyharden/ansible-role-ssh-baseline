@@ -112,6 +112,31 @@
     label: "{{ item.item }}"
   when: sshb_allow_groups | length > 0
 
+# The snapshot and the restore copy regular files. A symlinked sshd_config or
+# drop-in would be replaced by a regular file on publish and restored as one, so
+# the role refuses it before anything is changed. Read-only; safe in check mode.
+- name: Look for symlinks among the SSH files the role manages
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+  register: sshb_managed_links
+  loop:
+    - "{{ sshb_sshd_config }}"
+    - "{{ sshb_sshd_config_d }}/00-steadyharden.conf"
+
+- name: Assert the managed SSH files are not symlinks
+  ansible.builtin.assert:
+    that:
+      - not (item.stat.islnk | default(false))
+    fail_msg: >-
+      {{ item.item }} is a symlink. The role does not manage symlinked SSH
+      configuration files: replace it with a regular file (or point the role at
+      the real file) and run again. No SSH change was made.
+    success_msg: "{{ item.item }} is not a symlink."
+  loop: "{{ sshb_managed_links.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
 - name: Validate the current sshd configuration
   ansible.builtin.command: sshd -t
   register: sshb_sshd_t

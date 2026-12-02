@@ -1,8 +1,21 @@
 # Molecule Proxmox scenario (build-plan task A9)
 
 Runs the role on real Proxmox VMs (linked clones of the lab templates) and
-proves a fresh key login over the network, that password login is refused,
-and that the login still works after a reboot.
+checks a fresh key login over the network, that a key-less password attempt
+does not get in, that the effective sshd settings disable passwords and root
+login, and that the login still works after a reboot.
+
+What the checks actually do (`verify.yml`):
+
+- **Key login:** a real `ssh ... true` with `BatchMode`, run from the
+  controller, before and after the reboot.
+- **Password check:** this is not a real password attempt. It runs `ssh` with
+  `BatchMode=yes`, public-key auth off and no password supplied, and passes on
+  any nonzero exit (it cannot tell a refusal from a network error). The later
+  `sshd -T` assertions (`passwordauthentication no`, `permitrootlogin no`) are
+  what check the global setting.
+- **Listener (Ubuntu only here):** `ss` must show exactly one process name on
+  the SSH port, and it must be `sshd`.
 
 ## Prerequisites
 
@@ -13,12 +26,11 @@ and that the login still works after a reboot.
 - Environment variables from three untracked files (never commit them, never
   print their values):
   - `~/.config/steadyharden/proxmox.env` — `PROXMOX_HOST`, `PROXMOX_USER`,
-    `PROXMOX_TOKEN_ID`, `PROXMOX_TOKEN_SECRET` (API auth), `PROXMOX_NODE`
-    (node name), `PROXMOX_STORAGE` (template storage; linked clones share
-    it, so it is not passed to the clone), `PROXMOX_BRIDGE` (the bridge the
-    templates' NICs attach to; the clones inherit it), and
-    `PROXMOX_VALIDATE_CERTS` (default `true`; the lab sets it to `false`
-    while the API serves a self-signed cert).
+    `PROXMOX_TOKEN_ID`, `PROXMOX_TOKEN_SECRET` (API auth; required, `create`
+    and `destroy` fail if one is empty), `PROXMOX_NODE` (node name), and
+    `PROXMOX_VALIDATE_CERTS` (certificate verification; unset or empty means
+    on, only an explicit `false`, `no`, `0` or `off` turns it off, for a lab
+    API with a self-signed cert).
   - `~/.config/steadyharden/lab.env` — `SHB_TEST_NET` (first three octets),
     `SHB_TEST_GW`, `SHB_TEST_FIRST`, `SHB_TEST_LAST` (the static test block,
     at most 10 addresses). `SHB_TEST_PREFIX` is optional and defaults to
@@ -31,10 +43,34 @@ and that the login still works after a reboot.
     `SHB_TEST_TEMPLATE_AL2023`; plus `SHB_TEST_POOL` (target pool for the
     clones, default `molecule-test`).
 
-Every variable above has a documentation-range example default in
-`molecule.yml` / `create.yml` (for example `192.0.2.0/24`, `pve-node`,
-`local-lvm`, `vmbr0`), so nothing lab-specific is committed. Only the
-SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX clone VMID guard range is committed, as a safety guard.
+Inputs fall into three groups; nothing lab-specific is committed:
+
+- **Required, no default:** the four API variables and one
+  `SHB_TEST_TEMPLATE_<NAME>` per platform you run. `SHB_TEST_NET`,
+  `SHB_TEST_GW`, `SHB_TEST_FIRST` and `SHB_TEST_LAST` fall back to
+  documentation-range examples (`192.0.2`, `192.0.2.1`, `110`, `119`), which
+  will not reach a real lab, so set them.
+- **With a documented default:** `PROXMOX_NODE` (`pve-node`), `SHB_TEST_POOL`
+  (`molecule-test`), `SHB_TEST_PREFIX` (`24`), `PROXMOX_VALIDATE_CERTS`
+  (verify on).
+- **Inherited, not set by the harness:** the storage and bridge come from the
+  template (linked clones share its storage and keep its NIC), so
+  `PROXMOX_STORAGE` and `PROXMOX_BRIDGE` are not read by `create.yml`. The
+  clone VMIDs (SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX guard range) are fixed in `molecule.yml`.
+
+### VM ownership
+
+The harness only reconfigures and destroys VMs it created itself:
+
+- `create.yml` looks up every clone VMID first and **fails if it is already in
+  use** (including a leftover tagged VM; run `molecule destroy -s proxmox`
+  first). Nothing is created or changed in that case.
+- Each clone gets the tag `shb_molecule` and is checked to be in the
+  `SHB_TEST_POOL` pool before it is started.
+- `destroy.yml` stops and removes only VMs that carry that tag **and** sit in
+  that pool. A VM that exists in the VMID range without them is reported and
+  left alone. A clone that failed between the clone and the tagging step is
+  untagged and is therefore not removed automatically; remove it by hand.
 
 ## Rollback scenario (`molecule/proxmox-rollback`)
 
@@ -61,8 +97,10 @@ switch end to end (the helper task files are in `molecule/proxmox-rollback/tasks
      before arming, so it can no longer be the armed-lockout case.)
 2. **Cycle 1 verify** (~200 s): the timer fired; fresh key login works;
    the snapshot has `COMPLETE`, `ROLLBACK_DONE`, no `COMMITTED`; status is
-   `rolled-back`; the drop-in matches that snapshot; exactly one `sshd`
-   owns the port.
+   `rolled-back`; the drop-in matches that snapshot; the listener check
+   passes. That shared proof allows only the process names the case lists
+   (default: just `sshd`; Case C also allows systemd PID 1 while `ssh.socket`
+   is active).
 3. **Re-run allowed:** with status `rolled-back` the role runs again
    (the timer guard allows it) and finds the host already converged.
 4. **Cycle 2, interrupted run:** a real `sshb-rollback --begin` (so
@@ -85,8 +123,8 @@ switch end to end (the helper task files are in `molecule/proxmox-rollback/tasks
    enabled, the controller is not banned and is back in `ignoreip`, and a
    fresh login works. The ban expires after 777 s on its own, so the VM
    cannot stay locked out.
-6. **Case B, failure mid socket switch (Ubuntu 24.04/26.04 only; other
-   platforms print a skip message):** the test puts the host back on
+6. **Case B, failure mid socket switch (needs Ubuntu 24.04+ and an available
+   `ssh.socket` unit; other hosts print a skip message):** the test puts the host back on
    `ssh.socket`, then installs a test drop-in whose `ExecStartPre` fails
    `ssh.service` only while `ssh.socket` is disabled (the role's standalone
    start). The socket switch fails inside the locked `sshb-rollback --apply`
@@ -114,12 +152,11 @@ switch end to end (the helper task files are in `molecule/proxmox-rollback/tasks
    configuration from <snapshot>` and `rollback complete`; the snapshot has
    `ROLLBACK_DONE` and no `COMMITTED`; status `rolled-back`; `diff -r` of
    `sshd_config.d` and `diff` of `sshd_config` against the snapshot are
-   empty; a fresh key login from the controller works; exactly one process
-   owns port 22; `nftables.service` is still not enabled. The host stays
-   healthy for any later case. The only risk this case adds on Ubuntu is that
-   the rollback restarts `ssh.service` while `ssh.socket` is active (see
-   residual risks in the change summary); first run: ask for the Ubuntu
-   output.
+   empty; a fresh key login from the controller works; the listener check
+   passes (one `sshd`, plus systemd PID 1 only while `ssh.socket` is active);
+   `nftables.service` is still not enabled. The host stays healthy for any
+   later case. On Ubuntu the rollback restarts `ssh.service` while
+   `ssh.socket` may be active, which is why systemd PID 1 is tolerated.
 
 Every role include in this scenario passes the same `sshb_fail2ban_ignoreip`
 (loopback plus the controller address read from `SSH_CONNECTION`), except
@@ -129,11 +166,14 @@ of about two minutes, plus the baseline converge and VM create/destroy);
 keep it well under 40.
 
 **Summary requirement.** The job that records a run must state which tree was
-tested, so an audit can match it to a commit: `git rev-parse HEAD`, the output
-of `git status --short`, and a hash of the dirty tree,
-`git ls-files -m -o --exclude-standard | sort | xargs shasum | shasum`. The
-last play of `molecule/proxmox-rollback/verify.yml` prints these three values
-(`HEAD`, `STATUS`, `DIRTY_TREE_HASH`); copy them into the summary.
+tested, so an audit can match it to a commit. The last play of
+`molecule/proxmox-rollback/verify.yml` prints one debug message with three
+lines: `HEAD=<git rev-parse HEAD>`, `STATUS=<git status --short, lines joined
+with ;>` and `DIRTY_TREE_HASH=<checksum>`. The checksum covers only the listed
+modified and untracked (not ignored) files' contents (`git ls-files -m -o
+--exclude-standard`, each file through `shasum`, then `shasum` of that list);
+it is not a hash of the whole tree and ignores deletions. Copy the three
+values into the summary.
 
 Run one platform the same way:
 
@@ -154,14 +194,29 @@ enough), prints the skipped packages, and carries on; cloud-init may stay at
 `status: error`. Recovery is gated on the VM's combined cloud-init status and
 log output matching all of: an EL/dnf platform (Rocky, Alma, Amazon Linux), a
 `package_upgrade` / `dnf upgrade` trace, and a `cannot install the best update
-candidate` / `nothing provides` / `best update candidate` message. A VM whose
-output does not match all three fails create. Both `done` and `degraded done`
-are accepted cloud-init completion statuses on every platform; the skew check
-above applies only on the error path (a VM whose status is not `done` or
-`degraded done`), where a Debian/Ubuntu VM can never match it. A VM that does match is treated as the known skew even if
-the output also holds an unrelated cloud-init error: that error does not fail
-create by itself, and create passes if the `dnf` retry succeeds. Only a
-failing retry fails create.
+candidate` / `nothing provides` / `best update candidate` message.
+
+- Accepted cloud-init statuses are `done`, `degraded done` and `error` (the
+  wait itself fails on anything else). `done` and `degraded done` pass on every
+  platform and never reach the skew heuristic.
+- The skew heuristic runs only on the error path, for a VM whose status is
+  `error`. On that path a VM whose output does not match all three conditions
+  fails create (a Debian/Ubuntu VM can never match).
+- A VM that does match is treated as the known skew even if the output also
+  holds an unrelated cloud-init error; create then passes if the `dnf` retry
+  succeeds, and only a failing retry fails create.
+- `--skip-broken` is a second attempt used only when `--nobest` failed with a
+  dependency-like message (`nothing provides`, `best update candidate`,
+  `broken dependencies`, `conflicting requests` or `Problem`); any other dnf
+  failure is not retried.
+
+## First-boot SSH banner and one reboot
+
+After starting a VM, `create.yml` waits up to 300 s for an `OpenSSH` banner on
+port 22. If it does not appear (a known first-boot network race on the Ubuntu
+26.04 template), the harness reboots that VM once and waits up to 300 s again;
+if the banner is still missing, create fails. A slower first boot on one
+platform is therefore usually that single reboot, not a hang.
 
 ## Running
 

@@ -8,13 +8,16 @@
   gather_facts: false
   module_defaults:
     group/community.proxmox.proxmox:
-      # Follows PROXMOX_VALIDATE_CERTS (default true); the lab sets it to
-      # false while its API serves a self-signed certificate.
-      validate_certs: "{{ lookup('ansible.builtin.env', 'PROXMOX_VALIDATE_CERTS') | default(true) | bool }}"
+      # Follows PROXMOX_VALIDATE_CERTS. Unset or empty means true; only an
+      # explicit false/no/0/off turns verification off (a lab with a
+      # self-signed API certificate).
+      validate_certs: "{{ (lookup('ansible.builtin.env', 'PROXMOX_VALIDATE_CERTS') | trim | lower) not in ['false', 'no', '0', 'off'] }}"
   vars:
     sshb_vmid_guard_min: "{{ lookup('ansible.builtin.env', 'SHB_TEST_VMID_MIN') | int }}"
     sshb_vmid_guard_max: "{{ lookup('ansible.builtin.env', 'SHB_TEST_VMID_MAX') | int }}"
     sshb_node: "{{ lookup('ansible.builtin.env', 'PROXMOX_NODE') | default('pve-node', true) }}"
+    sshb_pool: "{{ lookup('ansible.builtin.env', 'SHB_TEST_POOL') | default('molecule-test', true) }}"
+    sshb_owner_tag: shb_molecule
   tasks:
     - name: Assert every clone VMID is inside the SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX guard range
       ansible.builtin.assert:
@@ -38,9 +41,45 @@
         - PROXMOX_TOKEN_ID
         - PROXMOX_TOKEN_SECRET
 
+    - name: Look up each clone VMID
+      community.proxmox.proxmox_vm_info:
+        vmid: "{{ item.vmid }}"
+        config: current
+      register: sshb_vm_lookup
+      loop: "{{ molecule_yml.platforms }}"
+      loop_control:
+        label: "molecule-{{ item.name }} ({{ item.vmid }})"
+
+    - name: Pick only the VMs this harness created
+      # Owned = exists, carries the harness tag and sits in the test pool.
+      # Anything else in the VMID range (a pre-existing or untagged VM) is
+      # left alone.
+      ansible.builtin.set_fact:
+        sshb_owned: >-
+          {{ sshb_owned | default([]) + ([item.item] if owned else []) }}
+        sshb_skipped: >-
+          {{ sshb_skipped | default([]) + ([item.item] if (item.proxmox_vms | length > 0 and not owned) else []) }}
+      vars:
+        owned: >-
+          {{ item.proxmox_vms | length == 1
+             and sshb_owner_tag in ((item.proxmox_vms[0].config.tags | default('')) | replace(',', ';')).split(';')
+             and item.proxmox_vms[0].pool | default('') == sshb_pool }}
+      loop: "{{ sshb_vm_lookup.results }}"
+      loop_control:
+        label: "molecule-{{ item.item.name }} ({{ item.item.vmid }})"
+
+    - name: Report VMs that were left alone
+      ansible.builtin.debug:
+        msg: >-
+          VMID {{ item.vmid }} ({{ item.name }}) exists but is not a harness-created VM
+          (no {{ sshb_owner_tag }} tag or not in pool {{ sshb_pool }}); it was not touched.
+      loop: "{{ sshb_skipped | default([]) }}"
+      loop_control:
+        label: "{{ item.vmid }}"
+
     - name: Hard-stop the VM
-      # failed_when: false so a VM that is already gone (for example after a
-      # failed create) does not abort the rest of the cleanup.
+      # failed_when: false so a VM that is already gone does not abort the
+      # rest of the cleanup.
       community.proxmox.proxmox_kvm:
         node: "{{ sshb_node }}"
         vmid: "{{ item.vmid }}"
@@ -49,7 +88,7 @@
         force: true
         timeout: 300
       failed_when: false
-      loop: "{{ molecule_yml.platforms }}"
+      loop: "{{ sshb_owned | default([]) }}"
       loop_control:
         label: "molecule-{{ item.name }}"
 
@@ -60,7 +99,7 @@
         name: "molecule-{{ item.name }}"
         state: absent
         timeout: 300
-      loop: "{{ molecule_yml.platforms }}"
+      loop: "{{ sshb_owned | default([]) }}"
       loop_control:
         label: "molecule-{{ item.name }}"
 
