@@ -96,6 +96,11 @@
           after:
           {{ sshb_rb_state.after_rerun }}
 
+    # The re-run applied the role successfully, so its unattended-upgrades
+    # configuration is in place (it is not part of the SSH rollback).
+    - name: Check that the security origin is allowed for unattended upgrades
+      ansible.builtin.include_tasks: tasks/unattended_origins.yml
+
 # ---------------------------------------------------------------------------
 # Cycle 2: interrupted run with a real transaction
 # ---------------------------------------------------------------------------

@@ -1,0 +1,58 @@
+---
+# Proves the role's unattended-upgrades config allows the security archive.
+# Runs only after a successful role run (the config is not part of the SSH
+# rollback). Output is registered and never printed; the asserts show booleans.
+- name: Check the unattended-upgrades security origin
+  when: ansible_facts['os_family'] == 'Debian'
+  block:
+    - name: Refresh the package lists
+      ansible.builtin.apt:
+        update_cache: true
+      changed_when: false
+      no_log: true
+
+    - name: Run unattended-upgrade as a dry run with debug output
+      ansible.builtin.command: timeout 300 unattended-upgrade --dry-run -d
+      register: sshb_rb_uu
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Read the apt policy of the installed packages
+      ansible.builtin.command: apt-cache policy
+      register: sshb_rb_policy
+      changed_when: false
+      no_log: true
+
+    - name: Assert the security origin is allowed and the archive is present
+      vars:
+        sshb_rb_uu_text: "{{ sshb_rb_uu.stdout }}\n{{ sshb_rb_uu.stderr }}"
+        sshb_rb_allowed_line: "{{ sshb_rb_uu_text | regex_search('Allowed origins are:[^\\n]*') | default('', true) }}"
+        sshb_rb_codename: "{{ ansible_facts['distribution_release'] }}"
+        sshb_rb_allowed_ok: >-
+          {{ ('label=Debian-Security' in sshb_rb_allowed_line
+              and (sshb_rb_codename ~ '-security') in sshb_rb_allowed_line)
+             if ansible_facts['distribution'] == 'Debian'
+             else (sshb_rb_codename ~ '-security') in sshb_rb_allowed_line }}
+        sshb_rb_archive_ok: >-
+          {{ (sshb_rb_policy.stdout_lines
+                | select('search', 'n=' ~ sshb_rb_codename ~ '-security')
+                | select('search', 'l=Debian-Security') | list | length > 0)
+             if ansible_facts['distribution'] == 'Debian'
+             else (sshb_rb_policy.stdout_lines
+                | select('search', 'o=Ubuntu')
+                | select('search', 'a=' ~ sshb_rb_codename ~ '-security') | list | length > 0) }}
+        sshb_rb_broad: >-
+          {{ sshb_rb_allowed_line is search('-updates|-backports|-proposed') }}
+      ansible.builtin.assert:
+        that:
+          - sshb_rb_uu.rc is defined
+          - sshb_rb_allowed_ok | bool
+          - sshb_rb_archive_ok | bool
+          - not (sshb_rb_broad | bool)
+        quiet: true
+        fail_msg: >-
+          allowed_pattern_present={{ sshb_rb_allowed_ok | bool }},
+          security_archive_present={{ sshb_rb_archive_ok | bool }},
+          broader_origin_present={{ sshb_rb_broad | bool }}
+        success_msg: "allowed_pattern_present=true, security_archive_present=true"

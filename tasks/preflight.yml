@@ -54,6 +54,7 @@
   register: sshb_admin_passwd
   changed_when: false
   check_mode: false
+  no_log: true
   failed_when: false
   loop: "{{ sshb_admin_users }}"
   loop_control:
@@ -73,20 +74,32 @@
   ansible.builtin.stat:
     path: "{{ item.stdout.split(':')[5] }}/.ssh/authorized_keys"
   register: sshb_admin_keys
+  no_log: true
   loop: "{{ sshb_admin_passwd.results }}"
   loop_control:
     label: "{{ item.item }}"
 
-- name: Assert every admin user has a non-empty authorized_keys file
-  ansible.builtin.assert:
-    that:
-      - item.stat.exists
-      - item.stat.size | int > 0
-    fail_msg: "Add a key for {{ item.item.item }} first."
-    success_msg: "{{ item.item.item }} has a non-empty authorized_keys file."
+# Reduce the stat results to user name and a boolean so the assertion below
+# cannot print account records or home paths.
+- name: Summarize which admin users have a non-empty authorized_keys file
+  ansible.builtin.set_fact:
+    sshb_admin_key_summary: >-
+      {{ sshb_admin_key_summary | default([]) +
+         [{'user': item.item.item,
+           'key_present': (item.stat.exists | bool) and (item.stat.size | default(0) | int > 0)}] }}
   loop: "{{ sshb_admin_keys.results }}"
   loop_control:
     label: "{{ item.item.item }}"
+
+- name: Assert every admin user has a non-empty authorized_keys file
+  ansible.builtin.assert:
+    that:
+      - item.key_present
+    fail_msg: "Add a key for {{ item.user }} first. (user={{ item.user }}, key_present={{ item.key_present }})"
+    success_msg: "{{ item.user }} has a non-empty authorized_keys file."
+  loop: "{{ sshb_admin_key_summary }}"
+  loop_control:
+    label: "{{ item.user }}"
 
 - name: Look up the groups of each admin user
   ansible.builtin.command: "id -Gn {{ item }}"

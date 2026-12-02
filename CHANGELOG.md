@@ -17,6 +17,28 @@ record why the current design is what it is.
 
 Harness: the proxmox-rollback case C verify now waits for a new boot id (not just any login) after the reboot, probing with a controller-side ssh command that retries reliably, then resets the connection and waits for Ansible's own login, so a slow shutdown cannot hand it the old sshd.
 
+### Fixed
+
+- Debian automatic updates now match the security archive by origin, codename
+  and label (`Origins-Pattern`), which works with the `oldstable-security` and
+  `stable-security` suites of Debian 12 and 13. Only security patterns are
+  allowed unless `sshb_auto_updates_security_only` is `false`. Ubuntu output is
+  unchanged.
+- Preflight no longer prints account records or home paths when an admin key
+  is missing; it reports only the user and whether a key is present.
+
+### Docs
+
+- README: rollback unban wording covers both branches (complete ban record,
+  known controller address) and calls unbanning best effort; the nftables
+  table is created at the first ban; `--commit` records `COMMITTED` before
+  stopping the timer; new Known limitation about manual rollback and bans.
+
+### Harness
+
+- proxmox-rollback verify checks on Debian and Ubuntu that the unattended
+  upgrade config allows the security origin.
+
 ### Safety
 
 - fail2ban rollback no longer unbans older bans of a jail whose ban list could

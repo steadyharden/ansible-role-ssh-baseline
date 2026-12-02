@@ -6,14 +6,26 @@
 #clear Unattended-Upgrade::Origins-Pattern;
 #clear Unattended-Upgrade::Allowed-Origins;
 
-// ${distro_id} and ${distro_codename} expand per distro (Ubuntu:noble-security,
-// Debian:bookworm-security, ...).
+{% if ansible_facts['distribution'] == 'Debian' %}
+// Debian: the security archive's suite is oldstable-security or
+// stable-security, so match on the origin, codename and label instead of the
+// suite. ${distro_codename} expands to the release (bookworm, trixie).
+Unattended-Upgrade::Origins-Pattern {
+        "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
+        "origin=Debian,codename=${distro_codename},label=Debian-Security";
+{%- if not (sshb_auto_updates_security_only | bool) %}
+        "origin=Debian,codename=${distro_codename}-updates";
+{%- endif %}
+};
+{% else %}
+// ${distro_id} and ${distro_codename} expand per distro (Ubuntu:noble-security).
 Unattended-Upgrade::Allowed-Origins {
         "${distro_id}:${distro_codename}-security";
 {%- if not (sshb_auto_updates_security_only | bool) %}
         "${distro_id}:${distro_codename}-updates";
 {%- endif %}
 };
+{% endif %}
 
 Unattended-Upgrade::Automatic-Reboot "{{ sshb_auto_reboot | bool | ternary('true', 'false') }}";
 Unattended-Upgrade::Automatic-Reboot-Time "{{ sshb_auto_reboot_time }}";

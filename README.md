@@ -293,21 +293,24 @@ missing, in the same step as fail2ban and before the rollback timer is armed.
 It does **not** start or enable `nftables.service` (a freshly installed one
 is disabled again, not stopped): its default ruleset flushes the ruleset,
 which could cut SSH. fail2ban's action creates its own table, chain and set
-when the jail starts, so no service is needed. The role never installs or
+on demand, when it bans the first address, so no service is needed. The role never installs or
 enables firewalld and ships no nftables ruleset.
 
 *Coexistence with ufw and firewalld.* The role works alongside both. It does
 not enable or start `nftables.service`, does not edit `/etc/nftables.conf`
 (whose default `flush ruleset` would wipe ufw's or firewalld's rules), and
 does not flush or replace any existing ruleset. The only nftables state it
-causes is fail2ban's own table, which fail2ban's ban action adds when the
-jail starts. Ubuntu hosts with ufw installed keep behaving as before, and an
+causes is fail2ban's own table, which fail2ban's ban action adds at the
+first ban. Ubuntu hosts with ufw installed keep behaving as before, and an
 EL host whose firewalld already runs (often on the nftables backend) is left
 alone. A rollback
 puts the jail file back as it was: it removes
 `/etc/fail2ban/jail.d/steadyharden.local` if it did not exist before the run,
-or restores the earlier `steadyharden.local` if it did. It unbans the addresses
-banned during the run, but leaves the `nftables` package installed.
+or restores the earlier `steadyharden.local` if it did. Unbanning is best
+effort. With a complete ban record, it removes the bans added after the
+snapshot, even when the controller address is not known. With a known
+controller address, it unbans that address in every jail, even if it was banned
+before the run. The `nftables` package stays installed.
 
 ### TCP forwarding, ProxyJump and VS Code Remote SSH
 
@@ -456,10 +459,12 @@ In order, it:
 
 - when a fail2ban state was recorded in the snapshot, puts the fail2ban jail
   (`/etc/fail2ban/jail.d/steadyharden.local`) back from it, or removes it if it
-  did not exist before; unbans, best effort, only the addresses banned
-  since the snapshot (bans that existed before the run stay, and so do all
-  bans of a jail whose list could not be read at snapshot time), and always
-  the controller's own address when it is known and banned; then restores fail2ban's previous state
+  did not exist before; unbans, best effort, the addresses banned since the
+  snapshot when the ban record is complete (other earlier bans stay, and so do
+  all bans of a jail whose list could not be read at snapshot time, and this
+  works even without a known controller address), and the controller's own
+  address in every jail when it is known and banned, even if it was banned
+  before the run; then restores fail2ban's previous state
   (restarted if it was running, stopped if not, and disabled if it was not
   enabled). A fail2ban the run had just installed was recorded as not
   running and not enabled, so it is stopped and disabled again. This step is
@@ -541,7 +546,7 @@ these modes, all under one lock:
 | `--apply --seconds N --stage DIR [--socket] [--fail2ban]` | The whole host-side change in one locked run (see above); prints `SNAPSHOT=<dir>`. |
 | `--begin --seconds N [--socket] [--fail2ban]` | Snapshot, arm the timer, move `LATEST` only (no publish); prints `SNAPSHOT=<dir>`. Used by the Proxmox test harness, not by the role. |
 | `--check SNAPSHOT` | Exit 0 only while SNAPSHOT is the `ACTIVE` transaction and still pending with its own timer. |
-| `--commit SNAPSHOT` | Stop the timer and record `COMMITTED`; refuses (exit 20, 21, 22, 27 or 28) unless the transaction is `ACTIVE`, applied and still pending (exit 20 if the rollback was already dispatched). Exit 23: committed, but the timer is still active. An already committed snapshot can succeed again immediately. |
+| `--commit SNAPSHOT` | Record `COMMITTED` durably, then stop the timer; refuses (exit 20, 21, 22, 27 or 28) unless the transaction is `ACTIVE`, applied and still pending (exit 20 if the rollback was already dispatched). Exit 23: committed, but the timer is still active. An already committed snapshot can succeed again immediately. |
 | `--boot` | Roll back an uncommitted `ACTIVE` snapshot (run by `sshb-rollback-boot.service` at boot). |
 | `--status` | Print `none`, `pending`, `running`, `rolled-back`, `rollback-failed` or `unresolved`. |
 | `[--timer] [SNAPSHOT]` | Roll back (what the timer runs). |
@@ -552,7 +557,8 @@ If you hit a problem, please open a GitHub issue with the failure output
 ## Known limitations
 
 - If fail2ban is running but its status check fails when the snapshot is
-  taken, rollback leaves bans alone apart from unbanning the controller. If a
+  taken, rollback leaves bans alone apart from unbanning the controller
+  (best effort). If a
   single jail's query fails then, rollback leaves that jail's bans alone apart
   from the controller. The controller address is the one the role read from
   `SSH_CONNECTION`; without one (no SSH connection) nothing is unbanned.
@@ -564,6 +570,8 @@ If you hit a problem, please open a GitHub issue with the failure output
   staging.
 - Interrupted restores resume from the retained snapshot on boot or manual
   retry.
+- A manual rollback compares current bans with the chosen snapshot, so it can
+  remove bans added after the original run ended.
 - Concurrent runs against the same host are unsupported.
 - Non-SSH file backups (`<file>.<pid>.<date>@<time>~`, `*.removed~`) are not
   restored by `sshb-rollback` and are never pruned. This includes the backups
