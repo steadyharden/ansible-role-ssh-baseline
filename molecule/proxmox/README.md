@@ -86,8 +86,11 @@ switch end to end (the helper task files are in `molecule/proxmox-rollback/tasks
    platforms print a skip message):** the test puts the host back on
    `ssh.socket`, then installs a test drop-in whose `ExecStartPre` fails
    `ssh.service` only while `ssh.socket` is disabled (the role's standalone
-   start). The socket switch fails after the socket was stopped and
-   disabled. After ~200 s: `ssh.socket` is active and enabled again,
+   start). The socket switch fails inside the locked `sshb-rollback --apply`
+   run, after the socket was stopped and disabled; the role's task "Apply the
+   change under the rollback lock and the armed dead man's switch" fails with
+   exit 1 and "switching ssh.socket failed" on stderr (the test asserts all
+   three). After ~200 s: `ssh.socket` is active and enabled again,
    `ssh.service` is not enabled, `socket-switched` was in the snapshot,
    `ROLLBACK_DONE`, one fresh login works. The injection also expires after
    170 s, an independent timer (`sshb-test-heal`, 330 s) removes it, and the

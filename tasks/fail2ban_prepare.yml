@@ -2,17 +2,14 @@
 # Probe whether the fail2ban step needs the rollback transaction. Read-only:
 # the pre-change fail2ban state (jail copy, was-active, was-enabled) is
 # recorded into the snapshot by 'sshb-rollback --begin --fail2ban', before the
-# timer is armed. fail2ban.yml (included from apply.yml while the transaction
-# is pending) writes the jail and starts the service.
-
-# sshb_f2b_was_running is the state BEFORE fail2ban.yml touches the service;
-# fail2ban.yml restarts on "was running and the jail changed", never on the
-# changed flag of the enable task. A fresh install was stopped again by
-# fail2ban_install.yml, so it counts as not running (its start reads the jail).
+# timer is armed. The locked 'sshb-rollback --apply' run (apply.yml) then
+# writes the jail and starts the service; whether it restarts or starts is
+# decided there from that same record (was-active), not from a fact read here.
+# A fresh install was stopped again by fail2ban_install.yml, so it counts as
+# not running (its start reads the jail).
 - name: Assume the fail2ban step needs no rollback timer
   ansible.builtin.set_fact:
     sshb_fail2ban_change_needed: false
-    sshb_f2b_was_running: false
 
 - name: Probe for fail2ban changes
   when:
@@ -54,7 +51,3 @@
              or sshb_f2b_jail_probe.failed | default(false)
              or sshb_f2b_active.rc != 0
              or sshb_f2b_enabled.rc != 0 }}
-
-    - name: Remember whether fail2ban was running before this run
-      ansible.builtin.set_fact:
-        sshb_f2b_was_running: "{{ sshb_f2b_active.rc == 0 }}"

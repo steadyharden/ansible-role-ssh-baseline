@@ -3,45 +3,62 @@
 #
 # Transaction helper and dead man's switch for the SteadyHarden SSH baseline.
 # Every mode below runs under ONE host-side lock (flock on
-# {{ sshb_backup_root }}/.lock), so the role's checks, the commit and a firing
-# rollback are serialized: whichever takes the lock first wins, the other one
-# sees its marker.
+# {{ sshb_backup_root }}/.lock), so the role's checks, the apply burst, the
+# commit and a firing rollback are serialized. A rollback NEVER runs without
+# the lock: it waits for it. Everything that holds the lock while it mutates the
+# host (--apply) uses bounded timeouts, so the lock is always released.
 #
-# Modes (the role uses all of them; operators normally only need the last):
+# Modes (the role uses --apply, --check and --commit; operators normally only
+# need the last one):
+#   --apply --seconds N --stage DIR [--socket] [--fail2ban]
+#       The whole host-side change in ONE locked run. Ansible has already
+#       staged and validated the candidate in DIR (a stage.* directory below
+#       the backup root) and written nothing live. Under the lock this: checks
+#       the live files still match what was staged, takes a NEW uniquely named
+#       snapshot (sshd config, drop-ins, socket and fail2ban records), writes
+#       COMPLETE, records ACTIVE, arms the systemd-run timer, then switches
+#       ssh.socket (if asked), publishes the staged candidate (same bytes, only
+#       the Include path points at the live drop-in directory), installs the
+#       fail2ban jail and starts fail2ban, restarts sshd and finally writes
+#       APPLIED. The lock is released when the script exits, before the
+#       controller's fresh-login proof. Prints SNAPSHOT=<dir>.
 #   --begin --seconds N [--socket] [--fail2ban]
-#       Create a NEW, uniquely named snapshot of the sshd configuration (plus
-#       the socket and fail2ban records when asked), write its COMPLETE marker
-#       LAST, move LATEST, record it in ACTIVE, and arm the rollback timer
-#       (systemd-run) with it. Prints SNAPSHOT=<dir>. Refuses while another
-#       transaction is pending, running, failed or unresolved.
+#       Snapshot + ACTIVE + timer only (no publish). Used by tests.
 #   --check SNAPSHOT
-#       Exit 0 only while the transaction is still pending: COMPLETE, no
-#       ROLLBACK_STARTED/COMMITTED marker, timer still waiting.
-#   --run SNAPSHOT -- COMMAND...
-#       --check, then run COMMAND while still holding the lock.
+#       Exit 0 only while SNAPSHOT is the ACTIVE transaction and still
+#       pending: COMPLETE, no ROLLBACK_*/COMMITTED marker, and the timer that
+#       is waiting is the one armed for this snapshot.
 #   --commit SNAPSHOT
-#       Atomically: refuse (exit 20) if the rollback started or finished,
-#       otherwise write COMMITTED, stop the timer and its service, and clear
-#       ACTIVE. A rollback that fires later finds COMMITTED and does nothing.
+#       Under the lock: refuse unless SNAPSHOT is ACTIVE, APPLIED and still
+#       pending (timer waiting, rollback not started). Then write COMMITTED,
+#       stop the timer and its service, and clear ACTIVE.
 #   --status
 #       Print one word: none, pending, running, rolled-back, rollback-failed
-#       or unresolved (ACTIVE is set but nothing is armed, for example after a
-#       reboot lost the transient timer).
+#       or unresolved (ACTIVE is set but nothing is armed, for example after
+#       a reboot lost the transient timer).
+#   --boot
+#       Run by the persistent sshb-rollback-boot.service at boot: if an
+#       uncommitted ACTIVE snapshot exists, roll it back (a reboot lost the
+#       transient timer, so nothing else would).
 #   [--timer] [SNAPSHOT]
 #       Roll back (this is what the timer runs). Without SNAPSHOT the one
 #       LATEST points at is used. A snapshot without COMPLETE is refused.
 #
 # Exit codes: 0 ok, 1 error, 20 rollback already started/finished, 21 not
 # pending, 22 snapshot not complete, 23 could not stop the timer, 24 another
-# transaction is not finished, 25 flock missing, 26 lock timeout.
+# transaction is not finished, 25 flock missing, 26 lock timeout, 27 snapshot
+# is not the ACTIVE transaction or the timer belongs to another one, 28 the
+# apply burst did not finish (no APPLIED marker), 29 bad --stage directory,
+# 30 live files changed since they were staged.
 #
 # Rollback: restores the snapshot into a staging directory next to the live
 # files, relabels (SELinux), validates with sshd -t, then swaps it in with
-# rename(2) and only then restarts ssh. When the armed run also switched
-# ssh.socket activation the 'socket-switched' marker makes it revert that
-# switch. fail2ban is put back from the snapshot's fail2ban/ record (best
-# effort, never blocks the sshd restore). Markers in the snapshot:
-# ROLLBACK_STARTED, then ROLLBACK_DONE or ROLLBACK_FAILED.
+# rename(2) (the live copy is kept until the swap is complete) and only then
+# restarts ssh. When the armed run also switched ssh.socket activation the
+# 'socket-switched' marker makes it revert that switch. fail2ban is put back
+# from the snapshot's fail2ban/ record (best effort, never blocks the sshd
+# restore). Markers in the snapshot: APPLIED, ROLLBACK_STARTED, then
+# ROLLBACK_DONE or ROLLBACK_FAILED, or COMMITTED.
 # Output lands in the journal:
 #   journalctl -u sshb-rollback.service
 
@@ -77,6 +94,11 @@ log_status() {
   systemctl status "$1" --no-pager 2>&1 | sed 's/^/sshb-rollback:   /'
 }
 
+# Bounded systemctl: a hung unit must not hold the lock past the timer.
+tsys() {
+  timeout 60 systemctl "$@"
+}
+
 # fd 9 is the lock. Children are started with 9>&- where they could outlive us.
 take_lock() {
   command -v flock >/dev/null 2>&1 || die 25 "flock is missing (install util-linux)."
@@ -100,6 +122,11 @@ resolve_snapshot() {
 timer_pending() {
   [[ "$(systemctl show -p ActiveState --value "${timer_unit}" 2>/dev/null)" == "active" \
      && "$(systemctl show -p SubState --value "${timer_unit}" 2>/dev/null)" == "waiting" ]]
+}
+
+# The armed timer carries the snapshot path in its description (--begin).
+timer_belongs_to() {
+  systemctl show -p Description --value "${timer_unit}" 2>/dev/null | grep -qF -- "$1"
 }
 
 service_busy() {
@@ -135,17 +162,22 @@ write_file() {
   printf '%s\n' "$2" > "${tmp}" && mv -f -- "${tmp}" "$1"
 }
 
-# Exit unless snapshot $1 is still pending (caller holds the lock).
+# Exit unless snapshot $1 is the ACTIVE transaction and still pending: its
+# timer is waiting and was armed for this very snapshot (caller holds the lock).
 require_pending() {
   local st
   st="$(snapshot_state "$1")"
   case "${st}" in
-    pending) return 0 ;;
+    pending) ;;
     started | rolled-back | rollback-failed | running)
       die 20 "the rollback of ${1} has started or finished (state: ${st}); the host may be back on its previous configuration. Nothing was changed by this step." ;;
     incomplete) die 22 "snapshot ${1} has no COMPLETE marker; refusing." ;;
     *) die 21 "the rollback transaction for ${1} is not pending (state: ${st}); the timer is gone or its deadline passed. Nothing was changed by this step." ;;
   esac
+  [[ "$(active_snapshot)" == "$1" ]] \
+    || die 27 "${1} is not the ACTIVE transaction (ACTIVE: '$(active_snapshot)'); refusing."
+  timer_belongs_to "$1" \
+    || die 27 "the waiting ${timer_unit} was not armed for ${1}; refusing."
 }
 
 mode_status() {
@@ -176,20 +208,11 @@ record_fail2ban() {
   : > "${d}/recorded"
 }
 
-mode_begin() {
-  local seconds="" want_socket=0 want_f2b=0 st a
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --seconds) seconds="${2:-}"; shift ;;
-      --socket) want_socket=1 ;;
-      --fail2ban) want_f2b=1 ;;
-      *) die 1 "unknown --begin option '$1'." ;;
-    esac
-    shift
-  done
-  [[ "${seconds}" =~ ^[0-9]+$ && "${seconds}" -ge 30 ]] || die 1 "--seconds needs a number of at least 30."
-  take_lock 60
+# ---- snapshot + arm (caller holds the lock) ------------------------------
 
+# Sets: snap. Needs: seconds want_socket want_f2b.
+begin_core() {
+  local st a
   a="$(active_snapshot)"
   if [[ -n "${a}" ]]; then
     st="$(snapshot_state "${a}")"
@@ -201,7 +224,16 @@ mode_begin() {
   if timer_pending || service_busy; then
     die 24 "a ${timer_unit} is pending or ${rb_unit} is running; not starting another transaction."
   fi
-  # Leftover elapsed or failed units of a finished transaction block the unit name.
+  # A FAILED rollback unit means an earlier rollback did not finish: refuse
+  # instead of clearing the evidence.
+  if [[ "$(systemctl is-failed "${rb_unit}" 2>/dev/null)" == "failed" ]]; then
+    local fa
+    fa="$(active_snapshot)"
+    if [[ -z "${fa}" || ! -e "${fa}/ROLLBACK_DONE" && ! -e "${fa}/COMMITTED" ]]; then
+      die 24 "${rb_unit} is in the failed state; look at 'journalctl -u ${rb_unit}', repair, then 'systemctl reset-failed ${rb_unit}'."
+    fi
+  fi
+  # Leftover elapsed units of a finished transaction block the unit name.
   systemctl stop "${timer_unit}" "${rb_unit}" >/dev/null 2>&1 || true
   systemctl reset-failed "${timer_unit}" "${rb_unit}" >/dev/null 2>&1 || true
 
@@ -231,17 +263,38 @@ mode_begin() {
   date -u +%Y-%m-%dT%H:%M:%SZ > "${snap}/COMPLETE" || die 1 "cannot write COMPLETE."
   write_file "${active_file}" "${snap}" || die 1 "cannot record ACTIVE."
   armed=1
-  if ! systemd-run --unit=sshb-rollback --description="SteadyHarden ssh baseline rollback" \
+  if ! systemd-run --unit=sshb-rollback --description="SteadyHarden ssh baseline rollback ${snap}" \
        --on-active="${seconds}" "${self}" --timer "${snap}" 9>&-; then
     rm -f -- "${active_file}"
     armed=0
     die 1 "systemd-run could not arm the rollback timer."
   fi
-  if ! timer_pending; then
-    die 1 "the rollback timer is not waiting after arming (kept armed; run '${self} ${snap}' by hand if unsure)."
+  if ! timer_pending || ! timer_belongs_to "${snap}"; then
+    die 1 "the rollback timer is not waiting for ${snap} after arming (kept armed; run '${self} ${snap}' by hand if unsure)."
   fi
   # LATEST moves last, only for a complete, armed snapshot, and under the lock.
   write_file "${latest_file}" "${snap}" || log "WARN: could not move LATEST."
+}
+
+parse_begin_args() {
+  seconds="" want_socket=0 want_f2b=0 stage=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --seconds) seconds="${2:-}"; shift ;;
+      --stage) stage="${2:-}"; shift ;;
+      --socket) want_socket=1 ;;
+      --fail2ban) want_f2b=1 ;;
+      *) die 1 "unknown option '$1'." ;;
+    esac
+    shift
+  done
+  [[ "${seconds}" =~ ^[0-9]+$ && "${seconds}" -ge 30 ]] || die 1 "--seconds needs a number of at least 30."
+}
+
+mode_begin() {
+  parse_begin_args "$@"
+  take_lock 60
+  begin_core
   echo "SNAPSHOT=${snap}"
 }
 
@@ -251,19 +304,6 @@ mode_check() {
   require_pending "${snap}"
 }
 
-mode_run() {
-  local given="$1"
-  shift
-  [[ "${1:-}" == "--" ]] || die 1 "--run needs: --run SNAPSHOT -- COMMAND..."
-  shift
-  [[ $# -gt 0 ]] || die 1 "--run needs a command."
-  take_lock 60
-  resolve_snapshot "${given}"
-  require_pending "${snap}"
-  # The lock is held while the command runs; 9>&- keeps it from any daemon.
-  "$@" 9>&-
-}
-
 mode_commit() {
   take_lock 120
   resolve_snapshot "$1"
@@ -271,10 +311,11 @@ mode_commit() {
     log "${snap} is already committed."
     return 0
   fi
-  if [[ -e "${snap}/ROLLBACK_STARTED" || -e "${snap}/ROLLBACK_DONE" || -e "${snap}/ROLLBACK_FAILED" ]]; then
-    die 20 "the rollback of ${snap} started or finished before the commit; the host may be on its previous configuration. NOT committed."
-  fi
-  [[ -e "${snap}/COMPLETE" ]] || die 22 "snapshot ${snap} has no COMPLETE marker; refusing to commit."
+  # Exit 20/21/22/27: rollback started or finished, timer gone or elapsed,
+  # not complete, or not the ACTIVE transaction. A late commit never wins
+  # against a rollback whose deadline passed.
+  require_pending "${snap}"
+  [[ -e "${snap}/APPLIED" ]] || die 28 "the apply of ${snap} did not finish (no APPLIED marker); NOT committing."
   # COMMITTED first: a rollback that still fires finds it and does nothing.
   write_file "${snap}/COMMITTED" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" || die 1 "cannot write COMMITTED."
   if [[ "$(active_snapshot)" == "${snap}" ]]; then rm -f -- "${active_file}"; fi
@@ -287,7 +328,7 @@ mode_commit() {
   log "committed ${snap}; the rollback timer is stopped."
 }
 
-# ---- rollback -------------------------------------------------------------
+# ---- rollback helpers ------------------------------------------------------
 
 {% if ansible_facts['os_family'] == 'RedHat' %}
 selinux_mode="Disabled"
@@ -315,11 +356,205 @@ relabel() {
 }
 {% endif %}
 
+# Wait up to ~20 s for a TCP listener on the SSH port.
+wait_listener() {
+  for _ in $(seq 1 20); do
+    if [[ -n "$(ss -ltnH "( sport = :${port} )" 2>/dev/null)" ]]; then
+      log "a listener is up on port ${port}."
+      return 0
+    fi
+    sleep 1
+  done
+  log "ERROR: no listener on port ${port} after waiting."
+  return 1
+}
+
+listener_is_sshd() {
+  ss -ltnpH "( sport = :${port} )" 2>/dev/null | grep -qF '"sshd"'
+}
+
+# Wait up to ~20 s until the listener on the SSH port is sshd itself (not just
+# any process). While ssh.socket is active systemd owns the listening socket,
+# so any listener counts there.
+wait_sshd_listener() {
+  if systemctl is-active "${service}.socket" >/dev/null 2>&1; then
+    wait_listener
+    return $?
+  fi
+  for _ in $(seq 1 20); do
+    if listener_is_sshd && systemctl is-active "${service}.service" >/dev/null 2>&1; then
+      log "sshd (${service}.service) is listening on port ${port}."
+      return 0
+    fi
+    sleep 1
+  done
+  log "ERROR: ${service}.service is not the listener on port ${port} after waiting."
+  return 1
+}
+
+# ---- apply burst (caller holds the lock, timer is armed) -------------------
+
+# Refuse before anything happens unless the staged candidate is exactly what
+# Ansible validated and the live files are still the ones it was built from.
+check_stage() {
+  local given="$1" root_real real
+  root_real="$(realpath -e -- "${backup_root}" 2>/dev/null)"
+  real="$(realpath -e -- "${given}" 2>/dev/null)"
+  if [[ -z "${real}" || ! -d "${real}" || "$(dirname -- "${real}")" != "${root_real}" \
+        || "$(basename -- "${real}")" != stage.* ]]; then
+    die 29 "'${given}' is not a stage.* directory directly below ${backup_root}."
+  fi
+  [[ -f "${given}/sshd_config" && -f "${given}/sshd_config.orig" \
+     && -f "${given}/sshd_config.d/00-steadyharden.conf" ]] \
+    || die 29 "the stage directory ${given} is incomplete."
+  [[ "$(head -n 1 -- "${given}/sshd_config")" == "Include ${given}/sshd_config.d/*.conf" ]] \
+    || die 29 "the staged sshd_config does not start with the expected Include line."
+  cmp -s -- "${given}/sshd_config.orig" "${sshd_config}" \
+    || die 30 "${sshd_config} changed after it was staged; nothing was changed. Run the role again."
+  diff -rq -x 00-steadyharden.conf -- "${given}/sshd_config.d" "${sshd_config_d}" >/dev/null 2>&1 \
+    || die 30 "${sshd_config_d} changed after it was staged; nothing was changed. Run the role again."
+  if [[ "${want_f2b}" -eq 1 ]]; then
+    [[ -f "${given}/fail2ban/steadyharden.local" ]] || die 29 "the staged fail2ban jail is missing."
+  fi
+{% if ansible_facts['os_family'] == 'Debian' %}
+  install -d -m 0755 -o root -g root /run/sshd
+{% endif %}
+  timeout 30 sshd -t -f "${given}/sshd_config" || die 29 "the staged candidate fails 'sshd -t'; nothing was changed."
+}
+
+# Switch ssh.socket to a plain ssh.service. Established sessions survive.
+# Stopping the service BEFORE the socket, in one call, avoids an orphaned
+# socket-triggered sshd that would keep the port (captured on Ubuntu 24.04).
+socket_switch() {
+  tsys daemon-reload || return 1
+  tsys stop "${service}.service" "${service}.socket" || return 1
+  require_pending "${snap}"
+  tsys disable "${service}.socket" || return 1
+  # ASSUMPTION: leftover socket drop-ins and the .service.requires link live
+  # under /etc/systemd/system (dev-sec/ansible-collection-hardening #854/#941).
+  rm -rf -- "/etc/systemd/system/${service}.socket.d"
+  rm -f -- "/etc/systemd/system/${service}.service.requires/${service}.socket"
+  tsys daemon-reload || return 1
+  require_pending "${snap}"
+  tsys enable "${service}.service" || return 1
+  if ! tsys start "${service}.service"; then
+    if journalctl -u "${service}.service" -n 50 --no-pager 2>/dev/null | grep -qF 'Address already in use'; then
+      log "port ${port} is held by an orphaned sshd; killing the listener and retrying once"
+      local pid
+      for pid in $(ss -ltnpH "( sport = :${port} )" 2>/dev/null | grep -F '"sshd"' | grep -oE 'pid=[0-9]+' | cut -d= -f2); do
+        kill "${pid}" || true
+      done
+      sleep 1
+      require_pending "${snap}"
+{% if ansible_facts['os_family'] == 'Debian' %}
+      install -d -m 0755 -o root -g root /run/sshd
+{% endif %}
+      tsys reset-failed "${service}.service" >/dev/null 2>&1 || true
+      tsys start "${service}.service" || return 1
+    else
+      return 1
+    fi
+  fi
+  wait_sshd_listener
+}
+
+# Publish the staged candidate: the drop-in, then the main file with only the
+# Include path rewritten from the stage directory to the live drop-in
+# directory. Sets: published_changed.
+publish_candidate() {
+  local tmp cand
+  published_changed=0
+  if ! cmp -s -- "${stage}/sshd_config.d/00-steadyharden.conf" "${sshd_config_d}/00-steadyharden.conf"; then
+    tmp="${sshd_config_d}/.00-steadyharden.conf.sshb.$$"
+    install -m 0644 -o root -g root -- "${stage}/sshd_config.d/00-steadyharden.conf" "${tmp}" || return 1
+    mv -f -- "${tmp}" "${sshd_config_d}/00-steadyharden.conf" || { rm -f -- "${tmp}"; return 1; }
+    relabel "${sshd_config_d}/00-steadyharden.conf" || return 1
+    published_changed=1
+  fi
+  cand="$(mktemp "${sshd_config}.sshb.XXXXXX")" || return 1
+  { printf 'Include %s/*.conf\n' "${sshd_config_d}"; tail -n +2 -- "${stage}/sshd_config"; } > "${cand}" \
+    || { rm -f -- "${cand}"; return 1; }
+  if cmp -s -- "${cand}" "${sshd_config}"; then
+    rm -f -- "${cand}"
+  else
+    if ! chmod --reference="${sshd_config}" -- "${cand}" || ! chown --reference="${sshd_config}" -- "${cand}"; then
+      rm -f -- "${cand}"
+      return 1
+    fi
+    mv -f -- "${cand}" "${sshd_config}" || { rm -f -- "${cand}"; return 1; }
+    relabel "${sshd_config}" || return 1
+    published_changed=1
+  fi
+{% if ansible_facts['os_family'] == 'Debian' %}
+  install -d -m 0755 -o root -g root /run/sshd
+{% endif %}
+  timeout 30 sshd -t || { log "ERROR: the published configuration fails 'sshd -t'."; return 1; }
+}
+
+# Install the staged jail and (re)start fail2ban inside the armed window.
+# The pre-change state is already in the snapshot (record_fail2ban).
+apply_fail2ban() {
+  local jail_changed=0 tmp="${jail}.sshb.$$"
+  if ! cmp -s -- "${stage}/fail2ban/steadyharden.local" "${jail}"; then
+    install -m 0644 -o root -g root -- "${stage}/fail2ban/steadyharden.local" "${tmp}" || return 1
+    mv -f -- "${tmp}" "${jail}" || { rm -f -- "${tmp}"; return 1; }
+    relabel "${jail}" || return 1
+    jail_changed=1
+  fi
+  require_pending "${snap}"
+  tsys enable fail2ban.service || return 1
+  if [[ "${jail_changed}" -eq 1 && -f "${snap}/fail2ban/was-active" ]]; then
+    tsys restart fail2ban.service || return 1
+  else
+    tsys start fail2ban.service || return 1
+  fi
+  for _ in $(seq 1 10); do
+    if timeout 10 fail2ban-client status sshd >/dev/null 2>&1; then return 0; fi
+    sleep 1
+  done
+  log "ERROR: the fail2ban sshd jail is not active."
+  return 1
+}
+
+apply_burst() {
+  if [[ "${want_socket}" -eq 1 ]]; then
+    require_pending "${snap}"
+    socket_switch || die 1 "switching ${service}.socket failed; the armed rollback timer restores the previous state."
+  fi
+  require_pending "${snap}"
+  publish_candidate || die 1 "publishing the candidate failed; the armed rollback timer restores the previous state."
+  if [[ "${want_f2b}" -eq 1 ]]; then
+    require_pending "${snap}"
+    apply_fail2ban || die 1 "fail2ban failed; the armed rollback timer restores the previous state."
+  fi
+  if [[ "${published_changed}" -eq 1 ]]; then
+    require_pending "${snap}"
+    tsys restart "${service}.service" || die 1 "restarting ${service} failed; the armed rollback timer restores the previous state."
+    wait_sshd_listener || die 1 "no sshd listener after the restart; the armed rollback timer restores the previous state."
+  fi
+  write_file "${snap}/APPLIED" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" || die 1 "cannot write APPLIED."
+}
+
+mode_apply() {
+  parse_begin_args "$@"
+  [[ -n "${stage}" ]] || die 1 "--apply needs --stage DIR."
+  # The controller session may drop while sshd restarts: finish the burst anyway.
+  trap '' HUP PIPE
+  take_lock 60
+  check_stage "${stage}"
+  begin_core
+  log "armed ${snap}; applying"
+  apply_burst
+  echo "SNAPSHOT=${snap}"
+}
+
+# ---- rollback --------------------------------------------------------------
+
 # Undo the fail2ban changes of the failed run, from the snapshot's record.
 # Best effort: problems are logged and the sshd restore continues.
 restore_fail2ban() {
   local f2b="${snap}/fail2ban"
-    if [[ ! -f "${f2b}/recorded" ]]; then
+  if [[ ! -f "${f2b}/recorded" ]]; then
     log "no fail2ban record in ${snap}; leaving fail2ban alone"
     return 0
   fi
@@ -354,24 +589,11 @@ restore_fail2ban() {
   return 0
 }
 
-
-
-# Wait up to ~20 s for a TCP listener on the SSH port.
-wait_listener() {
-  for _ in $(seq 1 20); do
-    if [[ -n "$(ss -ltnH "( sport = :${port} )" 2>/dev/null)" ]]; then
-      log "a listener is up on port ${port}."
-      return 0
-    fi
-    sleep 1
-  done
-  log "ERROR: no listener on port ${port} after waiting."
-  return 1
-}
-
 # Stage the snapshot's configuration next to the live files, relabel and
 # validate it, then swap it in with rename(2). Live files are untouched until
-# the staged copy is known good.
+# the staged copy is known good, and the live copy is KEPT (in the trash
+# directory) until the swap is complete; nothing that is the only copy of a
+# configuration is ever deleted.
 restore_config() {
   local base stage trash cfg_check
   base="$(dirname -- "${sshd_config}")"
@@ -402,7 +624,12 @@ restore_config() {
     return 1
   fi
   rm -f -- "${cfg_check}"
-  mkdir -m 0700 -- "${trash}"
+  mkdir -m 0700 -- "${trash}" || { log "ERROR: cannot create ${trash}; live files untouched."; rm -rf -- "${stage}"; return 1; }
+  if ! cp -a -- "${sshd_config}" "${trash}/sshd_config"; then
+    log "ERROR: could not keep a copy of ${sshd_config}; live files untouched."
+    rm -rf -- "${stage}"
+    return 1
+  fi
   # Swap the drop-in directory, then the main file; undo the first on failure.
   if ! mv -T -- "${sshd_config_d}" "${trash}/sshd_config.d"; then
     log "ERROR: could not move ${sshd_config_d} aside; live files untouched."
@@ -411,15 +638,22 @@ restore_config() {
   fi
   if ! mv -T -- "${stage}/sshd_config.d" "${sshd_config_d}"; then
     log "ERROR: could not install the restored ${sshd_config_d}; putting the old one back."
-    mv -T -- "${trash}/sshd_config.d" "${sshd_config_d}"
-    rm -rf -- "${stage}"
+    if mv -T -- "${trash}/sshd_config.d" "${sshd_config_d}"; then
+      rm -rf -- "${stage}"
+    else
+      log "ERROR: could not put the old ${sshd_config_d} back; it is kept in ${trash}/sshd_config.d (not deleted). Manual repair needed."
+    fi
     return 1
   fi
   if ! mv -T -- "${stage}/sshd_config" "${sshd_config}"; then
     log "ERROR: could not install the restored ${sshd_config}; putting the old drop-ins back."
-    rm -rf -- "${sshd_config_d}"
-    mv -T -- "${trash}/sshd_config.d" "${sshd_config_d}"
-    rm -rf -- "${stage}"
+    if mv -T -- "${sshd_config_d}" "${stage}/restored.d" \
+       && mv -T -- "${trash}/sshd_config.d" "${sshd_config_d}"; then
+      rm -rf -- "${stage}"
+    else
+      [[ -d "${sshd_config_d}" ]] || mv -T -- "${stage}/restored.d" "${sshd_config_d}" 2>/dev/null || true
+      log "ERROR: the old drop-ins are kept in ${trash} (not deleted). Manual repair needed."
+    fi
     return 1
   fi
   rm -rf -- "${stage}"
@@ -430,19 +664,27 @@ restore_config() {
   return 0
 }
 
-# Put ssh.service back as the listener when the socket cannot take over.
+# Put ssh.service back as the persistent listener when the socket cannot take
+# over. The socket is stopped and disabled, and the link that makes the service
+# pull the socket in is removed, so nothing else holds or reclaims the port.
+# The retained configuration and the snapshot are left as they are.
 service_fallback() {
   log "restoring a listener: starting ${service}.service again"
-  systemctl reset-failed "${service}.service" >/dev/null 2>&1 || true
+  systemctl stop "${service}.socket" >/dev/null 2>&1 || true
+  systemctl disable "${service}.socket" >/dev/null 2>&1 || true
+  rm -f -- "/etc/systemd/system/${service}.service.requires/${service}.socket"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl reset-failed "${service}.socket" "${service}.service" >/dev/null 2>&1 || true
   systemctl enable "${service}.service" >/dev/null 2>&1 \
     || log "WARN: could not enable ${service}.service; it will not survive a reboot."
-  if systemctl start "${service}.service" && wait_listener; then
+  if systemctl start "${service}.service" && wait_sshd_listener; then
     log "WARN: ${service}.service is listening again (enabled), but ${service}.socket activation was NOT restored. Manual repair needed."
-  else
-    log "ERROR: could not bring ${service}.service up either; there may be no SSH listener. Manual repair needed."
+    return 0
   fi
+  log "ERROR: could not bring ${service}.service up either; there may be no SSH listener. The restored configuration is kept. Manual repair needed."
   log_status "${service}.socket"
   log_status "${service}.service"
+  return 1
 }
 
 revert_socket() {
@@ -456,7 +698,7 @@ revert_socket() {
   fi
   systemctl daemon-reload || { log "ERROR: systemctl daemon-reload failed; not switching the SSH listener back."; return 1; }
   # Port ${port} has one owner: stop the service, then bind the socket at once.
-  systemctl stop "${service}.service" || { log "ERROR: could not stop ${service}.service; ${service}.socket cannot take port ${port}."; return 1; }
+  systemctl stop "${service}.service" || { log "ERROR: could not stop ${service}.service; ${service}.socket cannot take port ${port}."; service_fallback; return 1; }
   systemctl disable "${service}.service" || log "WARN: could not disable ${service}.service; continuing."
   local ok=1
   if ! systemctl enable "${service}.socket"; then log "ERROR: could not enable ${service}.socket."; ok=0
@@ -465,6 +707,7 @@ revert_socket() {
   elif ! wait_listener; then ok=0
   fi
   if [[ "${ok}" -ne 1 ]]; then
+    # A recovered listener is still a failed socket revert: report failure.
     service_fallback
     return 1
   fi
@@ -496,19 +739,16 @@ do_rollback() {
   log "rollback complete: the pre-change sshd configuration is active again."
 }
 
-mode_rollback() {
-  local from_timer="$1" given="${2:-}"
-  # Recovery beats exclusivity: after 120 s without the lock, go on without it.
-  if command -v flock >/dev/null 2>&1 && mkdir -p -- "${backup_root}" && exec 9>"${lock_file}"; then
-    flock -w 120 9 || log "WARN: could not get the lock within 120 s; rolling back without it."
-  fi
-  if [[ -z "${given}" ]]; then
-    [[ -f "${latest_file}" ]] || die 1 "no snapshot given and ${latest_file} is missing; nothing restored, nothing restarted."
-    given="$(tr -d '[:space:]' < "${latest_file}")"
-  fi
-  resolve_snapshot "${given}"
+# Caller holds the lock; $snap is resolved. $1 = 1 when run by the timer or
+# the boot unit (a committed or already restored snapshot is then a no-op).
+rollback_locked() {
+  local from_timer="$1"
   if [[ "${from_timer}" -eq 1 && -e "${snap}/COMMITTED" ]]; then
     log "${snap} was committed; the timer rollback does nothing."
+    return 0
+  fi
+  if [[ "${from_timer}" -eq 1 && -e "${snap}/ROLLBACK_DONE" ]]; then
+    log "${snap} was already rolled back; nothing to do."
     return 0
   fi
   [[ -e "${snap}/COMPLETE" ]] \
@@ -523,12 +763,50 @@ mode_rollback() {
   return 1
 }
 
+# A rollback NEVER runs without the lock. An apply burst holding it uses only
+# bounded timeouts, so waiting here ends; 900 s is far above that bound.
+mode_rollback() {
+  local from_timer="$1" given="${2:-}"
+  take_lock 900
+  if [[ -z "${given}" ]]; then
+    [[ -f "${latest_file}" ]] || die 1 "no snapshot given and ${latest_file} is missing; nothing restored, nothing restarted."
+    given="$(tr -d '[:space:]' < "${latest_file}")"
+  fi
+  resolve_snapshot "${given}"
+  rollback_locked "${from_timer}"
+}
+
+# Boot unit: a reboot loses the transient timer. If an uncommitted ACTIVE
+# transaction exists, restore it so SSH recovers without Ansible.
+mode_boot() {
+  local a st
+  take_lock 900
+  a="$(active_snapshot)"
+  if [[ -z "${a}" ]]; then
+    log "boot: no ACTIVE transaction."
+    return 0
+  fi
+  resolve_snapshot "${a}"
+  st="$(snapshot_state "${snap}")"
+  case "${st}" in
+    committed | rolled-back)
+      log "boot: ${snap} is ${st}; nothing to do."
+      return 0 ;;
+    incomplete)
+      log "boot: ${snap} has no COMPLETE marker; not restoring from it."
+      return 0 ;;
+  esac
+  log "boot: ${snap} is an uncommitted transaction (state: ${st}); rolling it back."
+  rollback_locked 1
+}
+
 case "${1:-}" in
   --status) mode_status ;;
   --begin) shift; mode_begin "$@" ;;
+  --apply) shift; mode_apply "$@" ;;
   --check) [[ -n "${2:-}" ]] || die 1 "--check needs a snapshot."; mode_check "$2" ;;
-  --run) [[ -n "${2:-}" ]] || die 1 "--run needs a snapshot."; mode_run "${@:2}" ;;
   --commit) [[ -n "${2:-}" ]] || die 1 "--commit needs a snapshot."; mode_commit "$2" ;;
+  --boot) mode_boot ;;
   --timer) mode_rollback 1 "${2:-}" ;;
   -*) die 1 "unknown option '$1'." ;;
   *) mode_rollback 0 "${1:-}" ;;

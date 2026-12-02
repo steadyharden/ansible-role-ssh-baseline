@@ -1,26 +1,33 @@
 ---
-# Render the candidate sshd configuration into a staging directory and prove
-# it parses with 'sshd -t' BEFORE anything live is touched and before the
-# timer is armed. The staged main file carries an Include for the staged
-# drop-in directory instead of the live one, so the check sees the new
-# drop-in together with the existing ones. A failure here leaves the host
-# exactly as it was; the staging directory is removed by main.yml.
+# Render the ONE candidate configuration into a staging directory and prove it
+# parses with 'sshd -t' BEFORE anything live is touched and before the timer is
+# armed. 'sshb-rollback --apply' later publishes exactly these files (only the
+# Include path is rewritten from the stage directory to the live drop-in
+# directory), so what was validated is what goes live. Nothing is rebuilt with a
+# second, different edit. The staged main file carries an Include for the staged
+# drop-in directory; sshd_config.orig is a byte copy of the live file it was
+# built from, so --apply refuses if the live file changed in between.
+# A failure here leaves the host exactly as it was; main.yml removes this run's
+# staging directory.
 
 - name: Reset the staging fact
   ansible.builtin.set_fact:
     sshb_stage_dir: ""
 
 # A previous run that lost its connection (the host restored itself) can leave
-# a stage.* directory behind. Only directories this role created are removed.
-- name: Find stale staging directories from earlier runs
+# a stage.* directory behind. Only directories untouched for a day are treated
+# as abandoned; a run in progress writes into its own directory minutes ago, so
+# its live candidate is never removed here.
+- name: Find abandoned staging directories from earlier runs
   ansible.builtin.find:
     paths: "{{ sshb_backup_root }}"
     patterns: "stage.*"
     file_type: directory
     use_regex: false
+    age: 1d
   register: sshb_stale_stage
 
-- name: Remove stale staging directories from earlier runs
+- name: Remove abandoned staging directories from earlier runs
   ansible.builtin.file:
     path: "{{ item.path }}"
     state: absent
@@ -43,6 +50,16 @@
       ansible.builtin.set_fact:
         sshb_stage_dir: "{{ sshb_stage_tmp.path }}"
 
+    - name: Keep a byte copy of the live sshd_config the candidate is built from
+      ansible.builtin.copy:
+        src: "{{ sshb_sshd_config }}"
+        dest: "{{ sshb_stage_dir }}/sshd_config.orig"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0600"
+      changed_when: false
+
     - name: Stage the existing sshd drop-ins
       ansible.builtin.copy:
         src: "{{ sshb_sshd_config_d }}/"
@@ -60,21 +77,39 @@
         mode: "0644"
       changed_when: false
 
+    - name: Create the staged fail2ban directory
+      ansible.builtin.file:
+        path: "{{ sshb_stage_dir }}/fail2ban"
+        state: directory
+        mode: "0700"
+      changed_when: false
+      when: sshb_fail2ban_enabled | bool
+
+    - name: Stage the fail2ban jail
+      ansible.builtin.template:
+        src: jail.d-steadyharden.local.j2
+        dest: "{{ sshb_stage_dir }}/fail2ban/steadyharden.local"
+        owner: root
+        group: root
+        mode: "0644"
+      changed_when: false
+      when: sshb_fail2ban_enabled | bool
+
     - name: Read the live sshd_config
       ansible.builtin.slurp:
         path: "{{ sshb_sshd_config }}"
       register: sshb_stage_live_config
 
-    # The role's Include line is always first; any other Include of the live
-    # drop-in directory is dropped so the staged tree does not read it twice.
-    # A for loop emits real newlines: join('\n') inside an Ansible template
-    # leaves a literal backslash-n in the file.
+    # The role's Include line is always first; any other Include line that
+    # names the live drop-in directory is dropped so the tree does not read it
+    # twice. Only Include lines are dropped. A for loop emits real newlines:
+    # join('\n') inside an Ansible template leaves a literal backslash-n.
     - name: Stage the sshd_config with the Include pointing at the staged drop-ins
       ansible.builtin.copy:
         content: |
           Include {{ sshb_stage_dir }}/sshd_config.d/*.conf
           {% for line in (sshb_stage_live_config.content | b64decode).splitlines()
-             | reject('search', sshb_sshd_config_d | regex_escape) %}
+             | reject('search', '(?i)^\s*include\s.*' ~ (sshb_sshd_config_d | regex_escape)) %}
           {{ line }}
           {% endfor %}
         dest: "{{ sshb_stage_dir }}/sshd_config"

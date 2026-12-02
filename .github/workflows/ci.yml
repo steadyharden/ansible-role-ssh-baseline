@@ -33,6 +33,8 @@ jobs:
             python: "3.13"
           - core: "ansible-core~=2.16.0"
             python: "3.12"
+            constraints: ".github/constraints-core216.txt"
+            collections: ".github/requirements-core216.yml"
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
@@ -44,10 +46,15 @@ jobs:
           python-version: ${{ matrix.python }}
 
       - name: Install lint tools
+        env:
+          # pip reads this as a constraints file; /dev/null = no pins.
+          PIP_CONSTRAINT: ${{ matrix.constraints || '/dev/null' }}
+        # The 2.16 leg installs pinned tool versions (constraints file); the
+        # newest-core leg is unpinned on purpose.
         run: pip install "${{ matrix.core }}" ansible-lint yamllint
 
       - name: Install the required Ansible collections
-        run: ansible-galaxy collection install -r requirements.yml
+        run: ansible-galaxy collection install -r ${{ matrix.collections || 'requirements.yml' }}
 
       - name: Run yamllint
         run: yamllint .
@@ -82,9 +89,13 @@ jobs:
           - distro: ubuntu2404
             core: "ansible-core~=2.16.0"
             python: "3.12"
+            constraints: ".github/constraints-core216.txt"
+            collections: ".github/requirements-core216.yml"
           - distro: rockylinux9
             core: "ansible-core~=2.16.0"
             python: "3.12"
+            constraints: ".github/constraints-core216.txt"
+            collections: ".github/requirements-core216.yml"
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
@@ -95,10 +106,12 @@ jobs:
           python-version: ${{ matrix.python || '3.13' }}
 
       - name: Install Molecule
+        env:
+          PIP_CONSTRAINT: ${{ matrix.constraints || '/dev/null' }}
         run: pip install "${{ matrix.core || 'ansible-core' }}" molecule "molecule-plugins[docker]" docker
 
       - name: Install the required Ansible collections
-        run: ansible-galaxy collection install -r requirements.yml
+        run: ansible-galaxy collection install -r ${{ matrix.collections || 'requirements.yml' }}
 
       - name: Run Molecule tests
         env:

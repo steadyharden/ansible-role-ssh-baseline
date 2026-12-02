@@ -1,8 +1,9 @@
 ---
 # Entry point for steadyharden.ssh_baseline.
-# Order: refuse unsafe targets, plan and validate offline, then change inside
-# one rollback transaction (apply.yml). Nothing on the live sshd paths is
-# written until the snapshot is complete and the dead man's switch is armed.
+# Order: refuse unsafe targets, refuse while an earlier transaction is
+# unfinished, plan and validate offline, then change inside one rollback
+# transaction (apply.yml): ONE locked sshb-rollback run does the whole
+# host-side change. No Ansible module writes a live sshd, socket or jail file.
 
 - name: Assert the target is supported and variables are sane
   ansible.builtin.include_tasks: assert.yml
@@ -13,16 +14,17 @@
 - name: Check admin users and the current sshd configuration
   ansible.builtin.include_tasks: preflight.yml
 
-- name: Install required packages
-  ansible.builtin.include_tasks: packages.yml
-
 # Read-only: refuses while an earlier transaction is pending, running, failed
-# or unresolved. Runs before anything is written.
+# or unresolved. Runs BEFORE any package is installed or anything is written.
 - name: Refuse to continue while an earlier rollback transaction is unfinished
   ansible.builtin.include_tasks: timer_guard.yml
 
+- name: Install required packages
+  ansible.builtin.include_tasks: packages.yml
+
 # Only when sshb_fail2ban_enabled is true, on every OS family. The service is
-# kept from starting here: its first activation happens in the armed window.
+# kept from starting here (policy-rc.d on Debian, a runtime mask on the RedHat
+# family): its first activation happens in the armed window.
 - name: Install fail2ban
   ansible.builtin.include_tasks: fail2ban_install.yml
 
@@ -44,6 +46,24 @@
     group: root
     mode: "0700"
 
+# Persistent safety unit: a reboot loses the transient rollback timer, so this
+# unit restores an uncommitted snapshot at boot. It does nothing when there is
+# no uncommitted ACTIVE snapshot. Always installed together with the script.
+- name: Install the boot-time rollback unit
+  ansible.builtin.template:
+    src: sshb-rollback-boot.service.j2
+    dest: /etc/systemd/system/sshb-rollback-boot.service
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Enable the boot-time rollback unit
+  ansible.builtin.systemd_service:
+    name: sshb-rollback-boot.service
+    enabled: true
+    daemon_reload: true
+  when: not ansible_check_mode
+
 # Probes only (no writes): does fail2ban need a change, does the drop-in or the
 # Include line differ, does the socket need switching?
 - name: Probe whether the fail2ban step needs the rollback timer
@@ -52,8 +72,9 @@
 - name: Decide whether anything needs a rollback transaction
   ansible.builtin.include_tasks: plan.yml
 
-# Stage + validate, then snapshot, arm, publish, restart, prove, commit.
-# An unchanged host skips this block: no snapshot, no timer, no writes.
+# Stage + validate, then ONE locked run: snapshot, arm, publish, restart; then
+# prove with a fresh login and commit. An unchanged host skips this block: no
+# snapshot, no timer, no writes.
 - name: Change the host inside one rollback transaction
   when:
     - sshb_rollback_needed | bool
@@ -68,22 +89,24 @@
     - name: Check that the candidate configuration still lets every admin user in
       ansible.builtin.include_tasks: admin_access.yml
 
-    - name: Apply sshd, socket and fail2ban behind the dead man's switch
+    - name: Apply sshd, socket and fail2ban in one locked run behind the dead man's switch
       ansible.builtin.include_tasks: apply.yml
   always:
-    - name: Remove the staging directory
+    # Only THIS run's staging directory. Directories of other runs are never
+    # touched here (stage.yml removes only ones untouched for a day).
+    - name: Remove this run's staging directory
       ansible.builtin.file:
         path: "{{ sshb_stage_dir }}"
         state: absent
       changed_when: false
+      failed_when: false
       when: sshb_stage_dir | default('') | length > 0
-      # Cleanup only. If the login proof failed the host is locked out until
-      # the timer restores it, so this task may be unreachable; that must not
-      # replace the block's original failure. The next run removes any stale
-      # stage.* directory (stage.yml); sshb-rollback only accepts year-named
-      # snapshot directories and never looks at stage.*.
+      # Cleanup after the proof only. If the login proof failed the host is
+      # locked out until the timer restores it, so this task may be
+      # unreachable; that must not replace the block's original failure.
+      # sshb-rollback only accepts year-named snapshot directories and never
+      # looks at stage.*.
       ignore_unreachable: true
-      ignore_errors: true  # noqa: ignore-errors
 
 - name: Configure automatic updates on Debian and Ubuntu
   ansible.builtin.include_tasks: updates_debian.yml
@@ -97,8 +120,8 @@
   ansible.builtin.include_tasks: fact.yml
 
 # Run handlers notified by the updates tasks (daemon-reload) before the play
-# moves on. Neither sshd nor fail2ban is restarted by a handler: apply.yml
-# restarts sshd and (via fail2ban.yml) fail2ban itself, only while the
-# rollback transaction is pending and before the fresh-login proof.
+# moves on. Neither sshd nor fail2ban is restarted by a handler: the locked
+# 'sshb-rollback --apply' run restarts them, only while the rollback
+# transaction is pending and before the fresh-login proof.
 - name: Flush role handlers
   ansible.builtin.meta: flush_handlers

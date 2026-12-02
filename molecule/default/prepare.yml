@@ -16,6 +16,8 @@
         name:
           - openssh-server
           - openssh-client
+          # 'ss' (sshb-rollback verifies the SSH listener is sshd with it).
+          - iproute2
         state: present
         update_cache: true
       when: ansible_facts['os_family'] == "Debian"
@@ -25,8 +27,20 @@
         name:
           - openssh-server
           - openssh-clients
+          # 'ss' (sshb-rollback verifies the SSH listener is sshd with it).
+          - iproute
         state: present
       when: ansible_facts['os_family'] == "RedHat"
+
+    # 'sshb-rollback --apply' needs flock (util-linux) and ss (iproute); the
+    # almalinux10 and amazonlinux2023 scenarios share this prepare. Fail here
+    # with a clear message instead of inside the role.
+    - name: Check that flock and ss are available for sshb-rollback
+      # command -v is a shell builtin, so it runs through sh -c.
+      ansible.builtin.command:
+        argv: [sh, -c, 'command -v "$0"', "{{ item }}"]
+      loop: [flock, ss]
+      changed_when: false
 
     - name: Create any missing sshd host keys
       ansible.builtin.command: ssh-keygen -A

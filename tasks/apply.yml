@@ -1,58 +1,42 @@
 ---
 # One rollback transaction (build-plan tasks A5, A5-fix; audit fixes C1, H1,
-# H2, H4, H6). Reached only when plan.yml found something to change, outside
-# check mode, after stage.yml proved the candidate configuration parses.
+# H2, H4, H6 and the round-2 re-audit). Reached only when plan.yml found
+# something to change, outside check mode, after stage.yml proved the candidate
+# configuration parses and admin_access.yml proved it lets every admin in.
+# Nothing live has been written yet.
 #
-#   1. 'sshb-rollback --begin' (one locked step): allocate a NEW snapshot
-#      directory, copy sshd_config, sshd_config.d, the socket artifacts and the
-#      fail2ban state into it, write COMPLETE last, record it as ACTIVE, arm the
-#      systemd-run timer with that exact directory, then move LATEST.
-#   2. Switch ssh.socket (socket.yml), publish the Include line and drop-in
-#      (sshd.yml), configure fail2ban (fail2ban.yml): each mutating step is
-#      preceded by pending_check.yml, which fails hard if the timer fired or
-#      the rollback started.
-#   3. Restart sshd under the lock ('--run'), prove a fresh login works.
-#   4. 'sshb-rollback --commit': one locked step that fails (exit 20) if the
-#      rollback already started, otherwise stops the timer and records
-#      COMMITTED. Only that disarms.
-# Any failure between 1 and 4 leaves the timer armed and the host restores
-# itself from the snapshot when it fires.
+#   1. 'sshb-rollback --apply' (ONE locked, root-run script; no Ansible module
+#      writes a live file): check the live files still match what was staged,
+#      take a NEW snapshot (sshd config, drop-ins, socket and fail2ban
+#      records), write COMPLETE, record ACTIVE, arm the systemd-run timer, then
+#      switch ssh.socket (if needed), publish the staged candidate, install the
+#      fail2ban jail and start fail2ban, restart sshd, write APPLIED. Every
+#      mutation re-checks that the timer for this snapshot is still waiting,
+#      and every command is time-bounded, so the lock is released well before
+#      a rollback could be starved. The lock is released when the script exits,
+#      BEFORE the proof below.
+#   2. reset_connection + wait_for_connection: a brand-new SSH login.
+#   3. 'sshb-rollback --commit': one locked step. It refuses (exit 20/21/27/28)
+#      unless this snapshot is the ACTIVE one, fully applied, with its timer
+#      still waiting. Only a successful commit disarms.
+# Any failure between 1 and 3 leaves the timer armed and the host restores
+# itself from the snapshot when it fires; a rollback that finds the lock held
+# waits for it and never runs without it. A reboot in the window is covered by
+# the persistent sshb-rollback-boot.service (main.yml).
 
-- name: Start the rollback transaction (snapshot, then arm)
+- name: Apply the change under the rollback lock and the armed dead man's switch
   ansible.builtin.command: >-
-    /usr/local/sbin/sshb-rollback --begin --seconds {{ sshb_rollback_seconds }}
+    /usr/local/sbin/sshb-rollback --apply --seconds {{ sshb_rollback_seconds }}
+    --stage {{ sshb_stage_dir }}
     {{ '--socket' if sshb_plan_socket | bool else '' }}
     {{ '--fail2ban' if sshb_fail2ban_enabled | bool else '' }}
-  register: sshb_begin
+  register: sshb_apply
   changed_when: true
 
 - name: Remember the snapshot the rollback timer restores
   ansible.builtin.set_fact:
     sshb_backup_snapshot_dir: >-
-      {{ sshb_begin.stdout_lines | select('match', '^SNAPSHOT=') | first | regex_replace('^SNAPSHOT=', '') }}
-
-- name: Switch ssh.socket to the ssh service
-  ansible.builtin.include_tasks: socket.yml
-  when: sshb_plan_socket | bool
-
-- name: Publish the sshd Include line and drop-in
-  ansible.builtin.include_tasks: sshd.yml
-
-# fail2ban is configured and (re)started while the transaction is pending and
-# BEFORE the fresh-login proof, so the proof runs with the jail loaded. A bad
-# jail, a failed start, or a ban of the controller fails the proof and the
-# timer fires; sshb-rollback then restores the jail from the snapshot.
-- name: Configure fail2ban while the rollback timer is armed
-  ansible.builtin.include_tasks: fail2ban.yml
-
-# Only place sshd is restarted for a configuration change. '--run' re-checks
-# that the transaction is pending and restarts while holding the lock.
-- name: Restart sshd with the new configuration
-  ansible.builtin.command: "/usr/local/sbin/sshb-rollback --run {{ sshb_backup_snapshot_dir }} -- systemctl restart {{ sshb_service }}.service"
-  changed_when: true
-  when: >-
-    (sshb_sshd_dropin is defined and sshb_sshd_dropin.changed)
-    or (sshb_sshd_include is defined and sshb_sshd_include.changed)
+      {{ sshb_apply.stdout_lines | select('match', '^SNAPSHOT=') | first | regex_replace('^SNAPSHOT=', '') }}
 
 # Test-only hook (sshb_test_pre_proof_command, default empty = this block is
 # skipped and nothing runs). Used by molecule/proxmox-rollback case A to ban
@@ -77,8 +61,9 @@
   ansible.builtin.wait_for_connection:
     timeout: 60
 
-# Atomic under the rollback lock: exit 20 means the rollback already started or
-# finished, so the login that just worked may be on the restored configuration.
+# Atomic under the rollback lock: a non-zero exit means the rollback already
+# started or its deadline passed, so the login that just worked may be on the
+# restored configuration.
 - name: Commit the transaction and disarm the rollback timer
   ansible.builtin.command: "/usr/local/sbin/sshb-rollback --commit {{ sshb_backup_snapshot_dir }}"
   register: sshb_commit
@@ -90,10 +75,10 @@
     msg: >-
       The fresh login worked, but the transaction was NOT committed (exit
       {{ sshb_commit.rc }}): {{ (sshb_commit.stderr | default('') ~ sshb_commit.stdout | default('')) | trim }}
-      Exit 20 means the sshb-rollback already started or finished, so the host
-      may be back on its previous configuration and the new one is NOT
-      confirmed. Check 'journalctl -u sshb-rollback.service', then run the
-      role again.
+      Exit 20 or 21 means the sshb-rollback already started, finished or passed
+      its deadline, so the host may be back on its previous configuration and
+      the new one is NOT confirmed. Check 'journalctl -u sshb-rollback.service',
+      then run the role again.
   when: sshb_commit.rc != 0
 
 - name: Remember that the rollback timer is disarmed

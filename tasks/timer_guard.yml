@@ -17,8 +17,11 @@
 #                        and the host is back on the snapshot's state, which is
 #                        what a rerun needs. A notice is printed; the new
 #                        transaction replaces the record.
-# Read-only, so it also runs under --check. It never stops, resets or arms a
-# unit. A script from before this check existed has no --status; the unit
+#   failed unit       -> REFUSE: sshb-rollback.service is in the failed state
+#                        (a rollback exited non-zero). Repair, then
+#                        'systemctl reset-failed sshb-rollback.service'.
+# Runs BEFORE any package is installed (main.yml). Read-only, so it also runs
+# under --check. It never stops, resets or arms a unit. A script from before this check existed has no --status; the unit
 # checks below still cover its pending timer.
 
 - name: Look for the rollback script
@@ -48,6 +51,13 @@
   failed_when: false
   check_mode: false
 
+- name: Check whether a rollback unit is in the failed state
+  ansible.builtin.command: systemctl is-failed sshb-rollback.service  # noqa: command-instead-of-module
+  register: sshb_guard_failed
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
 - name: Work out the transaction state
   ansible.builtin.set_fact:
     sshb_guard_state: >-
@@ -60,20 +70,31 @@
       {{ (sshb_guard_timer.stdout | default('') | trim) == 'waiting'
          or (sshb_guard_service.stdout | default('') | trim) in ['active', 'activating', 'deactivating'] }}
 
+# A failed rollback unit counts as unfinished unless the record says the
+# rollback was completed afterwards (rolled-back).
+- name: Note a failed rollback unit
+  ansible.builtin.set_fact:
+    sshb_guard_units_busy: >-
+      {{ sshb_guard_units_busy | bool
+         or ((sshb_guard_failed.stdout | default('') | trim) == 'failed' and sshb_guard_state != 'rolled-back') }}
+
 - name: Refuse to continue while an earlier rollback transaction is unfinished
   ansible.builtin.fail:
     msg: >-
       An earlier sshb-rollback transaction is not finished (state:
       {{ sshb_guard_shown }}; timer: {{ sshb_guard_timer.stdout | default('') | trim }},
-      service: {{ sshb_guard_service.stdout | default('') | trim }}). Nothing was
+      service: {{ sshb_guard_service.stdout | default('') | trim }}, failed unit:
+      {{ sshb_guard_failed.stdout | default('') | trim }}). Nothing was
       changed and no timer was touched. {{ sshb_guard_hints[sshb_guard_shown] }}
   vars:
-    sshb_guard_shown: "{{ sshb_guard_state if sshb_guard_state != 'none' else 'pending' }}"
+    sshb_guard_shown: >-
+      {{ sshb_guard_state if sshb_guard_state != 'none'
+         else ('running' if (sshb_guard_failed.stdout | default('') | trim) == 'failed' else 'pending') }}
     sshb_guard_hints:
       pending: >-
         Wait for the timer to fire and finish (up to {{ sshb_rollback_seconds }}
         seconds), check journalctl -u sshb-rollback.service, then run the role again.
-      running: A rollback is running; wait for it to finish, then run the role again.
+      running: A rollback is running or a unit is failed; wait for it to finish, then run the role again.
       rollback-failed: >-
         A rollback started but did not finish, so the host may be half restored.
         Read journalctl -u sshb-rollback.service and repair /etc/ssh by hand, or

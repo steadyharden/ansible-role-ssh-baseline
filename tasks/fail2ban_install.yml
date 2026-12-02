@@ -2,12 +2,18 @@
 # Install the fail2ban packages (build-plan task A6; audit fix H5). Runs only
 # when sshb_fail2ban_enabled is true, on every OS family, so an opt-out host
 # never gets the package. It runs after the unfinished-transaction guard and
-# before the snapshot, so the first activation of fail2ban happens only inside
-# the armed rollback window (fail2ban.yml, included from apply.yml):
+# before the snapshot; the first activation of fail2ban happens only inside the
+# armed rollback window ('sshb-rollback --apply'), so a service must not start
+# on its own while packages install:
 #   - Debian and Ubuntu start a service as soon as its package is installed.
 #     A policy-rc.d that answers 101 ("do not start") is in place during the
-#     install and removed in an always block. If the host already has its own
-#     policy-rc.d it is left alone, and the stop below is the only guard.
+#     install. This role only creates it when none exists (force: false, so a
+#     policy-rc.d that appears meanwhile is never overwritten) and removes it
+#     again only while it is still byte-identical to what this role wrote.
+#   - On the RedHat family a package scriptlet does not normally start the
+#     service, but the equivalent inhibit is a runtime mask of fail2ban.service
+#     (/run/systemd/system, gone at reboot) set before the install and removed
+#     right after, only when this run set it.
 #   - After a FRESH install (fail2ban was not present before this run) the
 #     service is stopped and disabled again, so the snapshot records it as
 #     not running and not enabled and a rollback puts it back that way. A
@@ -54,30 +60,53 @@
         - ansible_facts['os_family'] == "RedHat"
         - ansible_facts['distribution'] != "Amazon"
 
-    - name: Install the fail2ban and nftables packages on the RedHat family
-      ansible.builtin.dnf:
-        name: "{{ sshb_fail2ban_packages + ['nftables'] }}"
-        state: present
+    - name: Install the fail2ban and nftables packages on the RedHat family without starting the service
       when: ansible_facts['os_family'] == "RedHat"
+      block:
+        # creates: only mask when nothing masks the unit already, so the
+        # unmask below can never remove somebody else's mask.
+        - name: Mask fail2ban.service for the duration of the install
+          ansible.builtin.command:
+            cmd: systemctl mask --runtime fail2ban.service  # noqa: command-instead-of-module
+            creates: /run/systemd/system/fail2ban.service
+          register: sshb_f2b_masked
+          when:
+            - not ansible_check_mode
+            - sshb_f2b_present.rc != 0
+
+        - name: Install the fail2ban and nftables packages on the RedHat family
+          ansible.builtin.dnf:
+            name: "{{ sshb_fail2ban_packages + ['nftables'] }}"
+            state: present
+      always:
+        - name: Remove the runtime mask this run set
+          ansible.builtin.command: systemctl unmask --runtime fail2ban.service  # noqa: command-instead-of-module
+          changed_when: true
+          when: (sshb_f2b_masked | default({})) is changed  # noqa: no-handler
 
     - name: Install the fail2ban packages on Debian and Ubuntu without starting the service
       when: ansible_facts['os_family'] == "Debian"
+      vars:
+        sshb_policy_rc_content: |
+          #!/bin/sh
+          # Managed by steadyharden.ssh_baseline v0.1.0. Removed again right after the fail2ban install.
+          exit 101
       block:
         - name: Check for an existing policy-rc.d
           ansible.builtin.stat:
             path: /usr/sbin/policy-rc.d
           register: sshb_policy_rc
 
+        # force: false never overwrites a file that appeared since the stat.
         - name: Forbid package-triggered service starts during the install
           ansible.builtin.copy:
-            content: |
-              #!/bin/sh
-              # Managed by steadyharden.ssh_baseline v0.1.0. Removed again right after the fail2ban install.
-              exit 101
+            content: "{{ sshb_policy_rc_content }}"
             dest: /usr/sbin/policy-rc.d
             owner: root
             group: root
             mode: "0755"
+            force: false
+          register: sshb_policy_rc_write
           when:
             - not ansible_check_mode
             - not sshb_policy_rc.stat.exists
@@ -90,14 +119,22 @@
             update_cache: true
             cache_valid_time: 3600
       always:
+        - name: Look at policy-rc.d again before removing it
+          ansible.builtin.stat:
+            path: /usr/sbin/policy-rc.d
+            checksum_algorithm: sha1
+          register: sshb_policy_rc_after
+          when: (sshb_policy_rc_write | default({})) is changed  # noqa: no-handler
+
+        # Only a file this run created AND that still has exactly its content.
         - name: Allow service starts again
           ansible.builtin.file:
             path: /usr/sbin/policy-rc.d
             state: absent
           when:
-            - not ansible_check_mode
-            - not sshb_policy_rc.stat.exists
-            - sshb_f2b_present.rc != 0 or sshb_nft_present.rc != 0
+            - (sshb_policy_rc_write | default({})) is changed
+            - sshb_policy_rc_after.stat.exists | default(false)
+            - sshb_policy_rc_after.stat.checksum | default('') == sshb_policy_rc_content | hash('sha1')
           changed_when: false
 
     # A fresh install must not run or start at boot before the role's armed

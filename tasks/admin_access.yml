@@ -1,16 +1,37 @@
 ---
 # Audit fix H3(a). Before anything live is written or the timer is armed, ask
 # the STAGED candidate configuration what it would do for every admin user
-# the role promises to keep (sshb_admin_users):
-#   sshd -T -f <staged sshd_config> -C user=<u>,host=localhost,addr=127.0.0.1
-# The effective AllowUsers, AllowGroups, DenyUsers and DenyGroups (including
-# values from other drop-ins and Match blocks) must not exclude the user, and
-# public-key login and (for root) PermitRootLogin must not be switched off.
-# The user's non-empty authorized_keys file is already checked by preflight.yml.
+# the role promises to keep (sshb_admin_users), once for loopback and, when
+# the Ansible connection's source is known (SSH_CONNECTION), once more for
+# that real source address:
+#   sshd -T -f <staged sshd_config> -C user=<u>,host=<src>,addr=<src>,laddr=...
+# so Match Address / Match Host blocks that apply to the controller are
+# evaluated too. The effective AllowUsers, AllowGroups, DenyUsers and
+# DenyGroups (including values from other drop-ins and Match blocks) must not
+# exclude the user, and public-key login and (for root) PermitRootLogin must
+# not be switched off. The user's non-empty authorized_keys file is already
+# checked by preflight.yml.
 # Read-only: reads the staged copy only. Runs inside the transaction block, so
 # not in check mode.
-# ASSUMPTION: an Allow/DenyUsers entry of the form user@host is matched on its
-# user part only (the source address of the real login is not known here).
+# Residual limits (also in the README): this is a configuration check, not a
+# login. Only the controller's own login is proven live (the fresh-login
+# proof), never every admin's. ASSUMPTION: an Allow/DenyUsers entry of the form
+# user@host is matched on its user part only. The hostname used for 'host=' is
+# the source address (no reverse DNS lookup), so Match Host patterns that need
+# a name are not exercised.
+
+- name: Read the source address of the Ansible connection
+  ansible.builtin.shell: echo "${SSH_CONNECTION:-}"
+  register: sshb_login_conn
+  changed_when: false
+  check_mode: false
+
+- name: Work out the source addresses to check
+  ansible.builtin.set_fact:
+    sshb_login_sources: >-
+      {{ [{'addr': '127.0.0.1', 'laddr': '127.0.0.1'}]
+         + ([{'addr': sshb_login_conn.stdout.split()[0], 'laddr': sshb_login_conn.stdout.split()[2]}]
+            if sshb_login_conn.stdout.split() | length == 4 else []) }}
 
 - name: Look up the groups of each admin user
   ansible.builtin.command:
@@ -30,32 +51,32 @@
       - -f
       - "{{ sshb_stage_dir }}/sshd_config"
       - -C
-      - "user={{ item }},host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport={{ sshb_port }}"
+      - "user={{ item.0 }},host={{ item.1.addr }},addr={{ item.1.addr }},laddr={{ item.1.laddr }},lport={{ sshb_port }}"
   register: sshb_login_effective
   changed_when: false
   check_mode: false
-  loop: "{{ sshb_admin_users }}"
+  loop: "{{ sshb_admin_users | product(sshb_login_sources) | list }}"
   loop_control:
-    label: "{{ item }}"
+    label: "{{ item.0 }} from {{ item.1.addr }}"
 
 - name: Assert the staged configuration does not lock out any admin user
   ansible.builtin.assert:
     that:
       - sshb_login_verdict | trim == 'ok'
     fail_msg: >-
-      The new configuration would lock out admin user {{ item.item }}
-      ({{ sshb_login_verdict | trim }}). Nothing was changed: no snapshot, no
+      The new configuration would lock out admin user {{ item.item.0 }}
+      from {{ item.item.1.addr }} ({{ sshb_login_verdict | trim }}). Nothing was changed: no snapshot, no
       timer, no live file written. Fix sshb_allow_groups, sshb_extra_options or
       the other sshd drop-ins first.
-    success_msg: "The staged configuration lets {{ item.item }} in."
+    success_msg: "The staged configuration lets {{ item.item.0 }} in from {{ item.item.1.addr }}."
   loop: "{{ sshb_login_effective.results }}"
   loop_control:
-    label: "{{ item.item }}"
+    label: "{{ item.item.0 }} from {{ item.item.1.addr }}"
   vars:
-    sshb_login_user: "{{ item.item }}"
+    sshb_login_user: "{{ item.item.0 }}"
     sshb_login_cfg: "{{ item.stdout }}"
     sshb_login_user_groups: >-
-      {{ (sshb_login_groups.results | selectattr('item', 'equalto', item.item) | first).stdout.split() }}
+      {{ (sshb_login_groups.results | selectattr('item', 'equalto', sshb_login_user) | first).stdout.split() }}
     sshb_login_verdict: |
       {% macro hit(patterns, names) -%}
       {%- set ns = namespace(pos=false, neg=false) -%}

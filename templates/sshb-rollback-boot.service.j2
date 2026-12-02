@@ -1,0 +1,16 @@
+# Managed by steadyharden.ssh_baseline v0.1.0. Do not edit; see README.
+# Safety unit of the rollback transaction. The rollback timer is a transient
+# systemd-run unit and does not survive a reboot. If the host reboots while a
+# change is uncommitted, this unit restores the snapshot at boot so SSH
+# recovers without Ansible. With no uncommitted ACTIVE snapshot it does nothing.
+[Unit]
+Description=SteadyHarden ssh baseline: roll back an uncommitted change after a reboot
+ConditionPathExists={{ sshb_backup_root }}/ACTIVE
+After=local-fs.target network.target {{ sshb_service }}.service {{ sshb_service }}.socket
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sshb-rollback --boot
+
+[Install]
+WantedBy=multi-user.target

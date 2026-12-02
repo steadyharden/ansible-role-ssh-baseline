@@ -121,7 +121,7 @@
       rescue:
         # Expected: the role restarts sshd with the broken config and its
         # own fresh-login proof (wait_for_connection) fails - which also
-        # proves the broken drop-in passed 'sshd -t' (sshd.yml validates
+        # proves the broken drop-in passed 'sshd -t' (stage.yml and --apply validate
         # before restarting), so an extra option glued onto the previous
         # line (the trim_blocks regression fixed in task A10) would stop
         # the scenario here: verify finds no completed rollback. The

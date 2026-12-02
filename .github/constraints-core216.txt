@@ -1,0 +1,11 @@
+# pip constraints for the CI legs that run on the minimum supported
+# ansible-core (2.16, meta/main.yml min_ansible_version). Passed with
+# `pip install -c`. ansible-core itself is pinned by the workflow
+# ("ansible-core~=2.16.0"). Bump these deliberately, together, and re-run the
+# 2.16 legs; the newest-core legs stay unpinned on purpose to catch breakage.
+# ansible-lint 25.6.1 needs ansible-core >= 2.16.11 (2.16.14 is the last 2.16).
+ansible-lint==25.6.1
+yamllint==1.35.1
+molecule==25.6.0
+molecule-plugins==25.8.12
+docker==7.1.0

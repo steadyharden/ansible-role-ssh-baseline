@@ -17,6 +17,20 @@ record why the current design is what it is.
 
 ### Added
 
+- `sshb-rollback --apply` (one locked, root-run host-side change), `--boot`
+  (restore an uncommitted ACTIVE snapshot at boot) and a persistent
+  `sshb-rollback-boot.service`, installed and enabled with the script, so a
+  reboot during an uncommitted change recovers SSH without Ansible. `--run`
+  was removed (nothing uses it any more).
+- CI pins for the ansible-core 2.16 legs: `.github/constraints-core216.txt`
+  (ansible-lint, yamllint, molecule, molecule-plugins, docker) and
+  `.github/requirements-core216.yml` (community.docker 4.8.10,
+  community.proxmox 1.6.0). The newest-core legs stay unpinned.
+- Molecule tests follow the locked `--apply` design: Proxmox case B now expects
+  the failure from the `Apply the change under the rollback lock...` task
+  (exit 1, `switching ssh.socket failed`), and the Docker prepare checks that
+  `flock` and `ss` exist before the role runs.
+
 - fail2ban now pins `banaction = nftables-multiport` and
   `banaction_allports = nftables-allports` in the sshd jail (per-distro values
   in `vars/`, overridable with `sshb_fail2ban_banaction` and
@@ -54,8 +68,11 @@ record why the current design is what it is.
 - Proxmox rollback Molecule scenario (`molecule/proxmox-rollback`, task
   A10): an automated proof that the dead man's switch restores SSH access
   after a lockout. On real VMs it converges a good baseline, applies a
-  config whose `AllowUsers` names a nonexistent user (the role's own
-  fresh-login proof fails with the timer armed), waits for the timer, and
+  config that passes every pre-arm check but cannot log in (`AllowUsers
+  user@<wrong source>`; a nonexistent user is refused by the admin-access
+  check before anything is armed, so that case is a negative test, not a
+  lockout), lets the role's own fresh-login proof fail with the timer armed,
+  waits for the timer, and
   asserts the restore: fresh key login works, the drop-in matches the
   `LATEST` backup, the bad option is gone, and exactly one `sshd` process
   owns the SSH port. A second cycle simulates an interrupted run (broken
@@ -136,6 +153,47 @@ record why the current design is what it is.
 
 ### Fixed
 
+- Audit round 3 (re-audit at e29e667; no lockout safeguard weakened):
+  - C1: no Ansible module writes a live file any more. Ansible stages and
+    validates the ONE candidate; `sshb-rollback --apply` then holds the lock
+    for the whole host-side change: snapshot, `COMPLETE`, `ACTIVE`, arm, socket
+    switch, publish the staged candidate (same bytes, only the Include path
+    rewritten to the live directory), fail2ban jail and start, sshd restart,
+    `APPLIED`. There is no check-then-write gap, no second `lineinfile` Include
+    and no lines dropped by a different rebuild. `--apply` refuses if the live
+    `sshd_config` or drop-ins changed after they were staged.
+  - The 120-second lock bypass is gone: a rollback always takes the lock
+    and waits for it (up to 900 s; apply-run commands are time-bounded and
+    re-check the timer before each mutation, so the wait is short).
+  - H2: `--commit` and `--check` bind to the ACTIVE snapshot and to the timer
+    armed for it (its description names the snapshot). `--commit` also needs
+    `APPLIED` and refuses (exit 20, 21, 27, 28) once the rollback started, the
+    timer is no longer waiting or the snapshot is not ACTIVE, so a late or
+    foreign commit never wins.
+  - H3: the admin-access check also evaluates `sshd -T -C` for the Ansible
+    connection's source address (from `SSH_CONNECTION`), not only loopback.
+    README states the limits (configuration check, not a login per admin;
+    `user@host` entries match the user part).
+  - H4/H5: the unfinished-transaction guard runs before any package install
+    and also refuses a failed `sshb-rollback.service`. fail2ban installs run
+    under `policy-rc.d` (Debian) or a runtime mask (RedHat family) and the
+    first start happens only inside the locked, armed apply run. `policy-rc.d`
+    is created without overwriting and removed only if it still has the role's
+    exact content.
+  - H6: the rollback keeps the live configuration until the swap is complete
+    and never deletes the only copy on a failed step; the socket fallback
+    stops and disables the socket, removes the link that pulls it in,
+    enables and starts the service and verifies that sshd (not any process)
+    listens on the SSH port. After a socket-switch apply, sshd is verified as
+    the listener too.
+  - Staging: only this run's stage directory is removed after the run (no
+    blanket `ignore_errors`; `failed_when: false` plus `ignore_unreachable`
+    on that one cleanup task); other stage directories are removed only when
+    untouched for a day.
+  - L1: README install example uses `main` (no tag exists yet) and the Tested
+    on notes say the current design has not been run on VMs. The Proxmox
+    rollback entry above no longer claims a nonexistent user reaches the login
+    proof (it is refused before arming).
 - Staging: the staged `sshd_config` no longer contains a literal backslash-n (Debian/Ubuntu `sshd -t` failure), and the staging cleanup tolerates an unreachable host after a failed login proof; stale `stage.*` directories are removed on the next run.
 - Audit round 2 (no safeguard weakened):
   - H3: the login proof now covers more than the Ansible connection. Before a

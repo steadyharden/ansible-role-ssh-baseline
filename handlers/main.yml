@@ -4,10 +4,11 @@
 # by this exact string. Renaming a handler breaks the notify, so name[casing]
 # is skipped on each of them.
 # There is no ssh restart handler on purpose: a handler could restart sshd
-# (via the final flush_handlers) without an armed rollback timer. apply.yml
-# restarts sshd itself, only after the timer is armed. The same goes for
-# fail2ban: fail2ban.yml restarts it in the armed window, before the
-# fresh-login proof, because a deferred restart would run after the disarm.
+# (via the final flush_handlers) without an armed rollback timer. The locked
+# 'sshb-rollback --apply' run restarts sshd itself, only after the timer is
+# armed. The same goes for fail2ban: that run (re)starts it in the armed
+# window, before the fresh-login proof, because a deferred restart would run
+# after the disarm.
 
 - name: daemon-reload  # noqa: name[casing] -- notified by name from later tasks
   ansible.builtin.systemd_service:

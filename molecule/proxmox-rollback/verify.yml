@@ -25,7 +25,8 @@
     - name: Wait for the rollback timer and the listener
       ansible.builtin.include_tasks: tasks/wait_for_rollback.yml
   tasks:
-    # The broken apply moved LATEST last (--begin), so LATEST is its snapshot.
+    # The broken apply moved LATEST last (in 'sshb-rollback --apply'), so
+    # LATEST is its snapshot.
     - name: Read the snapshot of the broken apply
       ansible.builtin.command: "cat /var/backups/steadyharden/ssh/LATEST"
       register: sshb_rb_latest1
@@ -474,9 +475,10 @@
 # stock Ubuntu 24.04+ layout, which the baseline converge had switched away
 # from), then installs a systemd drop-in on ssh.service whose ExecStartPre
 # (a test script) fails while ssh.socket is DISABLED. That is exactly the
-# role's start path: socket.yml stops and disables ssh.socket, then starts
-# ssh.service standalone, and the start fails, leaving no SSH listener, with
-# the timer armed. The rollback's revert path enables ssh.socket BEFORE any
+# role's start path: 'sshb-rollback --apply' (one locked run) stops and
+# disables ssh.socket, then starts ssh.service standalone, and the start
+# fails, so --apply exits 1 ("switching ssh.socket failed") and leaves no SSH
+# listener, with the timer armed. The rollback's revert path enables ssh.socket BEFORE any
 # service start, so the injection never fires there (and not in its
 # service fallback either: the socket is enabled by then). Three safety
 # nets keep the VM reachable: the injection only fails while the socket is
@@ -644,16 +646,23 @@
               vars:
                 sshb_fail2ban_ignoreip: "{{ sshb_rb_ignoreip }}"
           rescue:
-            - name: Assert the failure came from the standalone ssh service start
+            # The switch now runs inside the single locked 'sshb-rollback
+            # --apply' command (tasks/apply.yml). The failed start makes the
+            # script exit 1 with its own message on stderr. The failing task
+            # must be that command, not the fresh-login proof: the failure
+            # happens while the timer is armed and before any proof.
+            - name: Assert the failure came from the locked apply, in the socket switch
               ansible.builtin.assert:
                 that:
-                  - ansible_failed_task.name is search("ssh service did not start")
-                  - ansible_failed_result.msg is search("did not start after switching away from socket activation")
+                  - ansible_failed_task.name is search("Apply the change under the rollback lock")
+                  - ansible_failed_result.rc == 1
+                  - ansible_failed_result.stderr is search("switching ssh\.socket failed")
+                  - ansible_failed_result.stderr is search("armed rollback timer restores the previous state")
                 fail_msg: >-
-                  The apply failed, but not at the standalone ssh service start.
-                  Failed task: {{ ansible_failed_task.name }}; result:
-                  {{ ansible_failed_result | to_json }}
-                success_msg: "Expected failure: the standalone ssh.service start failed midway through the socket switch."
+                  The apply failed, but not in the socket switch of
+                  'sshb-rollback --apply'. Failed task: {{ ansible_failed_task.name }};
+                  result: {{ ansible_failed_result | to_json }}
+                success_msg: "Expected failure: the standalone ssh.service start failed midway through the socket switch inside --apply."
 
             - name: Remember that the switch failed
               ansible.builtin.set_fact:

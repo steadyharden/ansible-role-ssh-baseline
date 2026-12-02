@@ -35,7 +35,14 @@ fresh-login check fails, the host puts its old configuration back on its own.
   the effective `AllowUsers`, `AllowGroups`, `DenyUsers` or `DenyGroups`
   (from any drop-in or `Match` block) exclude one of them, or public-key login
   or root login for `root` is switched off, the run fails before any
-  snapshot, timer or live file exists.
+  snapshot, timer or live file exists. The check asks the staged `sshd`
+  (`sshd -T -C`) once for loopback and, when the Ansible connection's source
+  address is known (`SSH_CONNECTION`), once for that address too, so
+  `Match Address` blocks are evaluated for the controller. *Limits:* this is a
+  configuration check, not a login. Only the controller's own login is
+  proven live; other admin users are not logged in as. `Allow/DenyUsers`
+  entries of the form `user@host` are matched on the user part only, and
+  `Match Host` patterns that need a reverse-DNS name are not exercised.
 - **Backup before any change, one snapshot per transaction.** Each run that
   needs a change creates a NEW directory under
   `/var/backups/steadyharden/ssh/` (timestamp plus a random suffix; an
@@ -46,6 +53,18 @@ fresh-login check fails, the host puts its old configuration back on its own.
   without it. `LATEST` points at the newest complete, armed snapshot and
   `ACTIVE` at the transaction still in flight. A run that changes nothing
   writes no snapshot.
+- **One locked step for the whole change.** Ansible only plans, stages,
+  validates (`sshd -t`) and checks the admin users; it writes no live sshd,
+  socket or jail file. One root-run `sshb-rollback --apply` then holds the
+  lock for the entire host-side change (snapshot, arm, publish exactly the
+  staged candidate, socket switch, fail2ban, sshd restart), and a firing
+  rollback waits for that lock instead of ignoring it.
+- **Survives a reboot.** The rollback timer is transient and does not survive
+  a reboot, so the role also installs and enables a persistent
+  `sshb-rollback-boot.service`. If the host reboots while a change is
+  uncommitted, that unit restores the snapshot at boot and SSH recovers
+  without Ansible. With nothing uncommitted it does nothing. It is part of
+  the safety design and has no switch.
 - **Validate before anything goes live.** The new configuration is staged and
   checked with `sshd -t` first; if sshd rejects it the run stops with the
   validator's output and the host is untouched.
@@ -96,13 +115,14 @@ fresh-login check fails, the host puts its old configuration back on its own.
 finished successfully.
 
 1. Install the role from GitHub (a Galaxy import is planned; installing
-   from GitHub works today). Create `requirements.yml`:
+   from GitHub works today). No release is tagged yet, so the example uses
+   the `main` branch. Create `requirements.yml`:
 
    ```yaml
    roles:
      - name: steadyharden.ssh_baseline
        src: https://github.com/steadyharden/ansible-role-ssh-baseline.git
-       version: v0.1.0   # not tagged yet; use `main` until the first release
+       version: main   # unreleased: no version tag exists yet; pin a tag here once one is published
    ```
 
    ```bash
@@ -194,10 +214,12 @@ shown):
       - 198.51.100.0/24   # controller / bastion network
 ```
 
-fail2ban is installed only when `sshb_fail2ban_enabled` is true. On Debian
-and Ubuntu its service start is held back during the install, and a fresh
-install is stopped and disabled until the role's armed window, so its first
-activation is covered by the rollback.
+fail2ban is installed only when `sshb_fail2ban_enabled` is true. During the
+install its service start is held back (a `policy-rc.d` on Debian and Ubuntu,
+created only if none exists and removed only if it is still the role's own
+file; a runtime `systemctl mask` on the RedHat family, removed right after),
+and a fresh install is stopped and disabled until the role's armed window, so
+its first activation is covered by the rollback.
 
 **Ban action and nftables.** The jail pins `banaction = nftables-multiport`
 and `banaction_allports = nftables-allports` (the same names on Ubuntu
@@ -263,7 +285,9 @@ and make no claim.
 - Docker results are local `molecule test` runs: converge, idempotence
   (`changed=0`), and verify, including the refusal (negative) tests. They
   predate the transaction rework of this release candidate and are being
-  re-run: **tests are pending for this release candidate.**
+  re-run: **tests are pending for this release candidate.** Nothing in this
+  table has been run against the current transaction design (single locked
+  `--apply`, boot unit, round-2 audit fixes).
 - ¹ Last run before the `ansible_facts` refactor; the refactor itself was
   re-verified on Ubuntu 24.04 and Rocky Linux 9.
 - ² EL 10 runs used the native arm64 image variants (Apple Silicon host);
@@ -277,7 +301,8 @@ and make no claim.
 - ⁴ The Proxmox rollback scenario (lockout, dead man's switch restores
   login) passed on real VMs for all nine platforms on 2026-11-30. That run
   was against the code before the per-transaction snapshot, locking and
-  staging rework; the current code has **not** been run on VMs yet. The
+  staging rework and before the single locked `--apply` run; neither the
+  current code nor the reboot-recovery unit has been run on VMs yet. The
   other Proxmox scenario (`proxmox`, full converge plus reboot) has no
   recorded result here.
 - The GitHub Actions workflow exists but has not run yet; its cells stay
@@ -291,24 +316,37 @@ nothing to change does none of this (no snapshot, no timer). When it does
 change something, the apply order is:
 
 1. Refuse to start while an earlier transaction is unfinished (see
-   [Unfinished transactions](#unfinished-transactions)), install fail2ban if
-   enabled (not started), install the rollback script, then stage the new sshd
-   configuration, validate it with `sshd -t` and check that every admin user
-   is still allowed in. Nothing live has changed yet.
-2. `sshb-rollback --begin`, one locked step: create a NEW snapshot directory,
-   copy the sshd configuration, `sshd_config.d`, the socket artifacts and the
-   fail2ban state into it, write `COMPLETE`, record it as `ACTIVE`, arm the
-   rollback timer (default 180 seconds, `sshb_rollback_seconds`) with that
-   exact directory, then move `LATEST`.
-3. With the timer armed, and each step first checking that the transaction is
-   still pending: switch `ssh.socket` (Ubuntu 24.04+), write the `Include`
-   line and drop-in, configure and (re)start fail2ban, restart sshd. No
-   handler restarts sshd or fail2ban.
+   [Unfinished transactions](#unfinished-transactions)); this runs before any
+   package is installed. Then install the required packages, fail2ban if
+   enabled (not started), the rollback script and the boot unit. Stage the
+   one candidate sshd configuration, validate it with `sshd -t`, and check
+   that every admin user is still allowed in. Nothing live has changed yet.
+2. `sshb-rollback --apply`, one locked, root-run step. It checks that the live
+   `sshd_config` and drop-ins are still the ones that were staged, then
+   creates a NEW snapshot directory (sshd configuration, `sshd_config.d`,
+   socket artifacts, fail2ban state), writes `COMPLETE`, records it as
+   `ACTIVE`, arms the rollback timer (default 180 seconds,
+   `sshb_rollback_seconds`) for that exact directory and moves `LATEST`.
+3. Still in that run, each step first checking that the timer for this
+   snapshot is still waiting, every command time-bounded: switch `ssh.socket`
+   (Ubuntu 24.04+), publish the staged candidate (the same bytes that were
+   validated; only the `Include` path is rewritten to the live drop-in
+   directory), install the fail2ban jail and (re)start fail2ban, restart sshd
+   and check the listener on the SSH port is sshd. It then writes `APPLIED`
+   and exits, which releases the lock. No handler restarts sshd or fail2ban.
 4. Drop the connection and prove a brand-new SSH login works.
-5. `sshb-rollback --commit`, one locked step: it fails (exit 20) if the
-   rollback already started, otherwise it records `COMMITTED` and stops the
-   timer. If the timer already fired the play fails, because the login may
-   have been served by the restored configuration.
+5. `sshb-rollback --commit`, one locked step: it refuses unless the snapshot
+   is the `ACTIVE` one, `APPLIED`, and its own timer is still waiting (exit
+   20 if the rollback started or finished, 21 if the timer is gone or its
+   deadline passed, 27 for another transaction, 28 if the apply did not
+   finish). Otherwise it records `COMMITTED` and stops the timer. If it
+   refuses the play fails, because the login may have been served by the
+   restored configuration.
+
+A rollback never runs without the lock: if the apply run is still inside its
+(time-bounded) change when the timer fires, the rollback waits for it and then
+restores. If the host reboots before the commit, `sshb-rollback-boot.service`
+restores the snapshot at boot (journal: `journalctl -u sshb-rollback-boot.service`).
 
 If any step between arming and committing fails, the timer fires
 `/usr/local/sbin/sshb-rollback` on the host. The script restores the
@@ -335,9 +373,12 @@ In order, it:
 - if the run had switched `ssh.socket` to `ssh.service`, reverts that
   switch (restores the socket drop-ins and links, reloads systemd, stops and
   disables `ssh.service`, enables and starts `ssh.socket`, and checks it is
-  active; if that fails it starts `ssh.service` again so a listener
-  remains). Otherwise it restarts the ssh service, then waits for a listener
-  on the SSH port.
+  active; if that fails it stops and disables the socket, removes the link
+  that pulls it in, then enables and starts `ssh.service` and checks the
+  listener on the SSH port is sshd, so a listener remains). The restored
+  configuration is swapped in with the live copy kept until the swap is
+  complete, and is never deleted if a swap step fails. Otherwise it restarts
+  the ssh service, then waits for a listener on the SSH port.
 
 Wait about three minutes, then log in again. The host should be back on its
 previous configuration. The script writes to the journal:
@@ -358,7 +399,11 @@ is `none` or `rolled-back`:
 | `running` | A rollback is running or holds the lock. | Wait for it to finish. |
 | `rolled-back` | A rollback completed; the host is on the snapshot's state. | The run continues and starts a new transaction. |
 | `rollback-failed` | A rollback started and did not finish; the host may be half restored. | Read the journal and repair by hand, or run the script again with the snapshot named in `ACTIVE`. |
-| `unresolved` | A transaction is recorded but no timer is armed (for example a reboot lost the transient timer). | Restore with `sshb-rollback <snapshot>`, then run the role again. |
+| `unresolved` | A transaction is recorded but no timer is armed (for example a reboot lost the transient timer and the boot unit did not run or failed). | Restore with `sshb-rollback <snapshot>`, then run the role again. |
+
+A `sshb-rollback.service` that is in the failed state also blocks the run
+(unless the record says the rollback completed): read the journal, repair,
+then `systemctl reset-failed sshb-rollback.service`.
 
 ### Manual rollback and script modes
 
@@ -376,10 +421,11 @@ these modes, all under one lock:
 
 | Mode | Purpose |
 |---|---|
-| `--begin --seconds N [--socket] [--fail2ban]` | Create a snapshot, arm the timer, move `LATEST`; prints `SNAPSHOT=<dir>`. |
-| `--check SNAPSHOT` | Exit 0 only while the transaction is still pending. |
-| `--run SNAPSHOT -- COMMAND...` | `--check`, then run the command while holding the lock (used for the sshd restart). |
-| `--commit SNAPSHOT` | Record `COMMITTED` and stop the timer; exit 20 if the rollback already started. |
+| `--apply --seconds N --stage DIR [--socket] [--fail2ban]` | The whole host-side change in one locked run (see above); prints `SNAPSHOT=<dir>`. |
+| `--begin --seconds N [--socket] [--fail2ban]` | Snapshot, arm the timer, move `LATEST` only (no publish); prints `SNAPSHOT=<dir>`. |
+| `--check SNAPSHOT` | Exit 0 only while SNAPSHOT is the `ACTIVE` transaction and still pending with its own timer. |
+| `--commit SNAPSHOT` | Record `COMMITTED` and stop the timer; refuses (exit 20, 21, 27 or 28) unless the transaction is `ACTIVE`, applied and still pending. |
+| `--boot` | Roll back an uncommitted `ACTIVE` snapshot (run by `sshb-rollback-boot.service` at boot). |
 | `--status` | Print `none`, `pending`, `running`, `rolled-back`, `rollback-failed` or `unresolved`. |
 | `[--timer] [SNAPSHOT]` | Roll back (what the timer runs). |
 
