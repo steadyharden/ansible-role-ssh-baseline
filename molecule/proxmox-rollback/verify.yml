@@ -271,8 +271,9 @@
 # 'sshb-rollback --status' is pending, then runs
 # 'fail2ban-client set sshd banip <controller>' and logs it to the journal. The
 # ban therefore lands before the proof, so the proof fails and the timer fires;
-# the rollback then restores the old jail, runs 'unban --all' and restarts
-# fail2ban. There is no poller and no race. The ban itself expires after 777 s
+# the rollback then restores the old jail, unbans only the addresses banned
+# since its snapshot and restarts fail2ban. A pre-existing ban of a documentation
+# address (203.0.113.77, sshd jail) is added before the run and must survive. There is no poller and no race. The ban itself expires after 777 s
 # even if everything else failed, so the VM cannot stay locked out. On hosts
 # where the ban also drops the established connection the later role tasks
 # report UNREACHABLE; the play ignores that (ignore_unreachable) because the
@@ -321,6 +322,11 @@
         owner: root
         group: root
         mode: "0700"
+
+    # A ban that exists before the run: the rollback must leave it alone.
+    - name: Ban a documentation address in the sshd jail before the run
+      ansible.builtin.command: fail2ban-client set sshd banip 203.0.113.77
+      changed_when: true
 
     - name: Expect the fresh-login proof to fail
       ansible.builtin.set_fact:
@@ -434,11 +440,12 @@
       changed_when: false
       become: true
 
-    - name: Assert fail2ban is back on the previous jail with nobody banned
+    - name: Assert fail2ban is back on the previous jail, the run's ban gone and the earlier ban kept
       ansible.builtin.assert:
         that:
           - sshb_rb_controller_ip not in sshb_rb_f2b_status.stdout
-          - sshb_rb_f2b_status.stdout is search("Currently banned:\s+0")
+          - sshb_rb_f2b_status.stdout is search("Currently banned:\s+1")
+          - "'203.0.113.77' in sshb_rb_f2b_status.stdout"
           - sshb_rb_f2b_settings.stdout is not search("bantime=777")
           - sshb_rb_controller_ip in sshb_rb_f2b_settings.stdout
         fail_msg: |-
@@ -475,6 +482,11 @@
       ansible.builtin.file:
         path: /usr/local/sbin/sshb-test-ban
         state: absent
+      become: true
+
+    - name: Remove the pre-existing test ban
+      ansible.builtin.command: fail2ban-client set sshd unbanip 203.0.113.77
+      changed_when: true
       become: true
 
 # ---------------------------------------------------------------------------

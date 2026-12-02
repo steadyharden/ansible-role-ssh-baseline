@@ -200,7 +200,20 @@
           changed_when: false
           failed_when: false
           check_mode: false
+          no_log: true  # policy-rc.d output is site text; only the rc is used
           loop: [fail2ban, nftables]
+          when:
+            - not ansible_check_mode
+            - sshb_inhibit_needed | bool
+
+        - name: Keep only the service name and exit code of the policy-rc.d probe
+          ansible.builtin.set_fact:
+            sshb_policy_rc_codes: >-
+              {{ sshb_policy_rc_codes | default([]) + [{'svc': item.item, 'rc': item.rc | default('n/a')}] }}
+          loop: "{{ sshb_policy_rc_probe.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+          no_log: true
           when:
             - not ansible_check_mode
             - sshb_inhibit_needed | bool
@@ -210,14 +223,14 @@
             that:
               - item.rc == 101
             fail_msg: >-
-              /usr/sbin/policy-rc.d does not forbid starting {{ item.item }} (exit {{ item.rc | default('n/a') }}, 101
+              /usr/sbin/policy-rc.d does not forbid starting {{ item.svc }} (exit {{ item.rc }}, 101
               expected), so the package install could start it before the
               rollback timer is armed. Nothing was installed. Install the
               packages yourself first, or make that policy-rc.d exit 101 for
               them during the run.
-          loop: "{{ sshb_policy_rc_probe.results }}"
+          loop: "{{ sshb_policy_rc_codes }}"
           loop_control:
-            label: "{{ item.item }}"
+            label: "{{ item.svc }}"
           when:
             - not ansible_check_mode
             - sshb_inhibit_needed | bool

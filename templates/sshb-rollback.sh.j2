@@ -247,12 +247,48 @@ mode_status() {
   esac
 }
 
+# Print every active ban as a 'jail ip' line. Fails when fail2ban does not answer.
+fail2ban_bans() {
+  local out jails jail ip
+  fail2ban-client ping >/dev/null 2>&1 || return 1
+  out="$(fail2ban-client status 2>/dev/null)" || return 1
+  jails="$(printf '%s\n' "${out}" | sed -n 's/^.*Jail list:[[:space:]]*//p' | tr ',' ' ')"
+  for jail in ${jails}; do
+    out="$(fail2ban-client status "${jail}" 2>/dev/null)" || continue
+    for ip in $(printf '%s\n' "${out}" | sed -n 's/^.*Banned IP list:[[:space:]]*//p'); do
+      printf '%s %s\n' "${jail}" "${ip}"
+    done
+  done
+}
+
+# Unban what is banned now but was not in ${1} (the pre-run list). A missing list
+# means nothing was recorded: nothing is unbanned. A vanished jail is skipped.
+unban_new_bans() {
+  local before="$1" jail ip
+  [[ -f "${before}" ]] || { log "no ban record; leaving all bans alone"; return 0; }
+  while read -r jail ip; do
+    [[ -n "${jail}" && -n "${ip}" ]] || continue
+    if grep -qxF -- "${jail} ${ip}" "${before}"; then continue; fi
+    fail2ban-client set "${jail}" unbanip "${ip}" >/dev/null 2>&1 \
+      || log "WARN: could not unban an address (the jail may be gone)"
+  done < <(fail2ban_bans)
+}
+
 record_fail2ban() {
   local d="$1/fail2ban"
   mkdir -m 0700 -- "${d}" || return 1
   if [[ -f "${jail}" ]]; then cp -a -- "${jail}" "${d}/steadyharden.local" || return 1; fi
   if systemctl is-active fail2ban.service >/dev/null 2>&1; then : > "${d}/was-active"; fi
   if systemctl is-enabled fail2ban.service >/dev/null 2>&1; then : > "${d}/was-enabled"; fi
+  # Bans already in place before the run, as 'jail ip' lines (0600, root). Rollback
+  # unbans only what is banned beyond this list. Best effort: no fail2ban, no file.
+  # A fail2ban that was not running has no live bans: the record is then empty. One that
+  # was running but did not answer leaves no record (rollback unbans nothing).
+  if fail2ban_bans > "${d}/bans-before.tmp" 2>/dev/null || [[ ! -f "${d}/was-active" ]]; then
+    chmod 0600 -- "${d}/bans-before.tmp" && mv -f -- "${d}/bans-before.tmp" "${d}/bans-before" || return 1
+  else
+    rm -f -- "${d}/bans-before.tmp"
+  fi
   : > "${d}/recorded"
 }
 
@@ -727,12 +763,10 @@ restore_fail2ban() {
   if ! systemctl cat fail2ban.service >/dev/null 2>&1; then
     return 0
   fi
-  # Bans survive a restart through fail2ban's database: clear them first so
-  # the controller is not banned again by the restart.
-  if fail2ban-client ping >/dev/null 2>&1; then
-    fail2ban-client unban --all >/dev/null 2>&1 \
-      || log "WARN: could not unban all addresses"
-  fi
+  # Bans survive a restart through fail2ban's database: unban the ones added
+  # during this run first so the controller is not banned again by the restart.
+  # Bans that existed before the run stay.
+  unban_new_bans "${f2b}/bans-before"
   if [[ -f "${f2b}/was-active" ]]; then
     systemctl reset-failed fail2ban.service >/dev/null 2>&1 || true
     systemctl restart fail2ban.service \

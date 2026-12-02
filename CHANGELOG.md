@@ -19,6 +19,14 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 
 ### Safety
 
+- fail2ban recovery no longer clears every ban. The snapshot records the
+  existing bans as `jail ip` lines (`fail2ban/bans-before`, mode 0600); rollback
+  unbans only addresses banned since, so a controller banned during the run is
+  still freed and earlier bans stay. A missing record or a vanished jail is
+  tolerated. The matching Known limitation is removed.
+- The policy-rc.d start probe is `no_log`; the refusal shows only the service
+  name and the exit code.
+
 - Second review round: preflight also refuses a symlinked `sshd_config.d`
   directory and an `Include` inside a `Match` block (messages name the path;
   the Match check keeps only a yes/no verdict). The rollback snapshot copies the
@@ -267,7 +275,7 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
   rollback timer; check mode is documented as able to show the `Include` line
   and managed drop-in diffs from the planning probes; the Proxmox harness
   README describes the real EL first-boot skew heuristic. New known
-  limitation: fail2ban recovery clears active bans in all jails.
+  limitation: fail2ban recovery clears active bans in all jails (since fixed, see below).
 - Molecule Proxmox `create.yml`: the EL first-boot cloud-init `package_upgrade`
   (`dnf -y upgrade`) can fail on AppStream/BaseOS mirror skew (best update
   candidate / `nothing provides`). The harness no longer fails on

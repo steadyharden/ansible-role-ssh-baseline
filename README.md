@@ -250,7 +250,7 @@ table below before the first run.
 | `sshb_fail2ban_banaction` | `""` (per distro: `nftables-multiport`) | fail2ban ban action written to the sshd jail. Empty keeps the distro value from `vars/`; set it only to another action the installed fail2ban ships. |
 | `sshb_fail2ban_banaction_allports` | `""` (per distro: `nftables-allports`) | Same for the all-ports action. |
 | `sshb_fail2ban_ignoreip` | `["127.0.0.1/8", "::1"]` | IP addresses and CIDR ranges that are never banned. The default exempts loopback only; see [fail2ban and your controller](#fail2ban-and-your-controller). |
-| `sshb_auto_updates_enabled` | `true` | Configure automatic updates. The update packages are installed regardless; `false` only skips the role's configuration and leaves earlier update configuration and timers in place (see [Known limitations](#known-limitations)). |
+| `sshb_auto_updates_enabled` | `true` | Configure automatic updates. The update packages are installed regardless; `false` only skips the role's configuration and leaves earlier update configuration and timers in place. Exception: on Rocky, AlmaLinux and Amazon Linux it also stops and disables the role-managed auto-reboot timer and archives its timer and service units (`<unit>.<epoch>.<random>.removed~`) (see [Known limitations](#known-limitations)). |
 | `sshb_auto_updates_security_only` | `true` | Limit automatic updates to security patches only. |
 | `sshb_auto_reboot` | `false` | Reboot automatically when updates require it. On the RedHat family this installs the `needs-restarting` provider (`yum-utils`, or `dnf-utils` on Amazon Linux 2023) from the distro's stock repos; installed only when this is on. The timer reboots only when `needs-restarting -r` exits 1 (reboot required); any other failure is logged and does not reboot. Setting it back to `false` stops and removes the role-managed timer and service. |
 | `sshb_auto_reboot_time` | `03:{{ ... }}` (minute spread per host) | Daily auto-reboot time; the minute is spread deterministically per host. |
@@ -304,7 +304,7 @@ causes is fail2ban's own table, which fail2ban's ban action adds when the
 jail starts. Ubuntu hosts with ufw installed keep behaving as before, and an
 EL host whose firewalld already runs (often on the nftables backend) is left
 alone. A rollback
-removes the jail and unbans everything, but leaves the `nftables` package
+removes the jail and unbans the addresses banned during the run, but leaves the `nftables` package
 installed.
 
 ### TCP forwarding, ProxyJump and VS Code Remote SSH
@@ -454,8 +454,8 @@ In order, it:
 
 - when a fail2ban state was recorded in the snapshot, puts the fail2ban jail
   (`/etc/fail2ban/jail.d/steadyharden.local`) back from it, or removes it if it
-  did not exist before; makes a best-effort `fail2ban-client unban --all`
-  (clearing all bans in all jails); then restores fail2ban's previous state
+  did not exist before; unbans, best effort, only the addresses banned
+  since the snapshot (bans that existed before the run stay); then restores fail2ban's previous state
   (restarted if it was running, stopped if not, and disabled if it was not
   enabled). A fail2ban the run had just installed was recorded as not
   running and not enabled, so it is stopped and disabled again. This step is
@@ -561,9 +561,11 @@ If you hit a problem, please open a GitHub issue with the failure output
   of the rollback script and the boot unit, which are written before the SSH
   snapshot, and the archived auto-reboot units (`<unit>.<epoch>.<random>.removed~`;
   each name is unique and an existing archive is never overwritten).
-- Fail2ban recovery clears active bans across all jails, including bans that
-  were already in place before the run (best effort, and only when a fail2ban
-  state was recorded).
+- If staging fails before validation (for example, the backup filesystem is
+  full), the role can report that sshd rejected the candidate even though
+  validation never ran.
+- On a fresh host, check mode can fail when a template needs a directory that
+  an earlier task only previewed creating.
 - Unusual layouts are refused in preflight, before any SSH change: a symlinked
   `sshd_config`, `sshd_config.d` directory or
   `sshd_config.d/00-steadyharden.conf`, and an `Include` directive inside a
