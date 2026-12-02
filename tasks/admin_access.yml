@@ -56,7 +56,8 @@
   check_mode: false
   loop: "{{ sshb_admin_users }}"
   loop_control:
-    label: "{{ item }}"
+    index_var: sshb_idx
+    label: "admin account {{ sshb_idx + 1 }}"
 
 - name: Read the effective staged sshd configuration for each admin user
   ansible.builtin.command:
@@ -73,7 +74,8 @@
   no_log: true  # the effective config stays out of results and -v output
   loop: "{{ sshb_admin_users | product(sshb_login_sources) | list }}"
   loop_control:
-    label: "{{ item.0 }}"
+    index_var: sshb_idx
+    label: "admin access check {{ sshb_idx + 1 }}"
 
 - name: Start the list of admin access verdicts
   ansible.builtin.set_fact:
@@ -88,7 +90,8 @@
   no_log: true
   loop: "{{ sshb_login_effective.results }}"
   loop_control:
-    label: "{{ item.item.0 }}"
+    index_var: sshb_idx
+    label: "admin access check {{ sshb_idx + 1 }}"
   vars:
     sshb_login_user: "{{ item.item.0 }}"
     sshb_login_cfg: "{{ item.stdout }}"
@@ -163,7 +166,8 @@
       controller's address ({{ item.verdict }}). The SSH change was not made: no
       snapshot, no timer, no live SSH file written. Fix sshb_allow_groups,
       sshb_extra_options or the other sshd drop-ins first.
-    success_msg: "The staged configuration lets {{ item.user }} in."
+    success_msg: "The staged configuration passed admin access check {{ sshb_idx + 1 }}."
   loop: "{{ sshb_login_verdicts }}"
   loop_control:
-    label: "{{ item.user }}"
+    index_var: sshb_idx
+    label: "admin access check {{ sshb_idx + 1 }}"

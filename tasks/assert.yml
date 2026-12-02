@@ -33,4 +33,4 @@
     fail_msg: >-
       sshb_admin_users is empty. Set it to the list of users that must keep SSH access,
       for example: sshb_admin_users: [deploy]. Each user must already exist and have an SSH key.
-    success_msg: "Admin users: {{ sshb_admin_users | join(', ') }}."
+    success_msg: "Admin account check passed ({{ sshb_admin_users | length }} accounts)."

@@ -47,12 +47,12 @@
       ansible.builtin.assert:
         that:
           - sshb_rb_uu.rc is defined
-          - sshb_rb_allowed_ok | bool
-          - sshb_rb_archive_ok | bool
-          - not (sshb_rb_broad | bool)
+          - (sshb_rb_allowed_ok | string | lower) == 'true'
+          - (sshb_rb_archive_ok | string | lower) == 'true'
+          - (sshb_rb_broad | string | lower) == 'false'
         quiet: true
         fail_msg: >-
-          allowed_pattern_present={{ sshb_rb_allowed_ok | bool }},
-          security_archive_present={{ sshb_rb_archive_ok | bool }},
-          broader_origin_present={{ sshb_rb_broad | bool }}
+          allowed_pattern_present={{ sshb_rb_allowed_ok | string | lower }},
+          security_archive_present={{ sshb_rb_archive_ok | string | lower }},
+          broader_origin_present={{ sshb_rb_broad | string | lower }}
         success_msg: "allowed_pattern_present=true, security_archive_present=true"

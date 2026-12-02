@@ -51,8 +51,10 @@ transaction and the fresh-login proof.
   source addresses are unknown. Host-name patterns (no reverse DNS), IPv6 CIDR
   entries and anything outside these options (`AuthorizedKeysFile`, key
   options, PAM, a locked account) are not evaluated; a host-name or IPv6
-  `user@host` pattern is assumed to match. When the source is unknown, a
-  `user@host` entry is not held against the admin.
+  `user@host` pattern is assumed to match. When the controller's source
+  address is unknown, the host part of a `user@host` entry is treated as
+  matching: an `AllowUsers` `user@host` entry counts for the admin, and a
+  matching `DenyUsers` `user@host` entry still refuses the run.
 - **SSH snapshot per transaction.** The snapshot covers the SSH transaction
   (it is taken before the first live sshd, socket or jail file changes);
   package installs and the files listed under "Non-SSH files" below come
@@ -138,8 +140,9 @@ transaction and the fresh-login proof.
   amazonlinux repository — the role skips the EPEL step there and never
   adds third-party repos. `sshb_fail2ban_enabled: false` is a real opt-out:
   the role does not install fail2ban at all.
-- **Idempotent.** A second run reports `changed=0`, so the role is safe to
-  run from cron or CI.
+- **Idempotent.** On a host that is already converged and unchanged, a second
+  run reports `changed=0`, so the role is safe to run from cron or CI (see
+  [Known limitations](#known-limitations) for the one exception).
 - **Check mode is a partial preview.** `--check --diff` runs the preflight
   checks and previews the package, script and update-configuration tasks. It
   writes no snapshot, starts no timer and starts no service. The transaction
@@ -403,7 +406,8 @@ change something, the apply order is:
    file has changed yet.
 2. `sshb-rollback --apply` (the role uses `--apply`; the Proxmox harness uses
    `--begin`), one locked, root-run step. It checks that the live
-   `sshd_config` and drop-ins are still the ones that were staged, then
+   `sshd_config` and drop-ins are still the ones that were staged (the
+   role's own `00-steadyharden.conf` is excluded from that comparison), then
    creates a NEW snapshot directory (sshd configuration, `sshd_config.d`,
    socket artifacts, fail2ban state), writes `COMPLETE`, records it as
    `ACTIVE`, arms the rollback timer (default 180 seconds,
@@ -519,7 +523,7 @@ is `none` or `rolled-back`:
 |---|---|---|
 | `none` | No transaction in flight. | The run continues. |
 | `pending` | The rollback timer is armed. | Wait for it to fire and finish, then run the role again. |
-| `running` | A rollback is running or holds the lock. | Wait for it to finish. |
+| `running` | The lock is held: a rollback is running, or an apply or commit is in progress. | Wait for it to finish. |
 | `rolled-back` | A rollback completed; the host is on the snapshot's state. | The run continues. A rerun may find the host already converged and skip a new transaction. |
 | `rollback-failed` | A rollback started and did not finish; the host may be half restored. | Read the journal and repair by hand, or run the script again with the snapshot named in `ACTIVE`. |
 | `unresolved` | A transaction is recorded but no timer is armed (for example a reboot lost the transient timer and the boot unit did not run or failed). | Restore with `sshb-rollback <snapshot>`, then run the role again. |
@@ -557,6 +561,10 @@ If you hit a problem, please open a GitHub issue with the failure output
 
 ## Known limitations
 
+- If only the owner or mode of a managed drop-in has drifted, each run
+  reports a change but does not correct it; fix the permissions by hand. (The
+  plan step sees the owner/mode difference and starts a transaction, but the
+  publish step only compares file content.)
 - If fail2ban is running but its status check fails when the snapshot is
   taken, there is no complete ban record, so rollback leaves bans alone apart
   from unbanning the controller (best effort). If a single jail's query fails

@@ -19,6 +19,9 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 
 ### Fixed
 
+- Success messages and loop labels in the asserts, preflight and admin-access
+  check no longer print admin user names (they show "admin account N" and a
+  count). Failure messages name only the failing user.
 - A failed package fetch now prints only the package names, the module rc and
   failed state, and a hint to check APT or DNF on the host: every apt/dnf
   install task runs with `no_log` inside a `block`/`rescue`, so repository
@@ -38,6 +41,12 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
   is missing; it reports only the user and whether a key is present.
 
 ### Docs
+
+- README: the apply-time comparison excludes `00-steadyharden.conf`; a second
+  run reports `changed=0` only on converged, unchanged hosts, with a known
+  limitation for owner/mode drift on a managed drop-in; `user@host` handling
+  when the controller address is unknown; `--status` `running` covers apply
+  and commit. Proxmox scenario README: EL skew trace names match `create.yml`.
 
 - README: rollback unban wording covers both branches (complete ban record,
   known controller address) and calls unbanning best effort; the nftables

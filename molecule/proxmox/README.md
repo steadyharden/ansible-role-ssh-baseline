@@ -211,15 +211,16 @@ retries `sudo dnf -y upgrade --nobest` (and `--skip-broken` if that is not
 enough), prints the skipped packages, and carries on; cloud-init may stay at
 `status: error`. Recovery is gated on the VM's combined cloud-init status and
 log output matching all of: an EL/dnf platform (Rocky, Alma, Amazon Linux), a
-`package_upgrade` / `dnf upgrade` trace, and a `cannot install the best update
-candidate` / `nothing provides` / `best update candidate` message.
+`package-update-upgrade` / `package_update_upgrade` / `dnf ... upgrade` trace,
+and a `cannot install the best update candidate` / `nothing provides` / `best
+update candidate` message.
 
 - Accepted cloud-init statuses are `done`, `degraded done`, `error` and
   `degraded error` (the wait itself fails on anything else). `done` and
   `degraded done` pass on every platform and never reach the skew heuristic.
 - The skew heuristic runs only on the error path, for a VM whose status is
   `error` or `degraded error` (both enter the check).
-- The "package_upgrade / dnf upgrade trace" condition is the case-insensitive
+- The "package-update-upgrade / dnf upgrade trace" condition is the case-insensitive
   regex `package[-_]update[-_]upgrade|dnf.* upgrade`, so the accepted forms are
   `package-update-upgrade`, `package_update_upgrade` (and mixed forms) or a
   `dnf` command line containing ` upgrade`. On that path a VM whose output does not match all three conditions
