@@ -155,8 +155,10 @@ enough), prints the skipped packages, and carries on; cloud-init may stay at
 log output matching all of: an EL/dnf platform (Rocky, Alma, Amazon Linux), a
 `package_upgrade` / `dnf upgrade` trace, and a `cannot install the best update
 candidate` / `nothing provides` / `best update candidate` message. A VM whose
-output does not match all three fails create, including any non-`done` status
-on Debian/Ubuntu. A VM that does match is treated as the known skew even if
+output does not match all three fails create. Both `done` and `degraded done`
+are accepted cloud-init completion statuses on every platform; the skew check
+above applies only on the error path (a VM whose status is not `done` or
+`degraded done`), where a Debian/Ubuntu VM can never match it. A VM that does match is treated as the known skew even if
 the output also holds an unrelated cloud-init error: that error does not fail
 create by itself, and create passes if the `dnf` retry succeeds. Only a
 failing retry fails create.

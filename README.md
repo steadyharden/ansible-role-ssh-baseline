@@ -38,7 +38,8 @@ transaction and the fresh-login proof.
   the effective `AllowUsers`, `AllowGroups`, `DenyUsers` or `DenyGroups`
   (from any drop-in or `Match` block) exclude one of them, or public-key login
   or root login for `root` is switched off, the run fails before any
-  snapshot, timer or live file exists. The check asks the staged `sshd`
+  snapshot, timer or SSH configuration change is made (packages and the
+  rollback helpers may already be installed by then). The check asks the staged `sshd`
   (`sshd -T -C`) for the Ansible connection's source address (read from
   `SSH_CONNECTION` before any privilege escalation), or for loopback when that
   is unknown, so `Match Address` blocks are evaluated for the controller.
@@ -77,8 +78,9 @@ transaction and the fresh-login proof.
   in the same directory (Ansible's naming; local time, not UTC). A failed
   backup fails the task before the file is overwritten. Nothing is copied when
   the content already matches. When `sshb_auto_reboot` is off and a role-made
-  auto-reboot unit exists, it is renamed to `<unit>.<epoch>.removed~` (never
-  deleted; a failed move fails the task and leaves the unit in place). There is
+  auto-reboot unit exists, it is renamed to `<unit>.<epoch>.XXXXXX.removed~` (`XXXXXX` is a unique
+  `mktemp` suffix; never deleted; a failed move removes the reserved empty
+  name, fails the task and leaves the unit in place). There is
   no `.sshb-orig` copy and no automatic pruning: old backups stay until you
   remove them. The backup names are ignored by APT, dnf and systemd. These
   files are not part of the SSH rollback transaction: `sshb-rollback` never
@@ -134,12 +136,12 @@ transaction and the fresh-login proof.
   checks and previews the package, script and update-configuration tasks. It
   writes no snapshot, starts no timer and starts no service. The transaction
   itself (staging, the admin-access check, arming, the publish and restart,
-  the fresh-login proof) is skipped, so a check run does not show the sshd or
-  fail2ban change and cannot tell you whether the real run will pass those
-  steps. The planning probes do run in check mode, so `--diff` can show an
-  SSH diff for the `Include` line in `sshd_config` and for the managed sshd
-  drop-in (`tasks/plan.yml`). The complete staged candidate configuration and
-  its `sshd -t` validation are skipped.
+  the fresh-login proof) is skipped, so a check run cannot tell you whether
+  the real run will pass those steps. The planning probes do run in check
+  mode (`tasks/plan.yml`), so `--diff` can show an SSH diff for the `Include`
+  line in `sshd_config` and for the managed sshd drop-in. It does not preview
+  or validate the complete staged candidate: the `sshd -t` of the full
+  candidate is skipped.
 
 ## Requirements
 

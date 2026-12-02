@@ -97,10 +97,15 @@
 
     # Built from the saved byte copy (sshd_config.orig), the very bytes that
     # --apply later compares with the live file, never from a second read.
+    # The live config is secret-adjacent: no_log: true keeps its content (and
+    # the rendered candidate below) out of task results, diffs and -v output.
+    # Only this task and the next two carry it; the registered content is
+    # cleared as soon as the candidate is written.
     - name: Read the saved copy of the live sshd_config
       ansible.builtin.slurp:
         path: "{{ sshb_stage_dir }}/sshd_config.orig"
       register: sshb_stage_live_config
+      no_log: true
 
     # The role's Include line is always first. On any other Include line only
     # the operands that point into the live drop-in directory are dropped (so
@@ -137,6 +142,13 @@
         sshb_stage_dropin_rx: |-
           ^["']?({{ sshb_sshd_config_d | regex_escape }}|{{ (sshb_sshd_config_d | relpath(sshb_sshd_config | dirname)) | regex_escape }})(/|["']?$)
       changed_when: false
+      diff: false
+      no_log: true
+
+    - name: Drop the saved sshd_config content from memory
+      ansible.builtin.set_fact:
+        sshb_stage_live_config: {}
+      no_log: true
 
     - name: Validate the staged configuration with sshd -t
       ansible.builtin.command: "sshd -t -f {{ sshb_stage_dir }}/sshd_config"

@@ -150,6 +150,7 @@
   register: sshb_current_effective
   changed_when: false
   check_mode: false
+  no_log: true  # the effective config stays out of results and -v output
 
 - name: Refuse to change the SSH port in place
   # The fresh-login proof and the rollback path both target sshb_port, but

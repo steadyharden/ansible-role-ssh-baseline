@@ -17,6 +17,15 @@ record why the current design is what it is.
 
 ### Safety
 
+- Live `sshd_config` content no longer reaches Ansible output: the slurp that
+  builds the staged candidate and the task that writes it carry
+  `no_log: true` and `diff: false`, the slurped content is cleared right
+  after, and the `sshd -T` effective-config reads and the fact-file read are
+  `no_log: true` too. Staged `sshd -t` and the admin-access check are
+  unchanged (they still read the registered results). Check-mode, backup and
+  admin-access README wording corrected; a failed move of an auto-reboot unit
+  now removes the reserved empty `<unit>.<epoch>.XXXXXX.removed~` name.
+
 - `sshb_backup_root` is canonicalized with `realpath`: snapshots are created
   under the canonical root, and `ACTIVE` is compared in canonical form by
   `--check`, the timer and the boot unit, so a symlinked backup root no longer

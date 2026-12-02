@@ -146,7 +146,7 @@
     # <unit>.<epoch>.<random>.removed~ (a name systemd ignores). The random
     # part comes from mktemp, which creates the name exclusively and fails if it
     # exists, so no earlier archive is ever overwritten; a failed mktemp or mv fails the task and leaves the live file in
-    # place. removes: makes it a no-op when the unit is absent.
+    # place (a failed mv also removes the reserved, still empty archive name). removes: makes it a no-op when the unit is absent.
     - name: Move the role-managed auto-reboot units to a backup name
       ansible.builtin.command:
         argv:
@@ -155,7 +155,7 @@
           - >-
             set -e;
             dest="$(mktemp --suffix=.removed~ "$1.{{ ansible_facts['date_time']['epoch'] }}.XXXXXX")";
-            mv -f -- "$1" "$dest"
+            mv -f -- "$1" "$dest" || { rm -f -- "$dest"; exit 1; }
           - sshb
           - "/etc/systemd/system/{{ item }}"
         removes: "/etc/systemd/system/{{ item }}"
