@@ -19,6 +19,16 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 
 ### Fixed
 
+- A failed package fetch now prints only the package names, the module rc and
+  failed state, and a hint to check APT or DNF on the host: every apt/dnf
+  install task runs with `no_log` inside a `block`/`rescue`, so repository
+  URLs and stderr stay out of the output. The installs and their conditions
+  are unchanged and the run still fails.
+- Docs: rollback wording in the README (an artifact absent from the snapshot is
+  absent after rollback) and the Proxmox scenario README (ban handling after
+  rollback, accepted EL skew trace forms, `degraded error`, the apply-time
+  comparison skipping `00-steadyharden.conf`, the dirty-tree checksum).
+
 - Debian automatic updates now match the security archive by origin, codename
   and label (`Origins-Pattern`), which works with the `oldstable-security` and
   `stable-security` suites of Debian 12 and 13. Only security patterns are

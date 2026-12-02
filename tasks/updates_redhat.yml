@@ -77,17 +77,41 @@
     # both packages live in the distro's stock repos, so installing them
     # needs no third-party repo. Installed only in this opt-in block, the
     # default path adds no package.
-    - name: Install the needs-restarting provider on EL
-      ansible.builtin.dnf:
-        name: yum-utils
-        state: present
+    - name: Install the needs-restarting provider on EL (guarded)
       when: ansible_facts['distribution'] != "Amazon"
+      block:
+        - name: Install the needs-restarting provider on EL
+          ansible.builtin.dnf:
+            name: yum-utils
+            state: present
+          register: sshb_pkg_yumutils_result
+          no_log: true  # fetch errors carry repository URLs and stderr
+      rescue:
+        - name: Report the failed package install without repository output
+          ansible.builtin.fail:
+            msg: >-
+              Installing {{ ['yum-utils'] | join(', ') }} failed
+              (rc={{ (sshb_pkg_yumutils_result | default({})).rc | default('n/a') }},
+              failed={{ (sshb_pkg_yumutils_result | default({})).failed | default(true) }});
+              check DNF on the host (dnf makecache) for details.
 
-    - name: Install the needs-restarting provider on Amazon Linux
-      ansible.builtin.dnf:
-        name: dnf-utils
-        state: present
+    - name: Install the needs-restarting provider on Amazon Linux (guarded)
       when: ansible_facts['distribution'] == "Amazon"
+      block:
+        - name: Install the needs-restarting provider on Amazon Linux
+          ansible.builtin.dnf:
+            name: dnf-utils
+            state: present
+          register: sshb_pkg_dnfutils_result
+          no_log: true  # fetch errors carry repository URLs and stderr
+      rescue:
+        - name: Report the failed package install without repository output
+          ansible.builtin.fail:
+            msg: >-
+              Installing {{ ['dnf-utils'] | join(', ') }} failed
+              (rc={{ (sshb_pkg_dnfutils_result | default({})).rc | default('n/a') }},
+              failed={{ (sshb_pkg_dnfutils_result | default({})).failed | default(true) }});
+              check DNF on the host (dnf makecache) for details.
 
     - name: Write the steadyharden auto-reboot service
       ansible.builtin.template:

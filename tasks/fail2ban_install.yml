@@ -72,13 +72,25 @@
       failed_when: false
       check_mode: false
 
-    - name: Install the EPEL release on the RedHat family
-      ansible.builtin.dnf:
-        name: epel-release
-        state: present
+    - name: Install the EPEL release on the RedHat family (guarded)
       when:
         - ansible_facts['os_family'] == "RedHat"
         - ansible_facts['distribution'] != "Amazon"
+      block:
+        - name: Install the EPEL release on the RedHat family
+          ansible.builtin.dnf:
+            name: epel-release
+            state: present
+          register: sshb_pkg_epel_result
+          no_log: true  # fetch errors carry repository URLs and stderr
+      rescue:
+        - name: Report the failed package install without repository output
+          ansible.builtin.fail:
+            msg: >-
+              Installing {{ ['epel-release'] | join(', ') }} failed
+              (rc={{ (sshb_pkg_epel_result | default({})).rc | default('n/a') }},
+              failed={{ (sshb_pkg_epel_result | default({})).failed | default(true) }});
+              check DNF on the host (dnf makecache) for details.
 
     - name: Install the fail2ban and nftables packages on the RedHat family without starting the services
       when: ansible_facts['os_family'] == "RedHat"
@@ -155,10 +167,22 @@
             - not ansible_check_mode
             - sshb_inhibit_needed | bool
 
-        - name: Install the fail2ban and nftables packages on the RedHat family
-          ansible.builtin.dnf:
-            name: "{{ sshb_fail2ban_packages + ['nftables'] }}"
-            state: present
+        - name: Install the fail2ban and nftables packages on the RedHat family (guarded)
+          block:
+            - name: Install the fail2ban and nftables packages on the RedHat family
+              ansible.builtin.dnf:
+                name: "{{ sshb_fail2ban_packages + ['nftables'] }}"
+                state: present
+              register: sshb_pkg_f2b_dnf_result
+              no_log: true  # fetch errors carry repository URLs and stderr
+          rescue:
+            - name: Report the failed package install without repository output
+              ansible.builtin.fail:
+                msg: >-
+                  Installing {{ (sshb_fail2ban_packages + ['nftables']) | join(', ') }} failed
+                  (rc={{ (sshb_pkg_f2b_dnf_result | default({})).rc | default('n/a') }},
+                  failed={{ (sshb_pkg_f2b_dnf_result | default({})).failed | default(true) }});
+                  check DNF on the host (dnf makecache) for details.
       always:
         # Also after a failed install; only masks that carry this run's marker.
         - name: Remove the runtime masks this run set
@@ -235,12 +259,24 @@
             - not ansible_check_mode
             - sshb_inhibit_needed | bool
 
-        - name: Install the fail2ban and nftables packages on Debian and Ubuntu
-          ansible.builtin.apt:
-            name: "{{ sshb_fail2ban_packages + ['nftables'] }}"
-            state: present
-            update_cache: true
-            cache_valid_time: 3600
+        - name: Install the fail2ban and nftables packages on Debian and Ubuntu (guarded)
+          block:
+            - name: Install the fail2ban and nftables packages on Debian and Ubuntu
+              ansible.builtin.apt:
+                name: "{{ sshb_fail2ban_packages + ['nftables'] }}"
+                state: present
+                update_cache: true
+                cache_valid_time: 3600
+              register: sshb_pkg_f2b_apt_result
+              no_log: true  # fetch errors carry repository URLs and stderr
+          rescue:
+            - name: Report the failed package install without repository output
+              ansible.builtin.fail:
+                msg: >-
+                  Installing {{ (sshb_fail2ban_packages + ['nftables']) | join(', ') }} failed
+                  (rc={{ (sshb_pkg_f2b_apt_result | default({})).rc | default('n/a') }},
+                  failed={{ (sshb_pkg_f2b_apt_result | default({})).failed | default(true) }});
+                  check APT on the host (apt-get update) for details.
       always:
         # Also after a failed install: removes the role-owned policy-rc.d (the
         # marker line) and never an admin's.

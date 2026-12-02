@@ -4,16 +4,40 @@
 # (sshb_fail2ban_packages) are installed by the fail2ban task, because they
 # need EPEL.
 
-- name: Install required packages on Debian and Ubuntu
-  ansible.builtin.apt:
-    name: "{{ sshb_packages }}"
-    state: present
-    update_cache: true
-    cache_valid_time: 3600
+- name: Install required packages on Debian and Ubuntu (guarded)
   when: ansible_facts['os_family'] == "Debian"
+  block:
+    - name: Install required packages on Debian and Ubuntu
+      ansible.builtin.apt:
+        name: "{{ sshb_packages }}"
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      register: sshb_pkg_apt_result
+      no_log: true  # fetch errors carry repository URLs and stderr
+  rescue:
+    - name: Report the failed package install without repository output
+      ansible.builtin.fail:
+        msg: >-
+          Installing {{ sshb_packages | join(', ') }} failed
+          (rc={{ (sshb_pkg_apt_result | default({})).rc | default('n/a') }},
+          failed={{ (sshb_pkg_apt_result | default({})).failed | default(true) }});
+          check APT on the host (apt-get update) for details.
 
-- name: Install required packages on the RedHat family
-  ansible.builtin.dnf:
-    name: "{{ sshb_packages }}"
-    state: present
+- name: Install required packages on the RedHat family (guarded)
   when: ansible_facts['os_family'] == "RedHat"
+  block:
+    - name: Install required packages on the RedHat family
+      ansible.builtin.dnf:
+        name: "{{ sshb_packages }}"
+        state: present
+      register: sshb_pkg_dnf_result
+      no_log: true  # fetch errors carry repository URLs and stderr
+  rescue:
+    - name: Report the failed package install without repository output
+      ansible.builtin.fail:
+        msg: >-
+          Installing {{ sshb_packages | join(', ') }} failed
+          (rc={{ (sshb_pkg_dnf_result | default({})).rc | default('n/a') }},
+          failed={{ (sshb_pkg_dnf_result | default({})).failed | default(true) }});
+          check DNF on the host (dnf makecache) for details.

@@ -122,7 +122,8 @@ switch end to end (the helper task files are in `molecule/proxmox-rollback/tasks
    bans the controller. No polling, so the ban cannot land after the proof.
    The proof fails. After
    ~200 s: the rollback restored the jail (diff against the snapshot's
-   `fail2ban/steadyharden.local`), unbanned all, fail2ban is active and
+   `fail2ban/steadyharden.local`), the rollback removed the controller ban and
+   preserved the pre-existing test ban (203.0.113.77), fail2ban is active and
    enabled, the controller is not banned and is back in `ignoreip`, and a
    fresh login works. The ban expires after 777 s on its own, so the VM
    cannot stay locked out.
@@ -192,6 +193,14 @@ Docker only); it stays a local/owner-run proof.
 - The unattended-upgrades origin check reads the dry-run output and only
   checks that an exit code exists, so it can pass if the expected origin text
   was printed before a failed or timed-out dry run.
+- The apply-time comparison in `sshb-rollback --apply`
+  (`templates/sshb-rollback.sh.j2`, the `diff -rq -x 00-steadyharden.conf`
+  check) compares the original main `sshd_config` and the other drop-ins with
+  the staged copies but skips `00-steadyharden.conf`, because staging replaces
+  that file with the candidate.
+- The rollback harness's dirty-tree checksum (`molecule/proxmox-rollback/verify.yml`)
+  hashes the output of `shasum` per file, so it covers the file names as well
+  as their content hashes.
 
 ## EL first-boot upgrade skew
 
@@ -205,11 +214,15 @@ log output matching all of: an EL/dnf platform (Rocky, Alma, Amazon Linux), a
 `package_upgrade` / `dnf upgrade` trace, and a `cannot install the best update
 candidate` / `nothing provides` / `best update candidate` message.
 
-- Accepted cloud-init statuses are `done`, `degraded done` and `error` (the
-  wait itself fails on anything else). `done` and `degraded done` pass on every
-  platform and never reach the skew heuristic.
+- Accepted cloud-init statuses are `done`, `degraded done`, `error` and
+  `degraded error` (the wait itself fails on anything else). `done` and
+  `degraded done` pass on every platform and never reach the skew heuristic.
 - The skew heuristic runs only on the error path, for a VM whose status is
-  `error`. On that path a VM whose output does not match all three conditions
+  `error` or `degraded error` (both enter the check).
+- The "package_upgrade / dnf upgrade trace" condition is the case-insensitive
+  regex `package[-_]update[-_]upgrade|dnf.* upgrade`, so the accepted forms are
+  `package-update-upgrade`, `package_update_upgrade` (and mixed forms) or a
+  `dnf` command line containing ` upgrade`. On that path a VM whose output does not match all three conditions
   fails create (a Debian/Ubuntu VM can never match).
 - A VM that does match is treated as the known skew even if the output also
   holds an unrelated cloud-init error; create then passes if the `dnf` retry
