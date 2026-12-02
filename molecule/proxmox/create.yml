@@ -220,8 +220,11 @@
         host: "{{ item.item.address }}"
         port: 22
         search_regex: OpenSSH
-        delay: 5
-        timeout: 300
+        timeout: 30
+      register: sshb_ssh_banner_rewait
+      until: sshb_ssh_banner_rewait is succeeded
+      retries: 10
+      delay: 5
       when: item.failed
       loop: "{{ sshb_ssh_banner_wait.results }}"
       loop_control:
@@ -269,6 +272,7 @@
       register: sshb_ci_context
       changed_when: false
       failed_when: false
+      no_log: true  # the captured log tail stays out of Ansible output
       loop: "{{ sshb_ci_pending }}"
       loop_control:
         label: "molecule-{{ item.name }} ({{ item.address }})"
@@ -284,15 +288,29 @@
              | selectattr('stdout', 'search', '(?i)cannot install the best update candidate|nothing provides|best update candidate')
              | map(attribute='item') | list }}
 
-    - name: Fail on any cloud-init error that is not the EL upgrade skew
-      ansible.builtin.fail:
-        msg: |-
-          cloud-init did not finish done on molecule-{{ item.item.name }} and it is not the known EL dnf upgrade skew:
-          {{ item.stdout }}
+    - name: Reduce the non-skew cloud-init failures to name and status line
+      # The fail task below loops over this list only, so no raw stdout or
+      # log tail can be serialized into its result.
+      ansible.builtin.set_fact:
+        sshb_ci_failures: >-
+          {{ sshb_ci_failures | default([]) + [{
+               'name': item.item.name,
+               'status': (item.stdout | regex_search('(?m)^status:.*$')) | default('no status line', true)
+             }] }}
       when: item.item.name not in (sshb_ci_skew | map(attribute='name') | list)
       loop: "{{ sshb_ci_context.results }}"
       loop_control:
         label: "molecule-{{ item.item.name }}"
+
+    - name: Fail on any cloud-init error that is not the EL upgrade skew
+      ansible.builtin.fail:
+        msg: |-
+          cloud-init did not finish done on molecule-{{ item.name }} and it is not the known EL dnf upgrade skew
+          ({{ item.status }}).
+          The log is not printed; read /var/log/cloud-init-output.log on the VM.
+      loop: "{{ sshb_ci_failures | default([]) }}"
+      loop_control:
+        label: "molecule-{{ item.name }}"
 
     - name: Retry the first-boot upgrade with dnf --nobest
       # Recovery for upstream AppStream/BaseOS mirror skew only (for example

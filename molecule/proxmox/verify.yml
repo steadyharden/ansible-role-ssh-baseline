@@ -46,6 +46,7 @@
       register: sshb_verify_sshd_config
       changed_when: false
       become: true
+      no_log: true
 
     - name: Assert password authentication and root login are disabled
       ansible.builtin.assert:

@@ -122,6 +122,7 @@
   register: sshb_managed_links
   loop:
     - "{{ sshb_sshd_config }}"
+    - "{{ sshb_sshd_config_d }}"
     - "{{ sshb_sshd_config_d }}/00-steadyharden.conf"
 
 - name: Assert the managed SSH files are not symlinks
@@ -129,13 +130,39 @@
     that:
       - not (item.stat.islnk | default(false))
     fail_msg: >-
-      {{ item.item }} is a symlink. The role does not manage symlinked SSH
-      configuration files: replace it with a regular file (or point the role at
-      the real file) and run again. No SSH change was made.
+      {{ item.item }} is a symlink. The role does not manage a symlinked
+      sshd_config, drop-in file or drop-in directory: replace it with a regular
+      file or directory (or point the role at the real path) and run again.
+      No SSH change was made.
     success_msg: "{{ item.item }} is not a symlink."
   loop: "{{ sshb_managed_links.results }}"
   loop_control:
     label: "{{ item.item }}"
+
+# A scoped Include (inside a Match block) is only valid for some connections.
+# Staging rewrites Include lines as if they were global, so the role refuses
+# the layout instead of rewriting it. Only a yes/no verdict is kept; the file
+# content is not printed. The reader is read-only and runs in check mode.
+- name: Check sshd_config for an Include inside a Match block
+  ansible.builtin.command:
+    argv:
+      - awk
+      - '/^[[:space:]]*[Mm][Aa][Tt][Cc][Hh][[:space:]]/ {m=1} /^[[:space:]]*[Ii][Nn][Cc][Ll][Uu][Dd][Ee][[:space:]]/ && m {f=1} END {print f ? "scoped" : "ok"}'
+      - "{{ sshb_sshd_config }}"
+  register: sshb_scoped_include
+  changed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Assert sshd_config has no Include inside a Match block
+  ansible.builtin.assert:
+    that:
+      - sshb_scoped_include.stdout | trim == 'ok'
+    fail_msg: >-
+      {{ sshb_sshd_config }} has an Include directive inside a Match block. The
+      role does not manage a scoped Include: move the Include above the first
+      Match block (or remove it) and run again. No SSH change was made.
+    success_msg: "{{ sshb_sshd_config }} has no Include inside a Match block."
 
 - name: Validate the current sshd configuration
   ansible.builtin.command: sshd -t
@@ -143,6 +170,7 @@
   changed_when: false
   check_mode: false
   failed_when: false
+  no_log: true  # sshd -t diagnostics can quote config lines
 
 - name: Assert the current sshd configuration is valid
   ansible.builtin.assert:
@@ -150,8 +178,9 @@
       - sshb_sshd_t.rc == 0
     fail_msg: >-
       The current sshd configuration does not pass 'sshd -t'.
-      Fix sshd (or install openssh-server) before running this role. Details:
-      {{ sshb_sshd_t.stderr | default(sshb_sshd_t.msg | default('no output')) }}
+      Fix sshd (or install openssh-server) before running this role
+      (sshd -t exit code {{ sshb_sshd_t.rc | default('unknown') }}; run it
+      yourself on the host to read the diagnostics).
     success_msg: "The current sshd configuration passes 'sshd -t'."
 
 - name: Refuse to run as root over SSH while root login will be denied

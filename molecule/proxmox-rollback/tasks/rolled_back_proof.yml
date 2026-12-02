@@ -61,7 +61,7 @@
 
 - name: Assert the drop-in matches the snapshot
   ansible.builtin.command: >-
-    diff /etc/ssh/sshd_config.d/00-steadyharden.conf
+    cmp -s /etc/ssh/sshd_config.d/00-steadyharden.conf
     {{ sshb_rb_snap }}/sshd_config.d/00-steadyharden.conf
   changed_when: false
   become: true

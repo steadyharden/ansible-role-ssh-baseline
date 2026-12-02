@@ -3,7 +3,7 @@ galaxy_info:
   role_name: ssh_baseline
   namespace: steadyharden
   author: SteadyHarden
-  description: Safe, lockout-proof SSH baseline for Ubuntu, Debian, EL 9 and 10, and Amazon Linux 2023.
+  description: Safe SSH baseline with a rollback safety net for Ubuntu, Debian, EL 9 and 10, and Amazon Linux 2023.
   license: MIT
   min_ansible_version: "2.16"
   platforms:

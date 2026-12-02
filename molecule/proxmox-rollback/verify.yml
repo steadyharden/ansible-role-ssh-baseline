@@ -876,22 +876,105 @@
   hosts: all
   gather_facts: false
   tasks:
+    # Give the guest time to go down so an old listener cannot answer. The
+    # pause is controller-side; the wait below has no module delay so the
+    # task-level retry delay is the only delay.
+    - name: Let the guest go down for the reboot
+      ansible.builtin.pause:
+        seconds: 20
+
+    # A TCP reset while the guest comes back up is transient; retry the
+    # short wait instead of failing the host (seen once on u2604).
     - name: Wait for the SSH banner after the reboot
       ansible.builtin.wait_for:
         host: "{{ ansible_host }}"
         port: 22
         search_regex: OpenSSH
-        delay: 20
-        timeout: 300
+        timeout: 30
       delegate_to: localhost
+      register: sshb_rb_reboot_banner
+      until: sshb_rb_reboot_banner is succeeded
+      retries: 12
+      delay: 10
 
-    - name: Wait for a login with the new boot
+    # During a slow shutdown the OLD sshd can still answer the banner wait and
+    # a plain wait_for_connection (possibly through a persisted ControlMaster
+    # socket). Ansible does not reliably retry an UNREACHABLE result, so probe
+    # from the controller with a local ssh command: a failed login is just a
+    # non-zero rc and `until` retries it. Only a login that reports a boot id
+    # different from the pre-reboot one counts. Connection vars come from the
+    # molecule instance inventory, as in the earlier fresh-login proofs.
+    - name: Wait until the guest answers with a new boot id
+      ansible.builtin.command:
+        argv: "{{ sshb_rb_c_ssh_opts + sshb_rb_c_ssh_key + sshb_rb_c_ssh_target }}"
+      vars:
+        sshb_rb_c_ssh_opts:
+          - ssh
+          - -o
+          - BatchMode=yes
+          - -o
+          - ConnectTimeout=5
+          - -o
+          - StrictHostKeyChecking=no
+          - -o
+          - UserKnownHostsFile=/dev/null
+          - -o
+          - ControlMaster=no
+          - -o
+          - ControlPath=none
+          - -o
+          - IdentitiesOnly=yes
+        sshb_rb_c_ssh_key: "{{ ['-i', ansible_private_key_file] if ansible_private_key_file is defined else [] }}"
+        sshb_rb_c_ssh_target:
+          - -p
+          - "{{ ansible_port | default(22) }}"
+          - "{{ ansible_user }}@{{ ansible_host }}"
+          - cat /proc/sys/kernel/random/boot_id
+      delegate_to: localhost
+      register: sshb_rb_c_new_boot
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      until:
+        - sshb_rb_c_new_boot.rc == 0
+        - (sshb_rb_c_new_boot.stdout | default('') | trim) not in ['', sshb_rb_c_boot_id]
+      retries: 60
+      delay: 5
+
+    - name: Fail if the guest never came back with a new boot id
+      ansible.builtin.assert:
+        that:
+          - sshb_rb_c_new_boot.rc == 0
+          - (sshb_rb_c_new_boot.stdout | default('') | trim) not in ['', sshb_rb_c_boot_id]
+        fail_msg: >-
+          SSH did not come back with a new boot id after the reboot
+          (rc: {{ sshb_rb_c_new_boot.rc | default('none') }},
+          last boot id: {{ sshb_rb_c_new_boot.stdout | default('none') | trim }},
+          pre-reboot boot id: {{ sshb_rb_c_boot_id }},
+          stderr: {{ (sshb_rb_c_new_boot.stderr | default(''))[:200] }}).
+
+    # Drop any connection persisted to the old sshd, then prove Ansible's own
+    # transport reaches the new one.
+    - name: Drop connections to the pre-reboot sshd
+      ansible.builtin.meta: reset_connection
+
+    - name: Wait for Ansible's own connection to the rebooted guest
       ansible.builtin.wait_for_connection:
-        delay: 5
         timeout: 120
 
     - name: Gather facts after the reboot
       ansible.builtin.setup:
+      register: sshb_rb_c_facts
+      ignore_unreachable: true
+      until: not (sshb_rb_c_facts.unreachable | default(false))
+      retries: 12
+      delay: 5
+
+    - name: Fail if the guest became unreachable while gathering facts
+      ansible.builtin.assert:
+        that:
+          - not (sshb_rb_c_facts.unreachable | default(false))
+        fail_msg: "The guest was unreachable after the reboot: {{ sshb_rb_c_facts.msg | default('no message') }}"
 
     - name: Read the new boot id, the boot unit and the timer unit state
       ansible.builtin.shell: |
@@ -936,12 +1019,17 @@
         set -o pipefail
         # '&&': under pipefail without -e a later success would hide a
         # difference in the drop-in tree.
-        diff -r "{{ sshb_rb_snap_c }}/sshd_config.d" /etc/ssh/sshd_config.d \
-          && diff "{{ sshb_rb_snap_c }}/sshd_config" /etc/ssh/sshd_config
+        diff -rq "{{ sshb_rb_snap_c }}/sshd_config.d" /etc/ssh/sshd_config.d >/dev/null \
+          && cmp -s "{{ sshb_rb_snap_c }}/sshd_config" /etc/ssh/sshd_config \
+          || { echo "the live SSH configuration differs from the snapshot (details not printed)"; exit 1; }
+        # The drop-in directory keeps its snapshot mode and owner.
+        [ "$(stat -c '%a %u %g' "{{ sshb_rb_snap_c }}/sshd_config.d")" = "$(stat -c '%a %u %g' /etc/ssh/sshd_config.d)" ] \
+          || { echo "the drop-in directory mode/owner differs from the snapshot"; exit 1; }
       args:
         executable: /bin/bash
       changed_when: false
       become: true
+      no_log: true
 
     - name: List the processes that own the SSH port
       ansible.builtin.shell: |

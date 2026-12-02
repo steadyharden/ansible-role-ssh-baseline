@@ -18,6 +18,7 @@
       ansible.builtin.command: sshd -T
       register: sshb_effective_config
       changed_when: false
+      no_log: true
 
     - name: Assert password authentication is disabled
       ansible.builtin.assert:

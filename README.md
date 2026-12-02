@@ -1,7 +1,7 @@
 # SteadyHarden SSH Baseline
 
 `steadyharden.ssh_baseline` is an Ansible role that applies a safe,
-lockout-proof SSH baseline to Ubuntu, Debian, Enterprise Linux 9 and 10,
+SSH baseline with a rollback safety net to Ubuntu, Debian, Enterprise Linux 9 and 10,
 and Amazon Linux 2023 servers: sshd hardening, fail2ban, and
 security-only automatic updates.
 
@@ -102,7 +102,8 @@ transaction and the fresh-login proof.
   the safety design and has no switch.
 - **Validate before anything goes live.** The new configuration is staged and
   checked with `sshd -t` first; if sshd rejects it the run stops with the
-  validator's output and no sshd, socket or jail file is changed. (Earlier
+  `sshd -t` exit code (diagnostics are withheld; run `sshd -t` on the host)
+  and no sshd, socket or jail file is changed. (Earlier
   steps of the run do write: packages, the rollback script and boot unit, the
   backup directory; see "If something goes wrong".)
 - **Dead man's switch.** After the snapshot is complete, the role arms a
@@ -563,11 +564,30 @@ If you hit a problem, please open a GitHub issue with the failure output
 - Fail2ban recovery clears active bans across all jails, including bans that
   were already in place before the run (best effort, and only when a fail2ban
   state was recorded).
-- A symlinked `sshd_config` or `sshd_config.d/00-steadyharden.conf` is refused
-  in preflight: the role does not manage symlinked SSH configuration files.
-  Replace the link with a regular file first.
-- Admin-access checks use the controller's source address; test other admin
-  login paths separately.
+- Unusual layouts are refused in preflight, before any SSH change: a symlinked
+  `sshd_config`, `sshd_config.d` directory or
+  `sshd_config.d/00-steadyharden.conf`, and an `Include` directive inside a
+  `Match` block in the main `sshd_config` (a scoped Include). The role does
+  not rewrite or preserve them. Replace the link with a regular file or
+  directory, or move the `Include` above the first `Match`, then run again.
+- The scoped-Include check reads only the main `sshd_config`, not included
+  files.
+- The admin-access check evaluates the candidate configuration for the
+  controller's source address (`sshd -T` with a connection spec). It does not
+  prove the login path; the later fresh-connection check does. Test other
+  admin login paths separately.
+- If rollback fails, its error output can include recent SSH service journal
+  lines, which may contain site details.
+- When a staged configuration is rejected, the role reports only the
+  `sshd -t` exit code and does not keep the rejected candidate; running
+  `sshd -t` afterwards checks the live configuration.
+- Output is reduced, not guaranteed clean: the role suppresses sshd
+  diagnostics, `sshd -T` reads, planning probes and the staged-file diffs, but
+  `-vvv`, debug callbacks and third-party plugins may still show more than a
+  normal run.
+- The Proxmox test harness identifies its VMs by the `shb_molecule` tag and the
+  test pool (best effort). It assumes a dedicated test pool and exclusive use of
+  the configured VMIDs and addresses.
 - Automatic-update opt-out (`sshb_auto_updates_enabled: false`) skips
   configuration and can leave previously enabled updates in place; on
   Debian/Ubuntu it can also leave the previous unattended-upgrade reboot

@@ -15,7 +15,20 @@ heading, are pre-release work towards the first release, so they live in one
 written earlier in the same unreleased series; they stay listed because they
 record why the current design is what it is.
 
+Harness: the proxmox-rollback case C verify now waits for a new boot id (not just any login) after the reboot, probing with a controller-side ssh command that retries reliably, then resets the connection and waits for Ansible's own login, so a slow shutdown cannot hand it the old sshd.
+
 ### Safety
+
+- Second review round: preflight also refuses a symlinked `sshd_config.d`
+  directory and an `Include` inside a `Match` block (messages name the path;
+  the Match check keeps only a yes/no verdict). The rollback snapshot copies the
+  drop-in directory with `cp -a`, so its mode and owner are kept and restored.
+  `sshd -t` failures (preflight, stage, rollback script) report only the exit
+  code and a generic message; the stage templates/copies carry `diff: false`;
+  rollback verifiers compare with `cmp`/`diff -q` and print no config; the
+  Proxmox harness prints a cloud-init status line, not the log tail. Docs
+  drop "lockout-proof" and harness ownership is described as best effort on
+  a dedicated pool. Output is reduced, not guaranteed clean under `-vvv`.
 
 - Review follow-up: preflight refuses a symlinked `sshd_config` or managed
   drop-in; the planning probes use `diff: false`; the admin-access check
@@ -23,11 +36,11 @@ record why the current design is what it is.
   not raw `sshd -T` output; "nothing was changed" failure texts are scoped to
   the SSH change. The Proxmox harness now fails create on an occupied VMID,
   tags what it creates (`shb_molecule`, plus pool membership), destroys only
-  VMs carrying that tag in the test pool, and treats an unset or empty
+  VMs carrying that tag in the test pool (best effort), and treats an unset or empty
   `PROXMOX_VALIDATE_CERTS` as verify-on. README recovery, update opt-out and
   harness wording trimmed to match the code; new Known limitations added.
 
-- Live `sshd_config` content no longer reaches Ansible output: the slurp that
+- Live `sshd_config` content is kept out of normal Ansible output: the slurp that
   builds the staged candidate and the task that writes it carry
   `no_log: true` and `diff: false`, the slurped content is cleared right
   after, and the `sshd -T` effective-config reads and the fact-file read are

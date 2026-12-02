@@ -294,8 +294,9 @@ begin_core() {
   trap '[[ "${armed}" -eq 1 ]] || rm -rf -- "${snap}"' EXIT
 
   cp -a -- "${sshd_config}" "${snap}/sshd_config" || die 1 "cannot back up ${sshd_config}."
-  mkdir -m 0700 -- "${snap}/sshd_config.d" || die 1 "cannot create the drop-in backup."
-  cp -a -- "${sshd_config_d}/." "${snap}/sshd_config.d/" || die 1 "cannot back up ${sshd_config_d}."
+  # cp -a of the directory itself (the destination does not exist yet) keeps the
+  # directory's own mode and owner; the restore copies it with cp -a again.
+  cp -a -- "${sshd_config_d}" "${snap}/sshd_config.d" || die 1 "cannot back up ${sshd_config_d}."
   if [[ "${want_socket}" -eq 1 ]]; then
     mkdir -m 0700 -- "${snap}/socket" || die 1 "cannot create the socket backup."
     local p
@@ -462,11 +463,12 @@ sshd_check() {
     case "${dir}" in
       /run/* | /var/run/*)
         log "sshd named a missing privilege-separation directory (${dir}); creating it and testing again."
-        make_privsep_dir "${dir}" || { printf '%s\n' "${out}" >&2; return 1; }
+        make_privsep_dir "${dir}" || { log "ERROR: could not create ${dir}."; return 1; }
         out="$(sshd -t "$@" 2>&1)" && return 0 ;;
     esac
   fi
-  printf '%s\n' "${out}" >&2
+  # The diagnostics can quote config lines: only a generic message is logged.
+  log "ERROR: 'sshd -t' failed (diagnostics not logged; run 'sshd -t' by hand to read them)."
   return 1
 }
 

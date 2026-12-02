@@ -60,7 +60,10 @@ Inputs fall into three groups; nothing lab-specific is committed:
 
 ### VM ownership
 
-The harness only reconfigures and destroys VMs it created itself:
+Ownership is best effort and assumes a dedicated test pool: the operator has
+exclusive use of the configured VMIDs and addresses. The harness checks the
+tag and pool below; it does not defend against another actor changing VMs in
+the range during a run.
 
 - `create.yml` looks up every clone VMID first and **fails if it is already in
   use** (including a leftover tagged VM; run `molecule destroy -s proxmox`
@@ -214,7 +217,7 @@ candidate` / `nothing provides` / `best update candidate` message.
 
 After starting a VM, `create.yml` waits up to 300 s for an `OpenSSH` banner on
 port 22. If it does not appear (a known first-boot network race on the Ubuntu
-26.04 template), the harness reboots that VM once and waits up to 300 s again;
+26.04 template), the harness reboots that VM once and waits again (up to 10 retries of a 30 s check, so a transient connection reset is retried);
 if the banner is still missing, create fails. A slower first boot on one
 platform is therefore usually that single reboot, not a hang.
 

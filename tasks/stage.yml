@@ -59,6 +59,7 @@
         group: root
         mode: "0600"
       changed_when: false
+      diff: false
 
     - name: Stage the existing sshd drop-ins
       ansible.builtin.copy:
@@ -67,6 +68,8 @@
         remote_src: true
         mode: preserve
       changed_when: false
+      diff: false
+      no_log: true
 
     - name: Stage the 00-steadyharden.conf drop-in
       ansible.builtin.template:
@@ -76,6 +79,7 @@
         group: root
         mode: "0644"
       changed_when: false
+      diff: false
 
     - name: Create the staged fail2ban directory
       ansible.builtin.file:
@@ -93,6 +97,7 @@
         group: root
         mode: "0644"
       changed_when: false
+      diff: false
       when: sshb_fail2ban_enabled | bool
 
     # Built from the saved byte copy (sshd_config.orig), the very bytes that
@@ -155,6 +160,7 @@
       register: sshb_stage_validate
       changed_when: false
       check_mode: false
+      no_log: true  # sshd -t diagnostics can quote config lines
   rescue:
     - name: Fail with the validator output; no live SSH file was changed
       ansible.builtin.fail:
@@ -162,7 +168,5 @@
           sshd rejected the candidate configuration, so the SSH change was not
           made (no snapshot, no timer, no live SSH file written; packages and role
           helpers may already be installed).
-          sshd -t output:
-          {{ sshb_stage_validate.stderr | default('') | trim or
-             sshb_stage_validate.stdout | default('') | trim or
-             sshb_stage_validate.msg | default('no output') }}
+          (sshd -t exit code {{ sshb_stage_validate.rc | default('unknown') }};
+          the diagnostics are not printed. Run sshd -t on the host to read them.)
