@@ -105,7 +105,10 @@
     # The role's Include line is always first. On any other Include line only
     # the operands that point into the live drop-in directory are dropped (so
     # the tree does not read it twice); other operands, the keyword and the
-    # indentation stay, and a line with no operand left is dropped. Only
+    # indentation stay, and a line with no operand left is dropped. An operand
+    # counts as "into the live drop-in directory" in its absolute form and in
+    # its form relative to the sshd_config directory. Whitespace is split on
+    # spaces and tabs. Only
     # Include lines are touched. A for loop emits real newlines: join('\n')
     # inside an Ansible template leaves a literal backslash-n.
     - name: Stage the sshd_config with the Include pointing at the staged drop-ins
@@ -132,7 +135,7 @@
         mode: "0600"
       vars:
         sshb_stage_dropin_rx: |-
-          ^["']?{{ sshb_sshd_config_d | regex_escape }}(/|["']?$)
+          ^["']?({{ sshb_sshd_config_d | regex_escape }}|{{ (sshb_sshd_config_d | relpath(sshb_sshd_config | dirname)) | regex_escape }})(/|["']?$)
       changed_when: false
 
     - name: Validate the staged configuration with sshd -t

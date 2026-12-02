@@ -229,8 +229,9 @@ shown):
 
 fail2ban is installed only when `sshb_fail2ban_enabled` is true. During the
 install its service start is held back (a `policy-rc.d` on Debian and Ubuntu,
-created only if none exists and removed only if it is still the role's own
-file; a runtime `systemctl mask` on the RedHat family, removed right after),
+created only if none exists and removed again by its marker line, also after a
+failed install; a runtime `systemctl mask` of fail2ban and nftables on the
+RedHat family, removed right after and only when the role set it),
 and a fresh install is stopped and disabled until the role's armed window, so
 its first activation is covered by the rollback.
 
@@ -314,8 +315,9 @@ and make no claim.
 - ⁴ The Proxmox rollback scenario (lockout, dead man's switch restores
   login) passed on real VMs for all nine platforms on 2026-11-30. That run
   was against the code before the per-transaction snapshot, locking and
-  staging rework and before the single locked `--apply` run; neither the
-  current code nor the reboot-recovery unit has been run on VMs yet. The
+  staging rework and before the single locked `--apply` run, so the current
+  code has not been run on VMs yet. The reboot-recovery boot unit was proven
+  on VMs on all nine platforms (A10 r10, case C), also against earlier code. The
   other Proxmox scenario (`proxmox`, full converge plus reboot) has no
   recorded result here.
 - The GitHub Actions workflow exists but has not run yet; its cells stay
@@ -336,8 +338,8 @@ change something, the apply order is:
    host before the timer exists; none of them changes sshd's configuration or
    starts or restarts sshd. The fail2ban install runs with a verified start
    inhibit (Debian/Ubuntu: a `policy-rc.d` that answers 101 for fail2ban and
-   nftables, checked before the install; EL: a runtime mask, checked before
-   the install) and the role refuses to install if it cannot establish one, so
+   nftables, checked before the install; EL: a runtime mask of both units,
+   checked before the install) and the role refuses to install if it cannot establish one, so
    a fresh fail2ban or nftables is not running before the timer is armed. Then
    stage the one candidate sshd configuration, validate it with `sshd -t`, and
    check that every admin user is still allowed in. No sshd, socket or jail
@@ -350,7 +352,8 @@ change something, the apply order is:
    `sshb_rollback_seconds`) for that exact directory and moves `LATEST`.
 3. Still in that run, each step first checking that the timer for this
    snapshot is still waiting (and that the run has not exceeded its 120 s step
-   budget), every external command wrapped in `timeout -k`: switch `ssh.socket`
+   budget), every external command wrapped in `timeout -k` (the banner and
+   listener polls share one deadline inside that budget): switch `ssh.socket`
    (Ubuntu 24.04+), publish the staged candidate (the same bytes that were
    validated; only the `Include` path is rewritten to the live drop-in
    directory), install the fail2ban jail and (re)start fail2ban, restart sshd
@@ -362,17 +365,20 @@ change something, the apply order is:
    is the `ACTIVE` one, `APPLIED`, and its own timer is still waiting (exit
    20 if the rollback started or finished, 21 if the timer is gone or its
    deadline passed, 27 for another transaction, 28 if the apply did not
-   finish). It then stops the timer and, if the rollback service is busy by
-   then (the timer had already dispatched it), refuses with exit 20: an
-   already-dispatched rollback wins. Otherwise it records `COMMITTED`. If it
-   refuses the play fails, because the login may have been served by the
+   finish). If the rollback service is already busy or started (the timer had
+   dispatched it), it refuses with exit 20: an already-dispatched rollback
+   wins. Otherwise it writes `COMMITTED` durably first and only then stops
+   the timer and clears `ACTIVE`, so the timer is never cancelled before the
+   commit is on disk, and a timer or boot rollback that finds `COMMITTED` (or
+   a snapshot that is no longer `ACTIVE`) does nothing. If it refuses the
+   play fails, because the login may have been served by the
    restored configuration.
 
 A rollback never runs without the lock: if the apply run is still inside its
 change when the timer fires, the rollback waits for it and then restores. The
-apply stops starting new steps after 120 s and each external command is killed
-after its timeout (60 s for `systemctl`), so the lock is released in bounded
-time. If the lock is still not free after 3 x 300 s while the transaction is
+apply stops starting new steps after 120 s and the external commands of the
+script (`systemctl`, `sshd`, `ss`, `sync` and so on) are killed after their
+timeout (60 s for `systemctl`), so the lock is released in bounded time. If the lock is still not free after 3 x 300 s while the transaction is
 `ACTIVE`, the rollback exits 26 (the unit shows as failed) and the boot unit or
 a manual `sshb-rollback` still restores the snapshot. If the host reboots before the commit, `sshb-rollback-boot.service`
 restores the snapshot at boot (journal: `journalctl -u sshb-rollback-boot.service`).
@@ -408,12 +414,14 @@ In order, it:
   that pulls it in, then enables and starts `ssh.service` and checks the
   listener on the SSH port is sshd, so a listener remains). The restore is
   resumable: the new tree is built in `/etc/ssh/.sshb-restore`, the live copy
-  is kept in its `trash/` directory, and a crash or power loss at any point
-  (even with the live drop-in directory already moved away) is picked up by the
+  is kept in its `trash/` directory, and a crash or power loss at any point of the restore
+  (even with the live drop-in directory already moved away; if installing the
+  restored directory fails in the same run, the previous one is put back) is picked up by the
   next run (timer, boot unit or by hand). Nothing is deleted until the
   restored configuration is live and passes `sshd -t`. Otherwise it restarts
   the ssh service, then waits for a listener on the SSH port that answers with
-  an SSH banner. `ROLLBACK_DONE` is only written after that handshake; if it
+  an SSH banner (a banner check, not a full SSH handshake). `ROLLBACK_DONE` is
+  written atomically, only after that check; if the check or the write
   fails the rollback is `ROLLBACK_FAILED` and the retained configuration stays.
 
 Wait about three minutes, then log in again. The host should be back on its

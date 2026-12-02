@@ -24,6 +24,27 @@ record why the current design is what it is.
   A boot-time rollback no longer refuses with "Missing privilege separation
   directory". A real configuration error still refuses to restart sshd.
   `sshb-rollback-boot.service` now also waits for `systemd-tmpfiles-setup.service`.
+- `--commit` now writes `COMMITTED` durably (temp file, `sync`, rename) while
+  the timer is still armed, and only then stops the timer and clears `ACTIVE`.
+  A timer or boot rollback does nothing for a committed snapshot or one that is
+  no longer `ACTIVE`, so a hung or crashed commit can no longer leave a change
+  with no recovery trigger. An already-dispatched rollback still wins (exit 20).
+- Banner and listener polls share one deadline (20 s, never past the 120 s
+  apply budget); every probe honours `timeout -k`. Banner probes use the
+  address and port `ss` reports for the configured port.
+- EL: the fail2ban/nftables install masks both `fail2ban.service` and
+  `nftables.service` (runtime) and verifies it before installing; a
+  pre-existing mask is kept. Role-owned `policy-rc.d` / masks (marker rule) are
+  reconciled at the start of the install, after a failed install and at the
+  end of the role.
+- Rollback: `ROLLBACK_DONE` is written atomically and a failed write reports
+  the rollback as failed; a failed drop-in directory swap puts the previous
+  directory back; relative `Include` operands are handled when staging and
+  when validating the restore.
+- Case C verify: the drop-in tree diff can no longer be hidden by the later
+  main-file diff, and the extra port owner must be systemd PID 1.
+- README: banner described as a banner check (not a handshake); bounded-command
+  claim qualified; boot-unit VM status corrected.
 - Reboot case C accepts sshd alone or sshd plus systemd (active `ssh.socket`)
   as owners of port 22.
 

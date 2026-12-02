@@ -6,7 +6,8 @@
 # {{ sshb_backup_root }}/.lock), so the role's checks, the apply burst, the
 # commit and a firing rollback are serialized. A rollback NEVER runs without
 # the lock: it waits for it. Every external command run by this script is
-# wrapped in 'timeout -k' (see the wrappers below), and --apply stops starting
+# wrapped in 'timeout -k' (see the wrappers below; builtins, sleep and the
+# shell's own file tests are not), and --apply stops starting
 # new steps after ${apply_limit} s, so the lock is released in bounded time. A
 # rollback that still cannot get the lock after 3 x 300 s exits 26 (the unit
 # is then failed; the boot unit and a manual run still recover).
@@ -33,11 +34,12 @@
 #       is waiting is the one armed for this snapshot.
 #   --commit SNAPSHOT
 #       Under the lock: refuse unless SNAPSHOT is ACTIVE, APPLIED and still
-#       pending (timer waiting, rollback not started). Then ONE decision: stop
-#       the timer, and if the rollback service is then busy (the timer had
-#       already dispatched it) refuse with exit 20: an already-dispatched
-#       rollback wins. Otherwise write COMMITTED, stop the service and clear
-#       ACTIVE.
+#       pending (timer waiting, rollback not started) and the rollback service
+#       is not busy (exit 20: an already-dispatched rollback wins). Then
+#       COMMITTED is written durably FIRST (a timer or boot run that finds it
+#       does nothing), and only afterwards the timer is stopped and ACTIVE
+#       cleared. So the only recovery trigger is never cancelled before the
+#       commit is on disk, and a crash in between never reverts a commit.
 #   --status
 #       Print one word: none, pending, running, rolled-back, rollback-failed
 #       or unresolved (ACTIVE is set but nothing is armed, for example after
@@ -111,6 +113,7 @@ log_status() {
 systemctl() { timeout -k 5 60 systemctl "$@"; }
 journalctl() { timeout -k 5 20 journalctl "$@"; }
 systemd-run() { timeout -k 5 30 systemd-run "$@"; }
+sync() { timeout -k 5 30 sync "$@"; }
 sshd() { timeout -k 5 30 sshd "$@"; }
 ss() { timeout -k 5 10 ss "$@"; }
 fail2ban-client() { timeout -k 5 30 fail2ban-client "$@"; }
@@ -189,9 +192,16 @@ active_snapshot() {
   return 0
 }
 
+# Atomic and durable: write a temp file, flush it, rename it over the target,
+# flush the directory. Fails (and leaves no temp file) if any step fails.
 write_file() {
   local tmp="$1.tmp.$$"
-  printf '%s\n' "$2" > "${tmp}" && mv -f -- "${tmp}" "$1"
+  if printf '%s\n' "$2" > "${tmp}" && sync -- "${tmp}" \
+     && mv -f -- "${tmp}" "$1" && sync -- "$(dirname -- "$1")"; then
+    return 0
+  fi
+  rm -f -- "${tmp}"
+  return 1
 }
 
 # Exit unless snapshot $1 is the ACTIVE transaction and still pending: its
@@ -351,24 +361,21 @@ mode_commit() {
   # against a rollback whose deadline passed.
   require_pending "${snap}"
   [[ -e "${snap}/APPLIED" ]] || die 28 "the apply of ${snap} did not finish (no APPLIED marker); NOT committing."
-  # One decision under the lock. The marker is prepared first (so a full disk
-  # cannot fail the commit after the timer is cancelled), then the timer is
-  # stopped: stop is serialized with systemd's own dispatch, so afterwards the
-  # rollback service is either already busy (it was dispatched: it WINS, exit
-  # 20, this commit changes nothing) or it can no longer start. Only then is
-  # COMMITTED published (an atomic rename).
-  local ctmp
-  ctmp="$(mktemp "${snap}/.COMMITTED.XXXXXX")" || die 1 "cannot prepare COMMITTED."
-  date -u +%Y-%m-%dT%H:%M:%SZ > "${ctmp}" || { rm -f -- "${ctmp}"; die 1 "cannot prepare COMMITTED."; }
-  if ! systemctl stop "${timer_unit}" >/dev/null 2>&1; then
-    rm -f -- "${ctmp}"
-    die 23 "could not stop ${timer_unit}; NOT committing (the timer stays in charge)."
-  fi
+  # Order matters. require_pending proved the timer is waiting and the
+  # transaction is ours. If the rollback service is busy or started, it was
+  # already dispatched and WINS (exit 20). Otherwise COMMITTED is made durable
+  # while the timer is still armed and the lock is held: from then on a timer
+  # or boot rollback finds COMMITTED and does nothing, even if it fires before
+  # the stop below takes effect or the stop hangs. Only then the timer is
+  # stopped and ACTIVE cleared. There is no moment with a change in place and
+  # no recovery trigger.
   if service_busy || [[ -e "${snap}/ROLLBACK_STARTED" ]]; then
-    rm -f -- "${ctmp}"
     die 20 "the rollback of ${snap} was already dispatched; it wins and this commit is refused. The host may be back on its previous configuration."
   fi
-  mv -f -- "${ctmp}" "${snap}/COMMITTED" || { rm -f -- "${ctmp}"; die 1 "cannot publish COMMITTED; ${timer_unit} was stopped: run '${self} ${snap}' by hand."; }
+  write_file "${snap}/COMMITTED" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    || die 1 "cannot write COMMITTED; the timer stays armed and in charge."
+  systemctl stop "${timer_unit}" >/dev/null 2>&1 \
+    || log "WARN: could not stop ${timer_unit}; ${snap} is committed, so a late rollback does nothing."
   if [[ "$(active_snapshot)" == "${snap}" ]]; then rm -f -- "${active_file}"; fi
   systemctl reset-failed "${timer_unit}" "${rb_unit}" >/dev/null 2>&1 || true
   if [[ "$(systemctl show -p ActiveState --value "${timer_unit}" 2>/dev/null)" == "active" ]]; then
@@ -456,33 +463,63 @@ sshd_check() {
   return 1
 }
 
+# One absolute deadline (a $SECONDS value) per poll: at most $1 seconds from
+# now, and never later than the apply budget (apply_started + apply_limit)
+# while --apply runs. At least one attempt is always made.
+poll_end=0
+set_poll_end() {
+  poll_end=$(( SECONDS + $1 ))
+  if [[ -n "${apply_started}" ]] && (( apply_started + apply_limit < poll_end )); then
+    poll_end=$(( apply_started + apply_limit ))
+  fi
+}
+
+# Seconds left before poll_end, clamped to 1..$1 (for a timeout of one probe).
+poll_left() {
+  local t=$(( poll_end - SECONDS ))
+  (( t > $1 )) && t=$1
+  (( t < 1 )) && t=1
+  echo "${t}"
+}
+
 # A listening socket is not SSH. Read the protocol banner ("SSH-2.0-...") that
-# sshd sends first from one of the listening addresses; this needs no ssh
-# client package. With ssh.socket the connect starts sshd, so a configuration
-# that listens but cannot start sshd fails here too. 6 s per address at most.
+# sshd sends first from one of the addresses that listen on the configured
+# port ($port; ss prints the real bound address, a wildcard is probed through
+# loopback of the same family). This is a banner proof, not a full SSH
+# handshake, and needs no ssh client package. With ssh.socket the connect
+# starts sshd, so a configuration that listens but cannot start sshd fails here
+# too. Every probe is bounded by 'timeout -k' and by poll_end.
 ssh_banner_ok() {
-  local a h line
+  local a h p t line
   for a in $(ss -ltnH "( sport = :${port} )" 2>/dev/null | awk '{print $4}'); do
+    p="${a##*:}"
     h="${a%:*}"
     h="${h#[}"
     h="${h%]}"
+    h="${h%%\%*}"
     case "${h}" in '*' | 0.0.0.0) h="127.0.0.1" ;; '::') h="::1" ;; esac
-    line="$(timeout -k 2 8 bash -c 'exec 3<>"/dev/tcp/$1/$2" && IFS= read -r -t 6 line <&3 && printf "%s" "${line}"' _ "${h}" "${port}" 2>/dev/null)" || continue
+    [[ "${p}" == "${port}" ]] || continue
+    t="$(poll_left 6)"
+    line="$(timeout -k 2 $(( t + 2 )) bash -c 'exec 3<>"/dev/tcp/$1/$2" && IFS= read -r -t "$3" line <&3 && printf "%s" "${line}"' _ "${h}" "${p}" "${t}" 2>/dev/null)" || continue
     case "${line}" in SSH-2.0-* | SSH-1.99-*) return 0 ;; esac
+    (( SECONDS >= poll_end )) && break
   done
   return 1
 }
 
-# Wait up to ~20 s for a listener on the SSH port that speaks SSH.
+# Wait for a listener on the SSH port that speaks SSH, up to ~20 s and never
+# past the apply budget.
 wait_listener() {
-  for _ in $(seq 1 20); do
+  set_poll_end 20
+  while :; do
     if [[ -n "$(ss -ltnH "( sport = :${port} )" 2>/dev/null)" ]] && ssh_banner_ok; then
       log "a listener is up on port ${port} and answers with an SSH banner."
       return 0
     fi
+    (( SECONDS >= poll_end )) && break
     sleep 1
   done
-  log "ERROR: no listener on port ${port} that answers with an SSH banner after waiting."
+  log "ERROR: no listener on port ${port} that answers with an SSH banner before the deadline."
   return 1
 }
 
@@ -490,22 +527,24 @@ listener_is_sshd() {
   ss -ltnpH "( sport = :${port} )" 2>/dev/null | grep -qF '"sshd"'
 }
 
-# Wait up to ~20 s until the listener on the SSH port is sshd itself (not just
-# any process). While ssh.socket is active systemd owns the listening socket,
-# so any listener counts there.
+# Wait up to ~20 s (same deadline rule as wait_listener) until the listener on
+# the SSH port is sshd itself (not just any process). While ssh.socket is
+# active systemd owns the listening socket, so any listener counts there.
 wait_sshd_listener() {
   if systemctl is-active "${service}.socket" >/dev/null 2>&1; then
     wait_listener
     return $?
   fi
-  for _ in $(seq 1 20); do
+  set_poll_end 20
+  while :; do
     if listener_is_sshd && systemctl is-active "${service}.service" >/dev/null 2>&1 && ssh_banner_ok; then
       log "sshd (${service}.service) is listening on port ${port} and answers with an SSH banner."
       return 0
     fi
+    (( SECONDS >= poll_end )) && break
     sleep 1
   done
-  log "ERROR: ${service}.service is not the listener on port ${port} after waiting."
+  log "ERROR: ${service}.service is not the listener on port ${port} before the deadline."
   return 1
 }
 
@@ -714,6 +753,7 @@ restore_fail2ban() {
 # and passes 'sshd -t'; until then nothing in it is deleted except the
 # disposable copies of the snapshot.
 work="$(dirname -- "${sshd_config}")/.sshb-restore"
+sshd_config_d_rel="{{ sshb_sshd_config_d | relpath(sshb_sshd_config | dirname) }}"
 
 restore_config() {
   local trash="${work}/trash" cfg_check="${work}/new.check"
@@ -730,7 +770,11 @@ restore_config() {
     return 1
   fi
   # Validate the staged tree: point the Include at the staged drop-ins.
-  sed "s#${sshd_config_d}#${work}/new.d#g" "${work}/new.conf" > "${cfg_check}"
+  # (Relative operands such as 'sshd_config.d/*.conf' on an Include line are
+  # pointed at it too, or sshd would read the live drop-ins instead.)
+  sed -e "s#${sshd_config_d}#${work}/new.d#g" \
+      -e "/^[[:space:]]*include[[:space:]]/I s#\([[:space:]\"']\)${sshd_config_d_rel}/#\1${work}/new.d/#g" \
+      "${work}/new.conf" > "${cfg_check}"
   if ! sshd_check -f "${cfg_check}"; then
     log "ERROR: the staged snapshot configuration fails 'sshd -t'; live files untouched, NOT restarting ${service}."
     return 1
@@ -747,18 +791,26 @@ restore_config() {
   # copy is already kept, park it next to the work dir (it is then a copy of
   # the snapshot from an earlier attempt). A live path that is already gone
   # (crash between the two renames) is fine.
+  local aside=""
   if [[ -d "${sshd_config_d}" ]]; then
     if [[ ! -e "${trash}/sshd_config.d" ]]; then
-      mv -T -- "${sshd_config_d}" "${trash}/sshd_config.d" \
-        || { log "ERROR: could not move ${sshd_config_d} aside; live files untouched."; return 1; }
+      aside="${trash}/sshd_config.d"
     else
       rm -rf -- "${work}/parked.d"
-      mv -T -- "${sshd_config_d}" "${work}/parked.d" \
-        || { log "ERROR: could not move ${sshd_config_d} aside; live files untouched."; return 1; }
+      aside="${work}/parked.d"
     fi
+    mv -T -- "${sshd_config_d}" "${aside}" \
+      || { log "ERROR: could not move ${sshd_config_d} aside; live files untouched."; return 1; }
   fi
   if ! mv -T -- "${work}/new.d" "${sshd_config_d}"; then
-    log "ERROR: could not install the restored ${sshd_config_d}. Everything is kept in ${work} and ${snap}; the next run resumes. Manual repair needed."
+    # Never leave the live directory missing in this process: put the previous
+    # tree back. (A crash between the two renames is still resumed by the next
+    # run, which sees the live path gone and installs the new tree.)
+    if [[ -n "${aside}" ]] && mv -T -- "${aside}" "${sshd_config_d}"; then
+      log "ERROR: could not install the restored ${sshd_config_d}; the previous directory was put back. The next run retries."
+    else
+      log "ERROR: could not install the restored ${sshd_config_d}. Everything is kept in ${work} and ${snap}; the next run resumes. Manual repair needed."
+    fi
     return 1
   fi
   if ! mv -T -- "${work}/new.conf" "${sshd_config}"; then
@@ -866,13 +918,25 @@ rollback_locked() {
     log "${snap} was already rolled back; nothing to do."
     return 0
   fi
+  # The timer and the boot unit act only on the ACTIVE transaction: a stale
+  # timer for a snapshot that is no longer ACTIVE (committed, replaced) does
+  # nothing. A manual run (from_timer 0) is the operator's decision.
+  if [[ "${from_timer}" -eq 1 && "$(active_snapshot)" != "${snap}" ]]; then
+    log "${snap} is not the ACTIVE transaction (ACTIVE: '$(active_snapshot)'); the timer rollback does nothing."
+    return 0
+  fi
   [[ -e "${snap}/COMPLETE" ]] \
     || die 22 "snapshot ${snap} has no COMPLETE marker, so it may be partial; refusing to restore. If you checked it by hand, create the file COMPLETE in it and run again."
   rm -f -- "${snap}/ROLLBACK_DONE" "${snap}/ROLLBACK_FAILED"
   date -u +%Y-%m-%dT%H:%M:%SZ > "${snap}/ROLLBACK_STARTED"
   if do_rollback; then
-    date -u +%Y-%m-%dT%H:%M:%SZ > "${snap}/ROLLBACK_DONE"
-    return 0
+    # The marker is what tells the guard the transaction finished: if it cannot
+    # be persisted the rollback is reported as failed, even though SSH may
+    # already be restored.
+    if write_file "${snap}/ROLLBACK_DONE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; then
+      return 0
+    fi
+    log "ERROR: sshd was restored but ROLLBACK_DONE could not be written; reporting failure so the transaction is not taken as finished."
   fi
   date -u +%Y-%m-%dT%H:%M:%SZ > "${snap}/ROLLBACK_FAILED"
   return 1

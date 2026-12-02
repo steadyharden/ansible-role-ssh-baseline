@@ -934,8 +934,10 @@
     - name: Compare the live sshd configuration with the snapshot byte for byte
       ansible.builtin.shell: |
         set -o pipefail
-        diff -r "{{ sshb_rb_snap_c }}/sshd_config.d" /etc/ssh/sshd_config.d
-        diff "{{ sshb_rb_snap_c }}/sshd_config" /etc/ssh/sshd_config
+        # '&&': under pipefail without -e a later success would hide a
+        # difference in the drop-in tree.
+        diff -r "{{ sshb_rb_snap_c }}/sshd_config.d" /etc/ssh/sshd_config.d \
+          && diff "{{ sshb_rb_snap_c }}/sshd_config" /etc/ssh/sshd_config
       args:
         executable: /bin/bash
       changed_when: false
@@ -970,8 +972,10 @@
           - sshb_rb_c_names | unique | difference(['sshd', 'systemd']) | length == 0
           - "'systemd' not in sshb_rb_c_names or (sshb_rb_c_socket.status | default({})).ActiveState | default('') == 'active'"
           - sshb_rb_c_names | select('equalto', 'sshd') | list | length == 1
+          # the extra owner must be systemd as PID 1, not any process named systemd
+          - sshb_rb_c_owners.stdout_lines | select('match', '^systemd ') | reject('equalto', 'systemd 1') | list | length == 0
         fail_msg: >-
-          Expected one sshd listener (plus systemd only while ssh.socket is
+          Expected one sshd listener (plus systemd PID 1 only while ssh.socket is
           active); got {{ sshb_rb_c_owners.stdout_lines }}, ssh.socket
           {{ (sshb_rb_c_socket.status | default({})).ActiveState | default('unknown') }}.
 

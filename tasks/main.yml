@@ -119,6 +119,11 @@
 - name: Write the steadyharden_ssh local fact
   ansible.builtin.include_tasks: fact.yml
 
+# Last look: no start block of this role (policy-rc.d, runtime mask) may
+# outlive the run.
+- name: Remove start blocks this role left behind
+  ansible.builtin.include_tasks: inhibit_reconcile.yml
+
 # Run handlers notified by the updates tasks (daemon-reload) before the play
 # moves on. Neither sshd nor fail2ban is restarted by a handler: the locked
 # 'sshb-rollback --apply' run restarts them, only while the rollback

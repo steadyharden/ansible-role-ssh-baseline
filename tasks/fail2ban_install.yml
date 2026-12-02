@@ -14,16 +14,21 @@
 #     marker. A leftover role-owned file from an interrupted run is removed
 #     first (reconciled); a foreign file (no marker) is never changed or
 #     deleted. A new file is only created when none exists (force: false, so
-#     one that appears meanwhile is never overwritten) and removed again only
-#     while it still has the role's exact content. A concurrent second run of
-#     the role on the same host is not supported.
+#     one that appears meanwhile is never overwritten) and is removed again by
+#     the same marker rule (inhibit_reconcile.yml), also after a failed install
+#     and at the end of the role. A concurrent second run of the role on the
+#     same host is not supported.
 #   - On the RedHat family a package scriptlet does not normally start the
-#     service, but the equivalent inhibit is a runtime mask of fail2ban.service
-#     (/run/systemd/system, gone at reboot) set before the install and removed
-#     right after, only when this run set it. The role checks that the unit
-#     reports masked before it installs, and refuses otherwise. (A mask left by
-#     an interrupted run stays until reboot or 'systemctl unmask --runtime
-#     fail2ban.service'; the run then fails safely when it starts the service.)
+#     service, but the equivalent inhibit is a runtime mask of BOTH
+#     fail2ban.service and nftables.service (/run/systemd/system, gone at
+#     reboot) set before the install whenever either package is missing, and
+#     removed right after, only when this run set it. A mask that already
+#     exists (an admin's, runtime or persistent) is kept and never removed. The
+#     role checks that both units report masked before it installs, and
+#     refuses otherwise. Ownership is a marker file /run/sshb-inhibit.<unit>
+#     written before the mask; inhibit_reconcile.yml removes masks that still
+#     carry it (an interrupted run) at the start of this file and at the end of
+#     the role.
 #   - After a FRESH install (fail2ban was not present before this run) the
 #     service is stopped and disabled again, so the snapshot records it as
 #     not running and not enabled and a rollback puts it back that way. A
@@ -42,6 +47,11 @@
 # Amazon Linux 2023 is skipped for EPEL: it has no EPEL and does not need
 # it, because its stock amazonlinux repo already carries fail2ban 1.1.0
 # and fail2ban-systemd (verified on the amazonlinux:2023 image).
+
+# Runs even when fail2ban is disabled: a leftover block of an interrupted run
+# must not outlive the next run.
+- name: Remove start blocks an interrupted run of this role left behind
+  ansible.builtin.include_tasks: inhibit_reconcile.yml
 
 - name: Install fail2ban
   when: sshb_fail2ban_enabled | bool
@@ -70,54 +80,89 @@
         - ansible_facts['os_family'] == "RedHat"
         - ansible_facts['distribution'] != "Amazon"
 
-    - name: Install the fail2ban and nftables packages on the RedHat family without starting the service
+    - name: Install the fail2ban and nftables packages on the RedHat family without starting the services
       when: ansible_facts['os_family'] == "RedHat"
+      vars:
+        sshb_el_units: [fail2ban.service, nftables.service]
+        sshb_inhibit_needed: "{{ sshb_f2b_present.rc != 0 or sshb_nft_present.rc != 0 }}"
       block:
-        # creates: only mask when nothing masks the unit already, so the
-        # unmask below can never remove somebody else's mask.
-        - name: Mask fail2ban.service for the duration of the install
-          ansible.builtin.command:
-            cmd: systemctl mask --runtime fail2ban.service  # noqa: command-instead-of-module
-            creates: /run/systemd/system/fail2ban.service
-          register: sshb_f2b_masked
+        # Only when no mask exists yet, so a mask of somebody else is never
+        # taken over and the unmask below can never remove it.
+        - name: Look for existing masks of the units
+          ansible.builtin.stat:
+            path: "/run/systemd/system/{{ item }}"
+          register: sshb_el_mask_stat
+          loop: "{{ sshb_el_units }}"
           when:
             - not ansible_check_mode
-            - sshb_f2b_present.rc != 0
+            - sshb_inhibit_needed | bool
 
-        # Refuse to install when the unit is not masked (for example a real
-        # unit file sits in /run/systemd/system, so 'creates' skipped the mask).
-        - name: Read whether fail2ban.service is masked before the install
-          ansible.builtin.command: systemctl is-enabled fail2ban.service  # noqa: command-instead-of-module
-          register: sshb_f2b_mask_check
+        # The marker comes first: a crash between marker and mask is reconciled
+        # (unmask of a mask that does not exist is harmless).
+        - name: Mark the masks this run is about to set
+          ansible.builtin.copy:
+            content: "Managed by steadyharden.ssh_baseline: runtime mask set during the package install.\n"
+            dest: "/run/sshb-inhibit.{{ item.item }}"
+            owner: root
+            group: root
+            mode: "0644"
+            force: false
+          loop: "{{ sshb_el_mask_stat.results | default([]) }}"
+          loop_control:
+            label: "{{ item.item }}"
+          when:
+            - not ansible_check_mode
+            - sshb_inhibit_needed | bool
+            - not item.stat.exists
+
+        - name: Mask the units for the duration of the install
+          ansible.builtin.command: "systemctl mask --runtime {{ item.item }}"  # noqa: command-instead-of-module
+          changed_when: true
+          loop: "{{ sshb_el_mask_stat.results | default([]) }}"
+          loop_control:
+            label: "{{ item.item }}"
+          when:
+            - not ansible_check_mode
+            - sshb_inhibit_needed | bool
+            - not item.stat.exists
+
+        # Refuse to install when a unit is not masked (for example a real unit
+        # file sits in /run/systemd/system).
+        - name: Read whether the units are masked before the install
+          ansible.builtin.command: "systemctl is-enabled {{ item }}"  # noqa: command-instead-of-module
+          register: sshb_el_mask_check
           changed_when: false
           failed_when: false
           check_mode: false
+          loop: "{{ sshb_el_units }}"
           when:
             - not ansible_check_mode
-            - sshb_f2b_present.rc != 0
+            - sshb_inhibit_needed | bool
 
-        - name: Refuse to install fail2ban without a start inhibit
+        - name: Refuse to install without a start inhibit
           ansible.builtin.assert:
             that:
-              - sshb_f2b_mask_check.stdout | trim in ['masked', 'masked-runtime']
+              - item.stdout | trim in ['masked', 'masked-runtime']
             fail_msg: >-
-              fail2ban.service is not masked ('{{ sshb_f2b_mask_check.stdout | trim }}'), so the
+              {{ item.item }} is not masked ('{{ item.stdout | trim }}'), so the
               package install could start it before the rollback timer is armed.
               Nothing was installed. Remove whatever is in
-              /run/systemd/system/fail2ban.service and run the role again.
+              /run/systemd/system/{{ item.item }} and run the role again.
+          loop: "{{ sshb_el_mask_check.results | default([]) }}"
+          loop_control:
+            label: "{{ item.item }}"
           when:
             - not ansible_check_mode
-            - sshb_f2b_present.rc != 0
+            - sshb_inhibit_needed | bool
 
         - name: Install the fail2ban and nftables packages on the RedHat family
           ansible.builtin.dnf:
             name: "{{ sshb_fail2ban_packages + ['nftables'] }}"
             state: present
       always:
-        - name: Remove the runtime mask this run set
-          ansible.builtin.command: systemctl unmask --runtime fail2ban.service  # noqa: command-instead-of-module
-          changed_when: true
-          when: (sshb_f2b_masked | default({})) is changed  # noqa: no-handler
+        # Also after a failed install; only masks that carry this run's marker.
+        - name: Remove the runtime masks this run set
+          ansible.builtin.include_tasks: inhibit_reconcile.yml
 
     - name: Install the fail2ban packages on Debian and Ubuntu without starting the service
       when: ansible_facts['os_family'] == "Debian"
@@ -128,27 +173,12 @@
           exit 101
         sshb_inhibit_needed: "{{ sshb_f2b_present.rc != 0 or sshb_nft_present.rc != 0 }}"
       block:
+        # Any role-owned leftover was removed by the reconcile at the top of
+        # this file; what exists now is foreign and is only probed, never changed.
         - name: Check for an existing policy-rc.d
           ansible.builtin.stat:
             path: /usr/sbin/policy-rc.d
           register: sshb_policy_rc
-
-        - name: Read the existing policy-rc.d
-          ansible.builtin.slurp:
-            path: /usr/sbin/policy-rc.d
-          register: sshb_policy_rc_cur
-          when: sshb_policy_rc.stat.exists
-
-        # Durable ownership: the marker line. A leftover of an interrupted run
-        # is reconciled (removed) here and recreated below when it is needed.
-        - name: Remove a policy-rc.d left behind by an interrupted run of this role
-          ansible.builtin.file:
-            path: /usr/sbin/policy-rc.d
-            state: absent
-          when:
-            - sshb_policy_rc.stat.exists
-            - "'Managed by steadyharden.ssh_baseline' in (sshb_policy_rc_cur.content | b64decode)"
-          register: sshb_policy_rc_stale
 
         # force: false never overwrites a file that appeared since the stat.
         - name: Forbid package-triggered service starts during the install
@@ -163,7 +193,7 @@
           when:
             - not ansible_check_mode
             - sshb_inhibit_needed | bool
-            - not sshb_policy_rc.stat.exists or sshb_policy_rc_stale is changed
+            - not sshb_policy_rc.stat.exists
 
         # Whoever wrote the file in place (this role, or a foreign one that
         # was already there): it must answer 101 for both services.
@@ -203,23 +233,10 @@
             update_cache: true
             cache_valid_time: 3600
       always:
-        - name: Look at policy-rc.d again before removing it
-          ansible.builtin.stat:
-            path: /usr/sbin/policy-rc.d
-            checksum_algorithm: sha1
-          register: sshb_policy_rc_after
-          when: (sshb_policy_rc_write | default({})) is changed  # noqa: no-handler
-
-        # Only a file this run created AND that still has exactly its content.
+        # Also after a failed install: removes the role-owned policy-rc.d (the
+        # marker line) and never an admin's.
         - name: Allow service starts again
-          ansible.builtin.file:
-            path: /usr/sbin/policy-rc.d
-            state: absent
-          when:
-            - (sshb_policy_rc_write | default({})) is changed
-            - sshb_policy_rc_after.stat.exists | default(false)
-            - sshb_policy_rc_after.stat.checksum | default('') == sshb_policy_rc_content | hash('sha1')
-          changed_when: false
+          ansible.builtin.include_tasks: inhibit_reconcile.yml
 
     # A fresh install must not run or start at boot before the role's armed
     # window enables it (the snapshot then records "not running, not enabled").
