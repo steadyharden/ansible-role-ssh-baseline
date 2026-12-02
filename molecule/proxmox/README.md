@@ -144,6 +144,16 @@ molecule test -s proxmox-rollback --platform-name u2404
 This scenario needs Proxmox, so CI does not run it (the CI workflow covers
 Docker only); it stays a local/owner-run proof.
 
+## EL first-boot upgrade skew
+
+On Rocky/Alma/Amazon Linux the template's cloud-init `package_upgrade` can fail
+with `cannot install the best update candidate` / `nothing provides` when the
+mirror serves mismatched AppStream and BaseOS packages. `create.yml` then
+retries `sudo dnf -y upgrade --nobest` (and `--skip-broken` if that is not
+enough), prints the skipped packages, and carries on; cloud-init may stay at
+`status: error`. Any other dnf or cloud-init error, and any non-`done` status on
+Debian/Ubuntu, still fails create.
+
 ## Running
 
 ```bash

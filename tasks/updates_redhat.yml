@@ -11,17 +11,10 @@
 - name: Configure dnf-automatic on the RedHat family
   when: sshb_auto_updates_enabled | bool
   block:
-    # Not part of the SSH rollback: see backup_foreign.yml.
-    - name: Keep a copy of the dnf-automatic files this role overwrites
-      ansible.builtin.include_tasks: backup_foreign.yml
-      vars:
-        sshb_bk_path: "{{ item.path }}"
-        sshb_bk_src: "{{ item.src }}"
-      loop:
-        - {path: /etc/dnf/automatic.conf, src: dnf-automatic-override.conf.j2}
-        - path: /etc/systemd/system/dnf-automatic.timer.d/steadyharden.conf
-          src: dnf-automatic-timer-override.j2
-
+    # Every file written below uses backup: true (Ansible writes
+    # <file>.<pid>.<date>@<time>~ next to the original, only when the content
+    # changes; a failed backup fails the task) and diff: false, which keeps
+    # local file contents out of --diff output. Not part of the SSH rollback.
     - name: Write the dnf-automatic configuration
       ansible.builtin.template:
         src: dnf-automatic-override.conf.j2
@@ -29,6 +22,8 @@
         owner: root
         group: root
         mode: "0644"
+        backup: true
+      diff: false
 
     # The template module does not create parent directories, and EL 9,
     # EL 10, and Amazon Linux 2023 ship no packaged drop-in under
@@ -48,7 +43,9 @@
         owner: root
         group: root
         mode: "0644"
+        backup: true
       register: sshb_dnf_timer_dropin
+      diff: false
 
     # A guarded reload (instead of the daemon-reload handler, which fires no
     # earlier than the end-of-role flush, after the enable/start below) so
@@ -99,7 +96,9 @@
         owner: root
         group: root
         mode: "0644"
+        backup: true
       register: sshb_auto_reboot_service
+      diff: false
 
     - name: Write the steadyharden auto-reboot timer
       ansible.builtin.template:
@@ -108,7 +107,9 @@
         owner: root
         group: root
         mode: "0644"
+        backup: true
       register: sshb_auto_reboot_timer
+      diff: false
 
     # noqa next line: no-handler -- the reload must run before the timer
     # enable/start below; a handler would only fire at play end, after the
@@ -141,10 +142,17 @@
         enabled: false
       when: sshb_reboot_timer_unit.stat.exists
 
-    - name: Remove the role-managed auto-reboot units
-      ansible.builtin.file:
-        path: "/etc/systemd/system/{{ item }}"
-        state: absent
+    # Move, never delete: the unit is renamed to <unit>.<epoch>.removed~ (a
+    # name systemd ignores). A failed mv fails the task and leaves the live
+    # file in place; removes: makes it a no-op when the unit is absent.
+    - name: Move the role-managed auto-reboot units to a backup name
+      ansible.builtin.command:
+        argv:
+          - mv
+          - --
+          - "/etc/systemd/system/{{ item }}"
+          - "/etc/systemd/system/{{ item }}.{{ ansible_facts['date_time']['epoch'] }}.removed~"
+        removes: "/etc/systemd/system/{{ item }}"
       loop:
         - sshb-auto-reboot.timer
         - sshb-auto-reboot.service

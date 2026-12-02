@@ -184,7 +184,9 @@
       # /run/cloud-init/cloud.cfg is root-readable only, and the
       # unprivileged wait hangs forever. Some cloud-init versions also exit
       # non-zero even when the final status prints "done", so the printed
-      # status is checked instead of the return code.
+      # status is checked instead of the return code. A finished run with
+      # "status: error" is not failed here; the tasks below decide whether it
+      # is the known EL package_upgrade mirror skew or a real failure.
       ansible.builtin.command: >-
         ssh -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
         -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
@@ -192,10 +194,121 @@
         "sudo cloud-init status --wait"
       register: sshb_cloud_init_wait
       changed_when: false
-      failed_when: "sshb_cloud_init_wait.stdout is not search('status: (degraded )?done')"
+      failed_when: "sshb_cloud_init_wait.stdout is not search('status: (degraded )?(done|error)')"
       loop: "{{ sshb_platforms }}"
       loop_control:
         label: "molecule-{{ item.name }} ({{ item.address }})"
+
+    - name: Collect cloud-init error context from VMs that did not finish done
+      # Read-only. SHB_EL=1 is printed only on dnf-based EL/Amazon Linux
+      # (rocky, almalinux, amzn); Debian/Ubuntu never get it.
+      ansible.builtin.set_fact:
+        sshb_ci_pending: >-
+          {{ sshb_cloud_init_wait.results
+             | rejectattr('stdout', 'search', 'status: (degraded )?done')
+             | map(attribute='item') | list }}
+
+    - name: Read cloud-init status and log tail on those VMs
+      ansible.builtin.command: >-
+        ssh -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
+        -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
+        -i {{ sshb_ssh_dir }}/molecule_pve molecule@{{ item.address }}
+        "sudo cloud-init status --long; sudo tail -n 200 /var/log/cloud-init-output.log;
+        . /etc/os-release; case $ID in rocky|almalinux|amzn) command -v dnf >/dev/null && echo SHB_EL=1;; esac; true"
+      register: sshb_ci_context
+      changed_when: false
+      failed_when: false
+      loop: "{{ sshb_ci_pending }}"
+      loop_control:
+        label: "molecule-{{ item.name }} ({{ item.address }})"
+
+    - name: Pick the VMs that show the EL first-boot dnf upgrade skew
+      # Needs an EL/dnf platform, a package_upgrade / dnf upgrade trace and a
+      # best-candidate or unresolved-dependency error in the same output.
+      ansible.builtin.set_fact:
+        sshb_ci_skew: >-
+          {{ sshb_ci_context.results
+             | selectattr('stdout', 'search', 'SHB_EL=1')
+             | selectattr('stdout', 'search', '(?i)package[-_]update[-_]upgrade|dnf.* upgrade')
+             | selectattr('stdout', 'search', '(?i)cannot install the best update candidate|nothing provides|best update candidate')
+             | map(attribute='item') | list }}
+
+    - name: Fail on any cloud-init error that is not the EL upgrade skew
+      ansible.builtin.fail:
+        msg: |-
+          cloud-init did not finish done on molecule-{{ item.item.name }} and it is not the known EL dnf upgrade skew:
+          {{ item.stdout }}
+      when: item.item.name not in (sshb_ci_skew | map(attribute='name') | list)
+      loop: "{{ sshb_ci_context.results }}"
+      loop_control:
+        label: "molecule-{{ item.item.name }}"
+
+    - name: Retry the first-boot upgrade with dnf --nobest
+      # Recovery for upstream AppStream/BaseOS mirror skew only (for example
+      # "nothing provides python3 = X needed by python-unversioned-command-X").
+      ansible.builtin.command: >-
+        ssh -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
+        -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
+        -i {{ sshb_ssh_dir }}/molecule_pve molecule@{{ item.address }}
+        "sudo dnf -y upgrade --nobest"
+      register: sshb_dnf_nobest
+      changed_when: true
+      failed_when: false
+      loop: "{{ sshb_ci_skew }}"
+      loop_control:
+        label: "molecule-{{ item.name }} ({{ item.address }})"
+
+    - name: Log what dnf skipped during the --nobest upgrade
+      # The full output stays in the registered result (-vv shows it).
+      ansible.builtin.debug:
+        msg: "rc={{ item.rc }}; skipped: {{ item.stdout_lines | select('search', '(?i)skip') | list }}"
+      loop: "{{ sshb_dnf_nobest.results }}"
+      loop_control:
+        label: "molecule-{{ item.item.name }}"
+
+    - name: Retry once with dnf --skip-broken when --nobest was not enough
+      # Only when the failure still looks like broken/best-candidate deps;
+      # any other dnf error is left for the final check to fail.
+      ansible.builtin.command: >-
+        ssh -o BatchMode=yes -o ControlPath=none -o StrictHostKeyChecking=no
+        -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o IdentitiesOnly=yes
+        -i {{ sshb_ssh_dir }}/molecule_pve molecule@{{ item.item.address }}
+        "sudo dnf -y upgrade --nobest --skip-broken"
+      register: sshb_dnf_skipbroken
+      changed_when: true
+      failed_when: false
+      when:
+        - item.rc != 0
+        - (item.stdout ~ item.stderr) is search('(?i)nothing provides|best update candidate|broken dependencies|conflicting requests|Problem')
+      loop: "{{ sshb_dnf_nobest.results }}"
+      loop_control:
+        label: "molecule-{{ item.item.name }}"
+
+    - name: Log what dnf skipped during the --skip-broken upgrade
+      ansible.builtin.debug:
+        msg: "rc={{ item.rc }}; skipped: {{ item.stdout_lines | select('search', '(?i)skip') | list }}"
+      when: item.rc is defined
+      loop: "{{ sshb_dnf_skipbroken.results }}"
+      loop_control:
+        label: "molecule-{{ item.item.item.name }}"
+
+    - name: Fail unless the dnf upgrade finally succeeded
+      # cloud-init itself may stay "status: error" after a recovered skew;
+      # that is accepted. A nonzero dnf exit after the retries is not.
+      ansible.builtin.assert:
+        that: >-
+          item.rc == 0 or (
+          sshb_sb | length > 0 and sshb_sb[0].rc is defined and sshb_sb[0].rc == 0)
+        fail_msg: |-
+          dnf upgrade still failed on molecule-{{ item.item.name }} after --nobest/--skip-broken:
+          {{ item.stdout }}
+          {{ item.stderr }}
+          {{ (sshb_sb | first | default({})).stdout | default('') }}
+      vars:
+        sshb_sb: "{{ sshb_dnf_skipbroken.results | selectattr('item.item.name', 'equalto', item.item.name) | list }}"
+      loop: "{{ sshb_dnf_nobest.results }}"
+      loop_control:
+        label: "molecule-{{ item.item.name }}"
 
     - name: Build the Molecule instance config
       ansible.builtin.set_fact:

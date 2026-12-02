@@ -24,11 +24,11 @@ record why the current design is what it is.
   `molecule/offline/symlink_root_check.sh` (no VM, no Docker).
 - Non-SSH files the role manages (`20auto-upgrades`,
   `52steadyharden-unattended-upgrades`, `/etc/dnf/automatic.conf`,
-  `dnf-automatic.timer.d/steadyharden.conf`) get a
-  `<file>.sshb-<UTC timestamp>` backup whenever the live content differs from
-  what the role will write, plus `<file>.sshb-orig` for the first unmarked
-  original. The newest 5 timestamped copies are kept. Not restored by
-  `sshb-rollback`.
+  `dnf-automatic.timer.d/steadyharden.conf`, and the auto-reboot service and
+  timer) are written with Ansible `backup: true` and `diff: false`; the
+  slurp-based helper is gone. The default-off auto-reboot cleanup renames the
+  units to `<unit>.<epoch>.removed~` instead of deleting them. No `.sshb-orig`,
+  no automatic pruning. Not restored by `sshb-rollback`.
 - Preflight rejects a `sshb_backup_root` whose canonical target contains
   whitespace.
 - README: the 120 s apply budget is described as checked only at the pending
@@ -221,6 +221,13 @@ record why the current design is what it is.
 
 ### Fixed
 
+- Molecule Proxmox `create.yml`: the EL first-boot cloud-init `package_upgrade`
+  (`dnf -y upgrade`) can fail on AppStream/BaseOS mirror skew (best update
+  candidate / `nothing provides`). The harness no longer fails on
+  `status: error` alone; on Rocky, Alma and Amazon Linux it retries
+  `dnf -y upgrade --nobest` (then `--skip-broken` if needed) and logs what dnf
+  skipped. Any other dnf or cloud-init error, and any error on Debian/Ubuntu,
+  still fails create. Test harness only; the role is unchanged.
 - Re-audit round (rollback and apply):
   - the rollback restore is resumable and idempotent: it works in one fixed
     directory (`/etc/ssh/.sshb-restore`), keeps the live copy in its `trash/`,

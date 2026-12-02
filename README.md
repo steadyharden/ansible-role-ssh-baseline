@@ -65,22 +65,25 @@ transaction and the fresh-login proof.
   `ACTIVE` at the transaction still in flight; both hold the canonical
   (`realpath`) snapshot path, so a symlinked `sshb_backup_root` works. A run
   that changes nothing writes no snapshot.
-- **Non-SSH files get a timestamped backup.** The role manages
+- **Non-SSH files get an Ansible backup.** The role manages the
+  auto-update and auto-reboot files, and writes each with `backup: true`:
   `/etc/apt/apt.conf.d/20auto-upgrades` and
-  `/etc/apt/apt.conf.d/52steadyharden-unattended-upgrades` (Debian/Ubuntu), and
-  `/etc/dnf/automatic.conf` and
-  `/etc/systemd/system/dnf-automatic.timer.d/steadyharden.conf`
-  (Rocky/Alma/Amazon Linux). When a live file exists and its content differs
-  from what the role is about to write, the role first copies it to
-  `<file>.sshb-<UTC timestamp>`, for example
-  `20auto-upgrades.sshb-20261202T072300Z`. If the live file is not role output
-  (no "Managed by steadyharden.ssh_baseline" line) and no `<file>.sshb-orig`
-  exists yet, it is also copied to `<file>.sshb-orig`: that is the first
-  original and is never overwritten. No backup is taken when the content
-  already matches. The newest 5 timestamped copies per file are kept; older
-  `.sshb-<timestamp>` copies are pruned, never `.sshb-orig`. These copies are
-  not part of the SSH rollback transaction: `sshb-rollback` never restores
-  them, and you restore them by hand.
+  `/etc/apt/apt.conf.d/52steadyharden-unattended-upgrades` (Debian/Ubuntu);
+  `/etc/dnf/automatic.conf`,
+  `/etc/systemd/system/dnf-automatic.timer.d/steadyharden.conf`, and, only
+  when `sshb_auto_reboot` is on, `/etc/systemd/system/sshb-auto-reboot.service`
+  and `.timer` (Rocky/Alma/Amazon Linux). When the content changes, Ansible
+  first copies the existing file on the host to `<file>.<pid>.<date>@<time>~`
+  in the same directory (Ansible's naming; local time, not UTC). A failed
+  backup fails the task before the file is overwritten. Nothing is copied when
+  the content already matches. When `sshb_auto_reboot` is off and a role-made
+  auto-reboot unit exists, it is renamed to `<unit>.<epoch>.removed~` (never
+  deleted; a failed move fails the task and leaves the unit in place). There is
+  no `.sshb-orig` copy and no automatic pruning: old backups stay until you
+  remove them. The backup names are ignored by APT, dnf and systemd. These
+  files are not part of the SSH rollback transaction: `sshb-rollback` never
+  restores them, and you restore them by hand. These tasks use `diff: false`,
+  so `--diff` does not print their contents.
 - **One locked step for the whole change.** Ansible only plans, stages,
   validates (`sshd -t`) and checks the admin users; it writes no live sshd,
   socket or jail file. One root-run `sshb-rollback --apply` then holds the
@@ -100,10 +103,15 @@ transaction and the fresh-login proof.
   backup directory; see "If something goes wrong".)
 - **Dead man's switch.** After the snapshot is complete, the role arms a
   `systemd-run` timer (default 180 seconds, `sshb_rollback_seconds`) that
-  restores exactly that snapshot. Every later step first checks (under a
-  lock shared with the rollback) that the timer is still pending. The role
-  then drops its own connection, proves a *fresh* login works and commits;
-  only the commit disarms the timer. If anything fails, the host restores
+  restores exactly that snapshot. The pending check (under a lock shared
+  with the rollback) runs before each stage of the apply script (socket
+  switch, publish, fail2ban, restart and some inner steps), before the
+  commit, and in the role before the test-only hook. It does not run during
+  the fresh-login probe: that probe is `wait_for_connection` with a 60 s
+  timeout. Writing the final `APPLIED` marker is also not preceded by a
+  fresh check; the commit refuses unless the timer is still waiting.
+  The role then drops its own connection, proves a *fresh* login works and
+  commits; only the commit disarms the timer. If anything fails, the host restores
   itself.
 - **SSH connections only.** The fresh-login proof is only meaningful over a
   real SSH connection, so the role refuses to change sshd when
@@ -520,12 +528,14 @@ If you hit a problem, please open a GitHub issue with the failure output
 - Interrupted restores resume from the retained snapshot on boot or manual
   retry.
 - Concurrent runs against the same host are unsupported.
-- Non-SSH file backups (`.sshb-<timestamp>`, `.sshb-orig`) are not restored by
-  `sshb-rollback`.
+- Non-SSH file backups (`<file>.<pid>.<date>@<time>~`, `*.removed~`) are not
+  restored by `sshb-rollback` and are never pruned.
 - The 120 s apply budget is checked only at the pending checks, and plain file
   operations are not time-limited.
 - A `sshb_backup_root` whose canonical target contains whitespace is
-  unsupported; preflight rejects it before anything is changed.
+  unsupported. Preflight runs `realpath -m -- <root>` (the root need not exist
+  yet) and fails unless the output splits into exactly one whitespace-separated
+  word; it checks only that canonical path string, before any change.
 
 ## Want the whole baseline?
 
