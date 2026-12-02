@@ -35,11 +35,11 @@
     # 'sshb-rollback --apply' needs flock (util-linux) and ss (iproute); the
     # almalinux10 and amazonlinux2023 scenarios share this prepare. Fail here
     # with a clear message instead of inside the role.
-    - name: Check that flock and ss are available for sshb-rollback
+    - name: Check that flock, ss and timeout are available for sshb-rollback
       # command -v is a shell builtin, so it runs through sh -c.
       ansible.builtin.command:
         argv: [sh, -c, 'command -v "$0"', "{{ item }}"]
-      loop: [flock, ss]
+      loop: [flock, ss, timeout]
       changed_when: false
 
     - name: Create any missing sshd host keys

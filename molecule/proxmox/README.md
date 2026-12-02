@@ -44,18 +44,21 @@ because the converge is meant to fail internally. It proves the dead man's
 switch end to end (the helper task files are in `molecule/proxmox-rollback/tasks/`):
 
 1. **Converge** (all hosts in parallel): a good baseline, then two
-   `AllowUsers` applies:
+   applies:
    - *Negative case:* an `AllowUsers` that excludes the admin user. The
      role's admin-access check must refuse it before arming anything. The
      scenario asserts the failing task is "Assert the staged configuration
      does not lock out any admin user" and that nothing changed (same
      `LATEST`/`ACTIVE`, same snapshot count, same file hashes, no timer, no
      staging directory).
-   - *Real lockout:* `AllowUsers <admin>@203.0.113.77`. The static check
-     matches `user@host` on the user part only, so it passes; sshd then
-     refuses the controller and the role's fresh-login proof fails with the
-     timer armed. The rescue only accepts a failure of the task "Wait for a
-     brand-new SSH login to work".
+   - *Real lockout:* `AuthorizedKeysFile /nonexistent-sshb-test/%u`. The
+     admin-access check does not look at where sshd finds keys, so it passes;
+     sshd then finds no key for anyone, refuses the controller, and the role's
+     fresh-login proof fails with the timer armed. The rescue only accepts a
+     failure of the task "Wait for a brand-new SSH login to work". (This used
+     to be `AllowUsers <admin>@203.0.113.77`; the check now matches
+     `user@host` against the controller's source address and refuses that
+     before arming, so it can no longer be the armed-lockout case.)
 2. **Cycle 1 verify** (~200 s): the timer fired; fresh key login works;
    the snapshot has `COMPLETE`, `ROLLBACK_DONE`, no `COMMITTED`; status is
    `rolled-back`; the drop-in matches that snapshot; exactly one `sshd`
@@ -96,11 +99,41 @@ switch end to end (the helper task files are in `molecule/proxmox-rollback/tasks
    170 s, an independent timer (`sshb-test-heal`, 330 s) removes it, and the
    test removes it again in an `always` block.
 
+7. **Case C, reboot with an uncommitted ACTIVE snapshot (all nine hosts; runs
+   last, after the completed rollbacks above, so the host starts clean).** A
+   real `sshb-rollback --begin --seconds 180` creates an `ACTIVE` snapshot with
+   its transient timer; an invalid directive is written into the drop-in
+   (without validation) so sshd, and on Ubuntu every socket-activated sshd,
+   cannot start; the guest is rebooted a few seconds later. The transient
+   timer is lost, so only `sshb-rollback-boot.service` can restore SSH. There
+   is no extra 180 s pause: the reboot replaces a timer wait. Expected
+   asserts: a new boot id; `sshb-rollback.timer` inactive and no
+   `sshb-rollback.service` run in this boot; the boot unit exited less than
+   170 s after boot; its journal (`journalctl -u sshb-rollback-boot.service`)
+   says `boot: <snapshot> is an uncommitted transaction`, `restoring the sshd
+   configuration from <snapshot>` and `rollback complete`; the snapshot has
+   `ROLLBACK_DONE` and no `COMMITTED`; status `rolled-back`; `diff -r` of
+   `sshd_config.d` and `diff` of `sshd_config` against the snapshot are
+   empty; a fresh key login from the controller works; exactly one process
+   owns port 22; `nftables.service` is still not enabled. The host stays
+   healthy for any later case. The only risk this case adds on Ubuntu is that
+   the rollback restarts `ssh.service` while `ssh.socket` is active (see
+   residual risks in the change summary); first run: ask for the Ubuntu
+   output.
+
 Every role include in this scenario passes the same `sshb_fail2ban_ignoreip`
 (loopback plus the controller address read from `SSH_CONNECTION`), except
 case A, which removes the controller exemption on purpose. Expected total:
-about 25 minutes for nine hosts in parallel (four ~200 s waits plus the
-baseline converge and VM create/destroy).
+about 28 minutes for nine hosts in parallel (four ~200 s waits, one reboot
+of about two minutes, plus the baseline converge and VM create/destroy);
+keep it well under 40.
+
+**Summary requirement.** The job that records a run must state which tree was
+tested, so an audit can match it to a commit: `git rev-parse HEAD`, the output
+of `git status --short`, and a hash of the dirty tree,
+`git ls-files -m -o --exclude-standard | sort | xargs shasum | shasum`. The
+last play of `molecule/proxmox-rollback/verify.yml` prints these three values
+(`HEAD`, `STATUS`, `DIRTY_TREE_HASH`); copy them into the summary.
 
 Run one platform the same way:
 

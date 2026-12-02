@@ -15,7 +15,30 @@ heading, are pre-release work towards the first release, so they live in one
 written earlier in the same unreleased series; they stay listed because they
 record why the current design is what it is.
 
+### Safety
+
+- Rollback now makes sure the privilege-separation directory exists before
+  every `sshd -t` (apply, timer, boot and resume paths), through one helper:
+  the package's tmpfiles snippet if present, otherwise `/run/sshd` on
+  Debian/Ubuntu created `0755 root:root` with its SELinux context restored.
+  A boot-time rollback no longer refuses with "Missing privilege separation
+  directory". A real configuration error still refuses to restart sshd.
+  `sshb-rollback-boot.service` now also waits for `systemd-tmpfiles-setup.service`.
+- Reboot case C accepts sshd alone or sshd plus systemd (active `ssh.socket`)
+  as owners of port 22.
+
 ### Added
+
+- Proxmox rollback scenario case C (reboot with an ACTIVE, uncommitted
+  snapshot and a broken sshd config): `sshb-rollback-boot.service` must restore
+  SSH without the lost 180 s timer. It asserts the boot unit's journal,
+  `ROLLBACK_DONE`, a byte-for-byte match of `sshd_config` and `sshd_config.d`
+  with the snapshot, a fresh key login, a single listener process and
+  `nftables.service` not enabled. The scenario's last play prints `HEAD`,
+  `git status --short` and a hash of the dirty tree for the run summary.
+  Expected scenario time stays under 40 minutes.
+- Preflight fails before any change when `ss`, `flock` or `timeout` is
+  missing (nothing is installed to satisfy it).
 
 - `sshb-rollback --apply` (one locked, root-run host-side change), `--boot`
   (restore an uncommitted ACTIVE snapshot at boot) and a persistent
@@ -152,6 +175,37 @@ record why the current design is what it is.
   import on `v*` tags).
 
 ### Fixed
+
+- Re-audit round (rollback and apply):
+  - the rollback restore is resumable and idempotent: it works in one fixed
+    directory (`/etc/ssh/.sshb-restore`), keeps the live copy in its `trash/`,
+    tolerates a live drop-in directory that is already gone after a crash, and
+    deletes nothing until the restored tree is live and passes `sshd -t`; the
+    boot unit uses the same path;
+  - every external command in the script runs under `timeout -k`, `--apply`
+    stops starting steps after 120 s, the fail2ban restore is a separate
+    process killed after 150 s (the sshd restore still happens), and a
+    rollback that cannot get the lock retries and then exits 26 instead of
+    silently giving up;
+  - the fail2ban/nftables package install runs only with a verified start
+    inhibit (`policy-rc.d` answering 101, or a runtime mask on EL) and
+    refuses otherwise; a leftover role-owned `policy-rc.d` is reconciled and a
+    foreign one is never removed;
+  - the rollback only writes `ROLLBACK_DONE` after reading a real SSH banner
+    from the listener, also on the socket-activation path; the apply burst
+    requires the same;
+  - `--commit` makes one decision under the lock: it stops the timer first
+    and refuses (exit 20) when the rollback was already dispatched, which
+    wins;
+  - `stage.yml` builds the candidate from the saved comparison copy and drops
+    only Include operands that point at the role's drop-in directory;
+  - the admin-access check reads `SSH_CONNECTION` before privilege
+    escalation, uses the controller address as its source (loopback only when
+    unknown) and matches `user@host` on both parts; the scenario's armed
+    lockout is now `AuthorizedKeysFile` pointing at a missing path;
+  - README: removed or qualified the claims of a full check-mode preview, "no
+    live changes before staging", "every command time-bounded" and "fail2ban
+    restoration never blocks SSH recovery".
 
 - Audit round 3 (re-audit at e29e667; no lockout safeguard weakened):
   - C1: no Ansible module writes a live file any more. Ansible stages and

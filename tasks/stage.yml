@@ -95,27 +95,44 @@
       changed_when: false
       when: sshb_fail2ban_enabled | bool
 
-    - name: Read the live sshd_config
+    # Built from the saved byte copy (sshd_config.orig), the very bytes that
+    # --apply later compares with the live file, never from a second read.
+    - name: Read the saved copy of the live sshd_config
       ansible.builtin.slurp:
-        path: "{{ sshb_sshd_config }}"
+        path: "{{ sshb_stage_dir }}/sshd_config.orig"
       register: sshb_stage_live_config
 
-    # The role's Include line is always first; any other Include line that
-    # names the live drop-in directory is dropped so the tree does not read it
-    # twice. Only Include lines are dropped. A for loop emits real newlines:
-    # join('\n') inside an Ansible template leaves a literal backslash-n.
+    # The role's Include line is always first. On any other Include line only
+    # the operands that point into the live drop-in directory are dropped (so
+    # the tree does not read it twice); other operands, the keyword and the
+    # indentation stay, and a line with no operand left is dropped. Only
+    # Include lines are touched. A for loop emits real newlines: join('\n')
+    # inside an Ansible template leaves a literal backslash-n.
     - name: Stage the sshd_config with the Include pointing at the staged drop-ins
       ansible.builtin.copy:
         content: |
           Include {{ sshb_stage_dir }}/sshd_config.d/*.conf
-          {% for line in (sshb_stage_live_config.content | b64decode).splitlines()
-             | reject('search', '(?i)^\s*include\s.*' ~ (sshb_sshd_config_d | regex_escape)) %}
+          {% for line in (sshb_stage_live_config.content | b64decode).splitlines() %}
+          {% set toks = line.split() %}
+          {% if toks | length > 1 and toks[0] | lower == 'include' %}
+          {% set kept = toks[1:] | reject('search', sshb_stage_dropin_rx) | list %}
+          {% if kept | length == toks | length - 1 %}
           {{ line }}
+          {% elif kept | length > 0 %}
+          {% set pad = (line | length) - (line.lstrip() | length) %}
+          {{ line[:pad] }}{{ toks[0] }} {{ kept | join(' ') }}
+          {% endif %}
+          {% else %}
+          {{ line }}
+          {% endif %}
           {% endfor %}
         dest: "{{ sshb_stage_dir }}/sshd_config"
         owner: root
         group: root
         mode: "0600"
+      vars:
+        sshb_stage_dropin_rx: |-
+          ^["']?{{ sshb_sshd_config_d | regex_escape }}(/|["']?$)
       changed_when: false
 
     - name: Validate the staged configuration with sshd -t

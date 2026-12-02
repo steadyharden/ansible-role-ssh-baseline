@@ -6,7 +6,7 @@
 [Unit]
 Description=SteadyHarden ssh baseline: roll back an uncommitted change after a reboot
 ConditionPathExists={{ sshb_backup_root }}/ACTIVE
-After=local-fs.target network.target {{ sshb_service }}.service {{ sshb_service }}.socket
+After=local-fs.target systemd-tmpfiles-setup.service network.target {{ sshb_service }}.service {{ sshb_service }}.socket
 
 [Service]
 Type=oneshot

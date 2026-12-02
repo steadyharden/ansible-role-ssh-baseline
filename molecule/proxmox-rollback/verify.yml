@@ -12,6 +12,15 @@
 #            window, so the fresh-login proof fails and the timer restores
 #            the jail and unbans.
 #   Case B   a failure in the middle of the ssh.socket switch (Ubuntu only).
+#   Case C   a reboot with an ACTIVE, uncommitted snapshot and a broken sshd
+#            config: sshb-rollback-boot.service must restore SSH without the
+#            (lost) 180 s timer. Runs after a completed rollback, on all hosts.
+#
+# Summary requirement for the job that records a run: print the tested tree as
+# `git rev-parse HEAD`, `git status --short` and a hash of the dirty tree
+# (`git ls-files -m -o --exclude-standard | sort | xargs shasum | shasum`) so
+# an audit can match the result to a commit. The last play of this file prints
+# exactly these three values.
 #
 # The SSH client checks run on the controller (delegate_to localhost) because
 # they prove the login from the controller's side. Shared steps live in tasks/
@@ -789,3 +798,199 @@
             -i {{ ansible_private_key_file }} {{ ansible_user }}@{{ ansible_host }} true
           changed_when: false
           delegate_to: localhost
+
+# ---------------------------------------------------------------------------
+# Case C: reboot with an ACTIVE, uncommitted snapshot (boot-unit recovery)
+# ---------------------------------------------------------------------------
+# Mechanism: after a completed rollback (so the host is clean and the rerun
+# guard allows a new transaction) a real 'sshb-rollback --begin' creates an
+# ACTIVE snapshot with its transient timer. An invalid directive is then
+# written into the drop-in without validation, so sshd (and, on Ubuntu with
+# ssh.socket, every socket-activated sshd) cannot start, and the host is
+# rebooted at once. The transient timer does not survive the reboot, so the
+# only thing that can restore SSH is the persistent sshb-rollback-boot.service.
+# No extra 180 s pause: the reboot replaces a timer wait.
+
+- name: Reboot with an uncommitted ACTIVE snapshot and a broken sshd config (case C)
+  hosts: all
+  become: true
+  tasks:
+    - name: Read the boot unit state and the rollback status before the case
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "enabled=$(systemctl is-enabled sshb-rollback-boot.service)"
+        echo "status=$(/usr/local/sbin/sshb-rollback --status)"
+        echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
+      args:
+        executable: /bin/bash
+      register: sshb_rb_c_before
+      changed_when: false
+
+    - name: Assert the host starts the case clean (boot unit enabled, previous rollback done)
+      ansible.builtin.assert:
+        that:
+          - sshb_rb_c_before.stdout is search("enabled=enabled")
+          - sshb_rb_c_before.stdout is search("status=rolled-back")
+        fail_msg: "The host is not clean for case C: {{ sshb_rb_c_before.stdout }}"
+
+    - name: Remember the boot id
+      ansible.builtin.set_fact:
+        sshb_rb_c_boot_id: "{{ sshb_rb_c_before.stdout | regex_search('boot_id=(\\S+)', '\\1') | first }}"
+
+    - name: Begin a real rollback transaction (snapshot, ACTIVE, timer)
+      ansible.builtin.command: /usr/local/sbin/sshb-rollback --begin --seconds 180
+      register: sshb_rb_c_begin
+      changed_when: true
+
+    - name: Remember the case C snapshot
+      ansible.builtin.set_fact:
+        sshb_rb_snap_c: "{{ sshb_rb_c_begin.stdout_lines | select('match', '^SNAPSHOT=') | first | regex_replace('^SNAPSHOT=', '') }}"
+
+    - name: Assert the transaction is pending (ACTIVE, uncommitted, timer armed)
+      ansible.builtin.command: /usr/local/sbin/sshb-rollback --status
+      register: sshb_rb_c_pending
+      changed_when: false
+      failed_when: sshb_rb_c_pending.stdout | trim != "pending"
+
+    - name: Write a drop-in that sshd cannot parse (no validation, on purpose)
+      ansible.builtin.copy:
+        content: |
+          # Written by the proxmox-rollback scenario (case C): sshd must not start.
+          SshbScenarioBrokenDirective yes
+        dest: /etc/ssh/sshd_config.d/00-steadyharden.conf
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Note the time on the controller
+      ansible.builtin.set_fact:
+        sshb_rb_c_t0: "{{ lookup('ansible.builtin.pipe', 'date +%s') | int }}"
+
+    # A transient timer starts the reboot a few seconds later so this task
+    # returns cleanly. Only the boot unit can bring SSH back after it.
+    - name: Reboot the guest in a few seconds
+      ansible.builtin.command: systemd-run --unit=sshb-test-reboot --on-active=3 systemctl reboot
+      changed_when: true
+
+- name: Verify the boot unit restored SSH after the reboot (case C)
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Wait for the SSH banner after the reboot
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: 22
+        search_regex: OpenSSH
+        delay: 20
+        timeout: 300
+      delegate_to: localhost
+
+    - name: Wait for a login with the new boot
+      ansible.builtin.wait_for_connection:
+        delay: 5
+        timeout: 120
+
+    - name: Gather facts after the reboot
+      ansible.builtin.setup:
+
+    - name: Read the new boot id, the boot unit and the timer unit state
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
+        echo "boot_exit_us=$(systemctl show -p ExecMainExitTimestampMonotonic --value sshb-rollback-boot.service)"
+        echo "timer=$(systemctl show -p ActiveState --value sshb-rollback.timer)"
+        echo "timer_service_runs=$(journalctl -b -u sshb-rollback.service --no-pager -q | wc -l)"
+      args:
+        executable: /bin/bash
+      register: sshb_rb_c_after
+      changed_when: false
+      become: true
+
+    - name: Assert it was a real reboot and the boot unit ran early, not the timer
+      ansible.builtin.assert:
+        that:
+          - (sshb_rb_c_after.stdout | regex_search('boot_id=(\\S+)', '\\1') | first) != sshb_rb_c_boot_id
+          # the transient 180 s timer died with the old boot
+          - sshb_rb_c_after.stdout is search("timer=inactive")
+          - sshb_rb_c_after.stdout is search("timer_service_runs=0")
+          # the boot unit finished well inside the 180 s the timer would have needed
+          - (sshb_rb_c_after.stdout | regex_search('boot_exit_us=(\\d+)', '\\1') | first | int) > 0
+          - (sshb_rb_c_after.stdout | regex_search('boot_exit_us=(\\d+)', '\\1') | first | int) < 170000000
+        fail_msg: "The boot did not recover the way case C expects: {{ sshb_rb_c_after.stdout }}"
+
+    - name: Prove the rollback of the case C snapshot (journal of the boot unit)
+      ansible.builtin.include_tasks: tasks/rolled_back_proof.yml
+      vars:
+        sshb_rb_snap: "{{ sshb_rb_snap_c }}"
+        sshb_rb_journal_unit: sshb-rollback-boot.service
+        sshb_rb_listener_allowed: [sshd, systemd]
+
+    - name: Assert the boot unit itself decided to roll back
+      ansible.builtin.assert:
+        that:
+          - "('boot: ' ~ sshb_rb_snap_c ~ ' is an uncommitted transaction') in sshb_rollback_log.stdout"
+        fail_msg: "The boot unit did not log the rollback decision: {{ sshb_rollback_log.stdout_lines[-30:] }}"
+
+    - name: Compare the live sshd configuration with the snapshot byte for byte
+      ansible.builtin.shell: |
+        set -o pipefail
+        diff -r "{{ sshb_rb_snap_c }}/sshd_config.d" /etc/ssh/sshd_config.d
+        diff "{{ sshb_rb_snap_c }}/sshd_config" /etc/ssh/sshd_config
+      args:
+        executable: /bin/bash
+      changed_when: false
+      become: true
+
+    - name: List the processes that own the SSH port
+      ansible.builtin.shell: |
+        set -o pipefail
+        ss -ltnpH '( sport = :22 )' | grep -oE '\("[^"]+",pid=[0-9]+' | sed -E 's/^\("([^"]+)",pid=([0-9]+)/\1 \2/' | sort -u
+      args:
+        executable: /bin/bash
+      register: sshb_rb_c_owners
+      changed_when: false
+      become: true
+
+    - name: Read whether ssh.socket is active
+      ansible.builtin.systemd_service:
+        name: ssh.socket
+      register: sshb_rb_c_socket
+      failed_when: false
+      become: true
+
+    # Either exactly one sshd listener, or sshd plus systemd (pid 1) when
+    # ssh.socket is active and owns the port too. No sshd, or any other
+    # process on :22, fails.
+    - name: Assert sshd owns the SSH port and nothing unexpected does
+      vars:
+        sshb_rb_c_names: "{{ sshb_rb_c_owners.stdout_lines | map('split', ' ') | map('first') | list }}"
+      ansible.builtin.assert:
+        that:
+          - "'sshd' in sshb_rb_c_names"
+          - sshb_rb_c_names | unique | difference(['sshd', 'systemd']) | length == 0
+          - "'systemd' not in sshb_rb_c_names or (sshb_rb_c_socket.status | default({})).ActiveState | default('') == 'active'"
+          - sshb_rb_c_names | select('equalto', 'sshd') | list | length == 1
+        fail_msg: >-
+          Expected one sshd listener (plus systemd only while ssh.socket is
+          active); got {{ sshb_rb_c_owners.stdout_lines }}, ssh.socket
+          {{ (sshb_rb_c_socket.status | default({})).ActiveState | default('unknown') }}.
+
+    - name: Assert the reboot case left nftables.service not enabled
+      ansible.builtin.include_tasks: tasks/nftables_not_enabled.yml
+
+- name: Print the tested tree for the run summary
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  run_once: true
+  tasks:
+    - name: Record the commit, the status and a hash of the dirty tree
+      ansible.builtin.debug:
+        msg: "{{ lookup('ansible.builtin.pipe', tree_cmd) }}"
+      vars:
+        tree_cmd: |-
+          cd "${MOLECULE_PROJECT_DIRECTORY:-.}" && {
+            echo "HEAD=$(git rev-parse HEAD)"
+            echo "STATUS=$(git status --short | tr '\n' ';')"
+            echo "DIRTY_TREE_HASH=$(git ls-files -m -o --exclude-standard | sort | xargs -I{} shasum "{}" 2>/dev/null | shasum | cut -d' ' -f1)"
+          }

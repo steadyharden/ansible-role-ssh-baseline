@@ -5,11 +5,15 @@
 #   2. a NEGATIVE case: an AllowUsers that excludes the admin user. The role's
 #      admin-access check must refuse it BEFORE arming anything, so the host
 #      must be byte-for-byte unchanged (no snapshot, no timer, same files);
-#   3. a REAL lockout the static check cannot see: AllowUsers names the admin
-#      user, but only from a source address the controller does not have
-#      (user@host patterns are matched on the user part only by the check, by
-#      design). sshd -t passes, sshd restarts, no login works, and the role's
-#      own fresh-login proof fails with the rollback timer armed.
+#   3. a REAL lockout the static check cannot see: AuthorizedKeysFile points at
+#      a path that does not exist, so no key is ever found. The pre-arm check
+#      reads the effective AllowUsers/Groups, Deny*, PubkeyAuthentication and
+#      PermitRootLogin for the controller's source address, but not where sshd
+#      looks for keys. sshd -t passes, sshd restarts, no login works, and the
+#      role's own fresh-login proof fails with the rollback timer armed.
+#      (Before this, case 3 used AllowUsers user@<wrong source>; the check now
+#      evaluates user@host against the controller's address and refuses that
+#      before arming, so it can no longer serve as the armed-lockout case.)
 # The block/rescue in play 3 absorbs only that one expected failure: the
 # rescue asserts it came from the fresh-login proof and fails the scenario
 # for any other failing task. This file is the only place a failure is
@@ -106,18 +110,18 @@
       ansible.builtin.set_fact:
         sshb_rb_lockout_failed: false
 
-    - name: Apply the role with a source-restricted AllowUsers that locks the controller out
+    - name: Apply the role with an AuthorizedKeysFile that finds no key and locks the controller out
       block:
-        - name: Apply the role with an AllowUsers entry for the wrong source address
+        - name: Apply the role with an AuthorizedKeysFile that does not exist
           ansible.builtin.include_role:
             name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
           vars:
             sshb_fail2ban_ignoreip: "{{ sshb_rb_ignoreip }}"
-            # 203.0.113.77 is a documentation address (TEST-NET-3). The
-            # admin-access check matches user@host on the user part only,
-            # so it passes; sshd then refuses every real login.
+            # The admin-access check does not look at AuthorizedKeysFile, so
+            # it passes; sshd then finds no key for any user and refuses
+            # every real login (the already open session stays up).
             sshb_extra_options:
-              AllowUsers: "{{ ansible_user }}@203.0.113.77"
+              AuthorizedKeysFile: "/nonexistent-sshb-test/%u"
       rescue:
         # Expected: the role restarts sshd with the broken config and its
         # own fresh-login proof (wait_for_connection) fails - which also
@@ -143,7 +147,7 @@
           ansible.builtin.debug:
             msg: >-
               Expected failure: the role's fresh-login proof failed with the
-              source-restricted AllowUsers config; the armed rollback timer
+              AuthorizedKeysFile config; the armed rollback timer
               now owns the recovery.
 
         - name: Remember that the lockout happened
@@ -154,4 +158,4 @@
       ansible.builtin.assert:
         that:
           - sshb_rb_lockout_failed | bool
-        fail_msg: "The source-restricted AllowUsers apply did not fail its fresh-login proof; the lockout was not exercised."
+        fail_msg: "The AuthorizedKeysFile apply did not fail its fresh-login proof; the lockout was not exercised."

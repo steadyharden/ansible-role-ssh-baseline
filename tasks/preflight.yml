@@ -3,6 +3,33 @@
 # The role refuses to continue unless every admin user can log in with a key,
 # so a config change can never lock the last admin out.
 
+# The rollback script and its bounded waits need these. Checked first, before
+# any package or file is touched. Nothing is installed to satisfy them: all
+# supported images ship them (ss: iproute2, flock: util-linux, timeout: coreutils).
+- name: Look for the tools the rollback script needs
+  ansible.builtin.command:
+    argv: [sh, -c, 'command -v "$1"', sh, "{{ item }}"]
+  register: sshb_required_tools
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  environment:
+    PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  loop: [ss, flock, timeout]
+
+- name: Assert the required tools are present
+  ansible.builtin.assert:
+    that:
+      - item.rc == 0
+    fail_msg: >-
+      '{{ item.item }}' is missing on this host. The rollback safety net
+      needs it; the role does not install it. Install iproute2 (ss) or util-linux
+      (flock) or coreutils (timeout) with your normal tooling first. Nothing was changed.
+    success_msg: "{{ item.item }} is present."
+  loop: "{{ sshb_required_tools.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
 - name: Look up each admin user in the passwd database
   ansible.builtin.command: "getent passwd {{ item }}"
   register: sshb_admin_passwd

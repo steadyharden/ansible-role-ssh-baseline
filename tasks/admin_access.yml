@@ -1,37 +1,43 @@
 ---
 # Audit fix H3(a). Before anything live is written or the timer is armed, ask
 # the STAGED candidate configuration what it would do for every admin user
-# the role promises to keep (sshb_admin_users), once for loopback and, when
-# the Ansible connection's source is known (SSH_CONNECTION), once more for
-# that real source address:
+# the role promises to keep (sshb_admin_users):
 #   sshd -T -f <staged sshd_config> -C user=<u>,host=<src>,addr=<src>,laddr=...
-# so Match Address / Match Host blocks that apply to the controller are
-# evaluated too. The effective AllowUsers, AllowGroups, DenyUsers and
-# DenyGroups (including values from other drop-ins and Match blocks) must not
-# exclude the user, and public-key login and (for root) PermitRootLogin must
-# not be switched off. The user's non-empty authorized_keys file is already
-# checked by preflight.yml.
+# The source is the Ansible connection's own source address, read from
+# SSH_CONNECTION BEFORE any privilege escalation (sudo drops the variable); only
+# when that is unknown (no SSH connection) loopback is used instead, and then a
+# user@host entry cannot be judged and is not held against the admin. So Match
+# Address / Match Host blocks that apply to the controller are evaluated. The
+# effective AllowUsers, AllowGroups, DenyUsers and DenyGroups (including values
+# from other drop-ins and Match blocks) must not exclude the user, and
+# public-key login and (for root) PermitRootLogin must not be switched off. A
+# user@host entry is matched on BOTH parts: the user pattern, and the host part
+# against the source address (glob on an address, or an IPv4 CIDR). The user's
+# non-empty authorized_keys file is already checked by preflight.yml.
 # Read-only: reads the staged copy only. Runs inside the transaction block, so
 # not in check mode.
 # Residual limits (also in the README): this is a configuration check, not a
 # login. Only the controller's own login is proven live (the fresh-login
-# proof), never every admin's. ASSUMPTION: an Allow/DenyUsers entry of the form
-# user@host is matched on its user part only. The hostname used for 'host=' is
-# the source address (no reverse DNS lookup), so Match Host patterns that need
-# a name are not exercised.
+# proof), never every admin's, and other admins' sources are unknown. Host-name
+# patterns in user@host (no reverse DNS lookup here), IPv6 CIDR entries and
+# AuthorizedKeysFile / key-option / PAM / account-lock problems are NOT
+# evaluated; a host-name or IPv6 pattern is assumed to match.
 
+# become: false, so the variable sshd set for the login is still there.
 - name: Read the source address of the Ansible connection
-  ansible.builtin.shell: echo "${SSH_CONNECTION:-}"
+  ansible.builtin.command: printenv SSH_CONNECTION
   register: sshb_login_conn
   changed_when: false
+  failed_when: false
   check_mode: false
+  become: false
 
 - name: Work out the source addresses to check
   ansible.builtin.set_fact:
     sshb_login_sources: >-
-      {{ [{'addr': '127.0.0.1', 'laddr': '127.0.0.1'}]
-         + ([{'addr': sshb_login_conn.stdout.split()[0], 'laddr': sshb_login_conn.stdout.split()[2]}]
-            if sshb_login_conn.stdout.split() | length == 4 else []) }}
+      {{ ([{'addr': sshb_login_conn.stdout.split()[0], 'laddr': sshb_login_conn.stdout.split()[2], 'known': true}]
+          if sshb_login_conn.stdout | default('') | trim | length > 0 and sshb_login_conn.stdout.split() | length == 4
+          else [{'addr': '127.0.0.1', 'laddr': '127.0.0.1', 'known': false}]) }}
 
 - name: Look up the groups of each admin user
   ansible.builtin.command:
@@ -75,18 +81,42 @@
   vars:
     sshb_login_user: "{{ item.item.0 }}"
     sshb_login_cfg: "{{ item.stdout }}"
+    sshb_login_src: "{{ item.item.1.addr if item.item.1.known else '' }}"
     sshb_login_user_groups: >-
       {{ (sshb_login_groups.results | selectattr('item', 'equalto', sshb_login_user) | first).stdout.split() }}
     sshb_login_verdict: |
-      {% macro hit(patterns, names) -%}
+      {% macro ip4(a) -%}
+      {%- set o = a.split('.') -%}
+      {{ o[0] | int * 16777216 + o[1] | int * 65536 + o[2] | int * 256 + o[3] | int }}
+      {%- endmacro -%}
+      {% macro host_ok(h, a) -%}
+      {%- if h == '' or a == '' -%}
+      yes
+      {%- elif h is match('^\d+\.\d+\.\d+\.\d+/\d+$') -%}
+      {%- if a is match('^\d+\.\d+\.\d+\.\d+$') -%}
+      {%- set div = 2 ** (32 - (h.split('/')[1] | int)) -%}
+      {{ 'yes' if (ip4(a) | int) // div == (ip4(h.split('/')[0]) | int) // div else 'no' }}
+      {%- else -%}
+      yes
+      {%- endif -%}
+      {%- elif h is match('^[0-9.*?]+$') -%}
+      {{ 'yes' if a is match('^' ~ (h | regex_escape | replace('\*', '.*') | replace('\?', '.')) ~ '$') else 'no' }}
+      {%- else -%}
+      yes
+      {%- endif -%}
+      {%- endmacro -%}
+      {% macro hit(patterns, names, addr) -%}
       {%- set ns = namespace(pos=false, neg=false) -%}
       {%- for p in patterns -%}
       {%- set negated = p.startswith('!') -%}
-      {%- set core = (p[1:] if negated else p).split('@')[0] -%}
-      {%- set rx = '^' ~ (core | regex_escape | replace('\*', '.*') | replace('\?', '.')) ~ '$' -%}
+      {%- set body = p[1:] if negated else p -%}
+      {%- set hpart = body.split('@', 1)[1] if '@' in body else '' -%}
+      {%- set rx = '^' ~ (body.split('@')[0] | regex_escape | replace('\*', '.*') | replace('\?', '.')) ~ '$' -%}
+      {%- if host_ok(hpart, addr) | trim == 'yes' -%}
       {%- for n in names if n is match(rx) -%}
       {%- if negated %}{% set ns.neg = true %}{% else %}{% set ns.pos = true %}{% endif -%}
       {%- endfor -%}
+      {%- endif -%}
       {%- endfor -%}
       {{ 'yes' if ns.pos and not ns.neg else 'no' }}
       {%- endmacro -%}
@@ -99,13 +129,13 @@
       PermitRootLogin is no for root
       {%- elif not (cfg | regex_search('(?m)^pubkeyauthentication yes$')) -%}
       public-key authentication is not enabled
-      {%- elif denyu | length > 0 and hit(denyu, [sshb_login_user]) | trim == 'yes' -%}
+      {%- elif denyu | length > 0 and hit(denyu, [sshb_login_user], sshb_login_src) | trim == 'yes' -%}
       excluded by DenyUsers {{ denyu | join(' ') }}
-      {%- elif allowu | length > 0 and hit(allowu, [sshb_login_user]) | trim != 'yes' -%}
+      {%- elif allowu | length > 0 and hit(allowu, [sshb_login_user], sshb_login_src) | trim != 'yes' -%}
       not listed in AllowUsers {{ allowu | join(' ') }}
-      {%- elif denyg | length > 0 and hit(denyg, sshb_login_user_groups) | trim == 'yes' -%}
+      {%- elif denyg | length > 0 and hit(denyg, sshb_login_user_groups, '') | trim == 'yes' -%}
       a group of the user is in DenyGroups {{ denyg | join(' ') }}
-      {%- elif allowg | length > 0 and hit(allowg, sshb_login_user_groups) | trim != 'yes' -%}
+      {%- elif allowg | length > 0 and hit(allowg, sshb_login_user_groups, '') | trim != 'yes' -%}
       not in any group of AllowGroups {{ allowg | join(' ') }}
       {%- else -%}
       ok

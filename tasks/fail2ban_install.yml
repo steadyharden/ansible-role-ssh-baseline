@@ -7,13 +7,23 @@
 # on its own while packages install:
 #   - Debian and Ubuntu start a service as soon as its package is installed.
 #     A policy-rc.d that answers 101 ("do not start") is in place during the
-#     install. This role only creates it when none exists (force: false, so a
-#     policy-rc.d that appears meanwhile is never overwritten) and removes it
-#     again only while it is still byte-identical to what this role wrote.
+#     install, and the role VERIFIES that it answers 101 for fail2ban and
+#     nftables before it touches a package; if it cannot establish that (a
+#     foreign policy-rc.d that does not block starts) it refuses to install.
+#     The role-owned file carries a "Managed by steadyharden.ssh_baseline"
+#     marker. A leftover role-owned file from an interrupted run is removed
+#     first (reconciled); a foreign file (no marker) is never changed or
+#     deleted. A new file is only created when none exists (force: false, so
+#     one that appears meanwhile is never overwritten) and removed again only
+#     while it still has the role's exact content. A concurrent second run of
+#     the role on the same host is not supported.
 #   - On the RedHat family a package scriptlet does not normally start the
 #     service, but the equivalent inhibit is a runtime mask of fail2ban.service
 #     (/run/systemd/system, gone at reboot) set before the install and removed
-#     right after, only when this run set it.
+#     right after, only when this run set it. The role checks that the unit
+#     reports masked before it installs, and refuses otherwise. (A mask left by
+#     an interrupted run stays until reboot or 'systemctl unmask --runtime
+#     fail2ban.service'; the run then fails safely when it starts the service.)
 #   - After a FRESH install (fail2ban was not present before this run) the
 #     service is stopped and disabled again, so the snapshot records it as
 #     not running and not enabled and a rollback puts it back that way. A
@@ -74,6 +84,31 @@
             - not ansible_check_mode
             - sshb_f2b_present.rc != 0
 
+        # Refuse to install when the unit is not masked (for example a real
+        # unit file sits in /run/systemd/system, so 'creates' skipped the mask).
+        - name: Read whether fail2ban.service is masked before the install
+          ansible.builtin.command: systemctl is-enabled fail2ban.service  # noqa: command-instead-of-module
+          register: sshb_f2b_mask_check
+          changed_when: false
+          failed_when: false
+          check_mode: false
+          when:
+            - not ansible_check_mode
+            - sshb_f2b_present.rc != 0
+
+        - name: Refuse to install fail2ban without a start inhibit
+          ansible.builtin.assert:
+            that:
+              - sshb_f2b_mask_check.stdout | trim in ['masked', 'masked-runtime']
+            fail_msg: >-
+              fail2ban.service is not masked ('{{ sshb_f2b_mask_check.stdout | trim }}'), so the
+              package install could start it before the rollback timer is armed.
+              Nothing was installed. Remove whatever is in
+              /run/systemd/system/fail2ban.service and run the role again.
+          when:
+            - not ansible_check_mode
+            - sshb_f2b_present.rc != 0
+
         - name: Install the fail2ban and nftables packages on the RedHat family
           ansible.builtin.dnf:
             name: "{{ sshb_fail2ban_packages + ['nftables'] }}"
@@ -91,11 +126,29 @@
           #!/bin/sh
           # Managed by steadyharden.ssh_baseline v0.1.0. Removed again right after the fail2ban install.
           exit 101
+        sshb_inhibit_needed: "{{ sshb_f2b_present.rc != 0 or sshb_nft_present.rc != 0 }}"
       block:
         - name: Check for an existing policy-rc.d
           ansible.builtin.stat:
             path: /usr/sbin/policy-rc.d
           register: sshb_policy_rc
+
+        - name: Read the existing policy-rc.d
+          ansible.builtin.slurp:
+            path: /usr/sbin/policy-rc.d
+          register: sshb_policy_rc_cur
+          when: sshb_policy_rc.stat.exists
+
+        # Durable ownership: the marker line. A leftover of an interrupted run
+        # is reconciled (removed) here and recreated below when it is needed.
+        - name: Remove a policy-rc.d left behind by an interrupted run of this role
+          ansible.builtin.file:
+            path: /usr/sbin/policy-rc.d
+            state: absent
+          when:
+            - sshb_policy_rc.stat.exists
+            - "'Managed by steadyharden.ssh_baseline' in (sshb_policy_rc_cur.content | b64decode)"
+          register: sshb_policy_rc_stale
 
         # force: false never overwrites a file that appeared since the stat.
         - name: Forbid package-triggered service starts during the install
@@ -109,8 +162,39 @@
           register: sshb_policy_rc_write
           when:
             - not ansible_check_mode
-            - not sshb_policy_rc.stat.exists
-            - sshb_f2b_present.rc != 0 or sshb_nft_present.rc != 0
+            - sshb_inhibit_needed | bool
+            - not sshb_policy_rc.stat.exists or sshb_policy_rc_stale is changed
+
+        # Whoever wrote the file in place (this role, or a foreign one that
+        # was already there): it must answer 101 for both services.
+        - name: Ask policy-rc.d whether fail2ban and nftables may start
+          ansible.builtin.command:
+            argv: [/usr/sbin/policy-rc.d, "{{ item }}", start]
+          register: sshb_policy_rc_probe
+          changed_when: false
+          failed_when: false
+          check_mode: false
+          loop: [fail2ban, nftables]
+          when:
+            - not ansible_check_mode
+            - sshb_inhibit_needed | bool
+
+        - name: Refuse to install without a verified start inhibit
+          ansible.builtin.assert:
+            that:
+              - item.rc == 101
+            fail_msg: >-
+              /usr/sbin/policy-rc.d does not forbid starting {{ item.item }} (exit {{ item.rc | default('n/a') }}, 101
+              expected), so the package install could start it before the
+              rollback timer is armed. Nothing was installed. Install the
+              packages yourself first, or make that policy-rc.d exit 101 for
+              them during the run.
+          loop: "{{ sshb_policy_rc_probe.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+          when:
+            - not ansible_check_mode
+            - sshb_inhibit_needed | bool
 
         - name: Install the fail2ban and nftables packages on Debian and Ubuntu
           ansible.builtin.apt:
