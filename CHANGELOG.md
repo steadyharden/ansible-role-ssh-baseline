@@ -19,6 +19,9 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 
 ### Fixed
 
+- The APT index refresh no longer uses the apt module's `update_cache`, whose fetch errors could reach Ansible warnings with repository URLs. A new `tasks/apt_refresh.yml` skips the refresh while the cache is under an hour old, then runs `apt-get update -q` with `no_log`, five attempts, and fails with a generic `apt-get update failed (rc N)` message. DNF paths never refresh metadata through the module and are unchanged.
+- README: corrected the `running` status wording, the committed-snapshot skip (timer and boot only), the apply budget capping the polling deadlines, owner/mode drift also covering the fail2ban jail file, and the fail2ban cleanup SIGTERM/SIGKILL timing.
+
 - Success messages and loop labels in the asserts, preflight and admin-access
   check no longer print admin user names (they show "admin account N" and a
   count). Failure messages name only the failing user.

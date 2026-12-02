@@ -142,7 +142,7 @@ transaction and the fresh-login proof.
   the role does not install fail2ban at all.
 - **Idempotent.** On a host that is already converged and unchanged, a second
   run reports `changed=0`, so the role is safe to run from cron or CI (see
-  [Known limitations](#known-limitations) for the one exception).
+  [Known limitations](#known-limitations) for owner/mode drift).
 - **Check mode is a partial preview.** `--check --diff` runs the preflight
   checks and previews the package, script and update-configuration tasks. It
   writes no snapshot, starts no timer and starts no service. The transaction
@@ -382,7 +382,9 @@ and make no claim.
 
 The role is built so that a bad change is rolled back automatically on a
 best-effort basis: the restore can refuse a snapshot (for example one without
-`COMPLETE`), skips a snapshot that is already committed, and has documented
+`COMPLETE`), skips a snapshot that is already committed (only on the timer
+and boot recovery paths; an explicit manual rollback can still restore a
+committed snapshot), and has documented
 failure states (see [Unfinished transactions](#unfinished-transactions)). A run that finds
 nothing to change does none of this (no snapshot, no timer). When it does
 change something, the apply order is:
@@ -417,10 +419,11 @@ change something, the apply order is:
    still waiting before the socket switch, the publish, the fail2ban step and
    the sshd restart, and before some inner steps. It does not check again
    before writing `APPLIED` or during the fresh-login probe in step 4. The
-   120 s apply budget is checked only at those pending checks, not inside a
+   120 s apply budget is enforced at those pending checks (it also caps the
+   listener and banner polling deadlines), not inside a
    step and not on every operation. The
    script's `systemctl`, `journalctl`, `systemd-run`, `sync`, `sshd`, `ss`,
-   `fail2ban-client` and `restorecon` calls wrapped in `timeout -k`, a separate
+   `fail2ban-client` and `restorecon` calls are wrapped in `timeout -k`, a separate
    per-command limit from the apply budget (the banner
    and listener polls share one deadline; plain file
    operations such as `cp`, `mv` and `rm` are not time-limited): switch `ssh.socket`
@@ -472,9 +475,9 @@ In order, it:
   (restarted if it was running, stopped if not, and disabled if it was not
   enabled). A fail2ban the run had just installed was recorded as not
   running and not enabled, so it is stopped and disabled again. This step is
-  best effort and runs as a separate process that is killed after 150 s, so a
-  stuck fail2ban cannot stop the sshd restore from happening (it can delay it
-  by that time);
+  best effort and runs as a separate process that gets SIGTERM after 150 s and SIGKILL up to
+  five seconds later, so a stuck fail2ban cannot stop the sshd restore from
+  happening (it can delay it by that time);
 - stages the snapshot's `sshd_config` and `sshd_config.d` next to the live
   files and, on the RedHat family, relabels them with `restorecon`. When
   SELinux is Enforcing, `restorecon` must succeed before any live file is
@@ -523,7 +526,7 @@ is `none` or `rolled-back`:
 |---|---|---|
 | `none` | No transaction in flight. | The run continues. |
 | `pending` | The rollback timer is armed. | Wait for it to fire and finish, then run the role again. |
-| `running` | The lock is held: a rollback is running, or an apply or commit is in progress. | Wait for it to finish. |
+| `running` | The transaction lock is busy or the rollback service is busy. | Wait for it to finish. |
 | `rolled-back` | A rollback completed; the host is on the snapshot's state. | The run continues. A rerun may find the host already converged and skip a new transaction. |
 | `rollback-failed` | A rollback started and did not finish; the host may be half restored. | Read the journal and repair by hand, or run the script again with the snapshot named in `ACTIVE`. |
 | `unresolved` | A transaction is recorded but no timer is armed (for example a reboot lost the transient timer and the boot unit did not run or failed). | Restore with `sshb-rollback <snapshot>`, then run the role again. |
@@ -561,10 +564,11 @@ If you hit a problem, please open a GitHub issue with the failure output
 
 ## Known limitations
 
-- If only the owner or mode of a managed drop-in has drifted, each run
-  reports a change but does not correct it; fix the permissions by hand. (The
-  plan step sees the owner/mode difference and starts a transaction, but the
-  publish step only compares file content.)
+- If only the owner or mode of a managed drop-in or of the fail2ban jail file
+  has drifted, each run reports a change but does not correct it; fix the
+  permissions by hand. (The plan step sees the owner/mode difference and
+  starts a transaction, but the publish and jail install steps only compare
+  file content.)
 - If fail2ban is running but its status check fails when the snapshot is
   taken, there is no complete ban record, so rollback leaves bans alone apart
   from unbanning the controller (best effort). If a single jail's query fails
@@ -626,8 +630,9 @@ If you hit a problem, please open a GitHub issue with the failure output
   checks can add time before SSH returns.
 - An interrupted auto-reboot archive operation can leave an empty
   `.removed~` reservation file.
-- The 120 s apply budget is checked only at the pending checks, and plain file
-  operations are not time-limited.
+- The 120 s apply budget is enforced at the pending checks and also caps the
+  listener and banner polling deadlines; plain file operations are not
+  time-limited.
 - A `sshb_backup_root` whose canonical target contains whitespace is
   unsupported. Preflight runs `realpath -m -- <root>` (the root need not exist
   yet) and fails unless the output splits into exactly one whitespace-separated

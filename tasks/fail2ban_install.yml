@@ -259,14 +259,15 @@
             - not ansible_check_mode
             - sshb_inhibit_needed | bool
 
+        - name: Refresh the APT package index before the fail2ban install
+          ansible.builtin.include_tasks: apt_refresh.yml
+
         - name: Install the fail2ban and nftables packages on Debian and Ubuntu (guarded)
           block:
             - name: Install the fail2ban and nftables packages on Debian and Ubuntu
               ansible.builtin.apt:
                 name: "{{ sshb_fail2ban_packages + ['nftables'] }}"
                 state: present
-                update_cache: true
-                cache_valid_time: 3600
               register: sshb_pkg_f2b_apt_result
               no_log: true  # fetch errors carry repository URLs and stderr
           rescue:

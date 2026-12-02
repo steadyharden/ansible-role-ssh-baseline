@@ -1,0 +1,52 @@
+---
+# Refresh the APT package index without the apt module's update_cache, whose
+# fetch errors can reach Ansible warnings with repository URLs even under
+# no_log. Mirrors the old update_cache + cache_valid_time: 3600 behaviour:
+# skipped while the cache is younger than the window, retried like the apt
+# module (update_cache_retries 5, retry delay capped at 12 s), and not run in
+# check mode (the apt module does not update the cache there either).
+
+- name: Check the age of the APT package cache
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    get_checksum: false
+  loop:
+    - /var/lib/apt/periodic/update-success-stamp
+    - /var/cache/apt/pkgcache.bin
+  register: sshb_apt_cache_stat
+  changed_when: false
+
+# ASSUMPTION: the age is measured against the gathered date_time fact; with
+# no such fact the index is always refreshed.
+- name: Decide whether the APT package cache needs a refresh
+  ansible.builtin.set_fact:
+    sshb_apt_refresh_needed: >-
+      {{ ansible_facts['date_time'] is not defined
+         or (sshb_apt_cache_stat.results
+             | selectattr('stat.exists')
+             | selectattr('stat.mtime', 'defined')
+             | selectattr('stat.mtime', '>',
+                          (ansible_facts['date_time']['epoch'] | int) - 3600)
+             | list | length) == 0 }}
+
+- name: Refresh the APT package index
+  ansible.builtin.command: apt-get update -q  # noqa: command-instead-of-module
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  register: sshb_apt_update_result
+  changed_when: false
+  failed_when: false
+  no_log: true  # fetch errors carry repository URLs and stderr
+  retries: 5
+  delay: 12
+  until: sshb_apt_update_result.rc == 0
+  when:
+    - not ansible_check_mode
+    - sshb_apt_refresh_needed | bool
+
+- name: Stop when the APT package index could not be refreshed
+  ansible.builtin.fail:
+    msg: >-
+      apt-get update failed (rc {{ sshb_apt_update_result.rc }});
+      run it on the host for details.
+  when: sshb_apt_update_result.rc | default(0) != 0
