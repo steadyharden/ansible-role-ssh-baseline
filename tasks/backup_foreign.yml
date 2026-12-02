@@ -1,24 +1,32 @@
 ---
-# Keep a copy of a non-SSH file this role is about to overwrite (loop var
-# sshb_bk_path). The copy is <file>.sshb-orig next to the file. It is made only
-# when the live file exists, is not already the role's own output (it has no
-# "Managed by steadyharden.ssh_baseline" line) and no .sshb-orig exists yet, so
-# an earlier original is never clobbered and the role's own output is never
-# saved as an "original". These copies are NOT part of the SSH rollback
-# transaction: sshb-rollback never restores them.
-
-- name: Look for {{ sshb_bk_path }}
-  ansible.builtin.stat:
-    path: "{{ sshb_bk_path }}"
-  register: sshb_bk_stat
+# Back up a non-SSH file this role is about to change (loop vars sshb_bk_path,
+# the live file, and sshb_bk_src, the template the role will write to it).
+# Nothing is saved when the live file is missing or already has the content the
+# role will write. Otherwise:
+#   - <file>.sshb-<UTC timestamp>, e.g. 20auto-upgrades.sshb-20261202T072300Z;
+#   - <file>.sshb-orig as well, when the live file is not role output (it has
+#     no "Managed by steadyharden.ssh_baseline" line) and no .sshb-orig exists
+#     yet, so the first original is never clobbered.
+# The newest 5 timestamped copies are kept; older ones are pruned. .sshb-orig
+# and the live file are never pruned. These copies are NOT part of the SSH
+# rollback transaction: sshb-rollback never restores them.
 
 - name: Read {{ sshb_bk_path }}
   ansible.builtin.slurp:
     path: "{{ sshb_bk_path }}"
   register: sshb_bk_cur
-  when: sshb_bk_stat.stat.exists
+  failed_when: false
 
-- name: Keep a copy before the role overwrites {{ sshb_bk_path }}
+- name: Decide whether a backup is needed for {{ sshb_bk_path }}
+  ansible.builtin.set_fact:
+    sshb_bk_needed: >-
+      {{ sshb_bk_cur.content is defined
+         and (sshb_bk_cur.content | b64decode) != lookup('ansible.builtin.template', sshb_bk_src) }}
+    sshb_bk_is_orig: >-
+      {{ sshb_bk_cur.content is defined
+         and 'Managed by steadyharden.ssh_baseline' not in (sshb_bk_cur.content | b64decode) }}
+
+- name: Keep the original of {{ sshb_bk_path }}
   ansible.builtin.copy:
     src: "{{ sshb_bk_path }}"
     dest: "{{ sshb_bk_path }}.sshb-orig"
@@ -28,5 +36,31 @@
     group: root
     force: false
   when:
-    - sshb_bk_stat.stat.exists
-    - "'Managed by steadyharden.ssh_baseline' not in (sshb_bk_cur.content | b64decode)"
+    - sshb_bk_needed | bool
+    - sshb_bk_is_orig | bool
+
+- name: Keep a timestamped copy of {{ sshb_bk_path }}
+  ansible.builtin.copy:
+    src: "{{ sshb_bk_path }}"
+    dest: "{{ sshb_bk_path }}.sshb-{{ ansible_facts['date_time']['iso8601_basic_short'] }}Z"
+    remote_src: true
+    mode: preserve
+    owner: root
+    group: root
+    force: false
+  when: sshb_bk_needed | bool
+
+- name: List the timestamped copies of {{ sshb_bk_path }}
+  ansible.builtin.find:
+    paths: "{{ sshb_bk_path | dirname }}"
+    patterns: "{{ sshb_bk_path | basename }}.sshb-????????T??????Z"
+    file_type: file
+  register: sshb_bk_old
+  when: sshb_bk_needed | bool
+
+- name: Prune old timestamped copies of {{ sshb_bk_path }}
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ (sshb_bk_old.files | map(attribute='path') | sort)[:-5] }}"
+  when: sshb_bk_needed | bool

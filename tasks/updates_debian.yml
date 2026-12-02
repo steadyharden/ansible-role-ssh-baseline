@@ -15,10 +15,12 @@
     - name: Keep a copy of the APT files this role overwrites
       ansible.builtin.include_tasks: backup_foreign.yml
       vars:
-        sshb_bk_path: "{{ item }}"
+        sshb_bk_path: "{{ item.path }}"
+        sshb_bk_src: "{{ item.src }}"
       loop:
-        - /etc/apt/apt.conf.d/20auto-upgrades
-        - /etc/apt/apt.conf.d/52steadyharden-unattended-upgrades
+        - {path: /etc/apt/apt.conf.d/20auto-upgrades, src: 20auto-upgrades.j2}
+        - path: /etc/apt/apt.conf.d/52steadyharden-unattended-upgrades
+          src: 52steadyharden-unattended-upgrades.j2
 
     - name: Write the APT periodic configuration
       ansible.builtin.template:

@@ -12,10 +12,15 @@
   when: sshb_auto_updates_enabled | bool
   block:
     # Not part of the SSH rollback: see backup_foreign.yml.
-    - name: Keep a copy of /etc/dnf/automatic.conf before the role overwrites it
+    - name: Keep a copy of the dnf-automatic files this role overwrites
       ansible.builtin.include_tasks: backup_foreign.yml
       vars:
-        sshb_bk_path: /etc/dnf/automatic.conf
+        sshb_bk_path: "{{ item.path }}"
+        sshb_bk_src: "{{ item.src }}"
+      loop:
+        - {path: /etc/dnf/automatic.conf, src: dnf-automatic-override.conf.j2}
+        - path: /etc/systemd/system/dnf-automatic.timer.d/steadyharden.conf
+          src: dnf-automatic-timer-override.j2
 
     - name: Write the dnf-automatic configuration
       ansible.builtin.template:

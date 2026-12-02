@@ -23,6 +23,8 @@ login works.** It snapshots your SSH configuration before it changes it,
 validates every change with `sshd -t`, and arms a timed self-restore before it
 restarts SSH. If the
 fresh-login check fails, the host puts its old configuration back on its own.
+This applies to runs that change SSH; a run with nothing to change skips the
+transaction and the fresh-login proof.
 
 ## Safety features
 
@@ -63,15 +65,22 @@ fresh-login check fails, the host puts its old configuration back on its own.
   `ACTIVE` at the transaction still in flight; both hold the canonical
   (`realpath`) snapshot path, so a symlinked `sshb_backup_root` works. A run
   that changes nothing writes no snapshot.
-- **Non-SSH files get a sibling backup.** Before the role overwrites
+- **Non-SSH files get a timestamped backup.** The role manages
   `/etc/apt/apt.conf.d/20auto-upgrades` and
-  `/etc/apt/apt.conf.d/52steadyharden-unattended-upgrades` (Debian/Ubuntu) or
-  `/etc/dnf/automatic.conf` (Rocky/Alma/Amazon Linux), it copies the live file
-  to `<file>.sshb-orig` next to it. The copy is made only if the file exists,
-  is not already written by this role (no "Managed by steadyharden.ssh_baseline"
-  line) and no `.sshb-orig` exists yet, so an earlier original is never
-  overwritten. These copies are not part of the SSH rollback transaction:
-  `sshb-rollback` never restores them, and you restore them by hand.
+  `/etc/apt/apt.conf.d/52steadyharden-unattended-upgrades` (Debian/Ubuntu), and
+  `/etc/dnf/automatic.conf` and
+  `/etc/systemd/system/dnf-automatic.timer.d/steadyharden.conf`
+  (Rocky/Alma/Amazon Linux). When a live file exists and its content differs
+  from what the role is about to write, the role first copies it to
+  `<file>.sshb-<UTC timestamp>`, for example
+  `20auto-upgrades.sshb-20261202T072300Z`. If the live file is not role output
+  (no "Managed by steadyharden.ssh_baseline" line) and no `<file>.sshb-orig`
+  exists yet, it is also copied to `<file>.sshb-orig`: that is the first
+  original and is never overwritten. No backup is taken when the content
+  already matches. The newest 5 timestamped copies per file are kept; older
+  `.sshb-<timestamp>` copies are pruned, never `.sshb-orig`. These copies are
+  not part of the SSH rollback transaction: `sshb-rollback` never restores
+  them, and you restore them by hand.
 - **One locked step for the whole change.** Ansible only plans, stages,
   validates (`sshd -t`) and checks the admin users; it writes no live sshd,
   socket or jail file. One root-run `sshb-rollback --apply` then holds the
@@ -247,8 +256,9 @@ shown):
 
 fail2ban is installed only when `sshb_fail2ban_enabled` is true. During the
 install its service start is held back (a `policy-rc.d` on Debian and Ubuntu,
-created only if none exists and removed again by its marker line, also after a
-failed install; a runtime `systemctl mask` of fail2ban and nftables on the
+created only if none exists and removed again only when the file's full
+content exactly matches the role-generated one (an edited leftover is left
+alone), also after a failed install; a runtime `systemctl mask` of fail2ban and nftables on the
 RedHat family, removed right after and only when the role set it),
 and a fresh install is stopped and disabled until the role's armed window, so
 its first activation is covered by the rollback.
@@ -369,11 +379,12 @@ change something, the apply order is:
    `ACTIVE`, arms the rollback timer (default 180 seconds,
    `sshb_rollback_seconds`) for that exact directory and moves `LATEST`.
 3. Still in that run, each step first checking that the timer for this
-   snapshot is still waiting (and that the run has not exceeded its 120 s step
-   budget; the budget is checked between steps, not inside one), the
+   snapshot is still waiting (the 120 s apply budget is checked only at those
+   pending checks, not inside a step and not on every operation), the
    script's `systemctl`, `journalctl`, `systemd-run`, `sync`, `sshd`, `ss`,
-   `fail2ban-client` and `restorecon` calls wrapped in `timeout -k` (the banner
-   and listener polls share one deadline inside that budget; plain file
+   `fail2ban-client` and `restorecon` calls wrapped in `timeout -k`, a separate
+   per-command limit from the apply budget (the banner
+   and listener polls share one deadline; plain file
    operations such as `cp`, `mv` and `rm` are not time-limited): switch `ssh.socket`
    (Ubuntu 24.04+), publish the staged candidate (the same bytes that were
    validated; only the `Include` path is rewritten to the live drop-in
@@ -397,7 +408,7 @@ change something, the apply order is:
 
 A rollback never runs without the lock: if the apply run is still inside its
 change when the timer fires, the rollback waits for it and then restores. The
-apply stops starting new steps after 120 s and the listed external commands of
+apply stops at the next pending check after 120 s and the listed external commands of
 the script (`systemctl`, `sshd`, `ss`, `sync` and so on) are killed after their
 timeout (60 s for `systemctl`), so the lock is normally released in bounded
 time (see [Known limitations](#known-limitations)). If the lock is still not free after 3 x 300 s while the transaction is
@@ -509,10 +520,12 @@ If you hit a problem, please open a GitHub issue with the failure output
 - Interrupted restores resume from the retained snapshot on boot or manual
   retry.
 - Concurrent runs against the same host are unsupported.
-- Non-SSH files the role overwrites get a `.sshb-orig` sibling copy, which
-  `sshb-rollback` does not restore.
-- The 120 s apply budget is checked between steps, and plain file operations
-  are not time-limited.
+- Non-SSH file backups (`.sshb-<timestamp>`, `.sshb-orig`) are not restored by
+  `sshb-rollback`.
+- The 120 s apply budget is checked only at the pending checks, and plain file
+  operations are not time-limited.
+- A `sshb_backup_root` whose canonical target contains whitespace is
+  unsupported; preflight rejects it before anything is changed.
 
 ## Want the whole baseline?
 

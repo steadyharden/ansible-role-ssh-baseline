@@ -22,11 +22,19 @@ record why the current design is what it is.
   `--check`, the timer and the boot unit, so a symlinked backup root no longer
   makes automatic recovery decline a valid snapshot. New offline check
   `molecule/offline/symlink_root_check.sh` (no VM, no Docker).
-- Non-SSH files the role overwrites (`20auto-upgrades`,
-  `52steadyharden-unattended-upgrades`, `/etc/dnf/automatic.conf`) get a
-  `<file>.sshb-orig` sibling copy first, only when the live file exists, is not
-  the role's own output, and no copy exists yet. Not restored by
+- Non-SSH files the role manages (`20auto-upgrades`,
+  `52steadyharden-unattended-upgrades`, `/etc/dnf/automatic.conf`,
+  `dnf-automatic.timer.d/steadyharden.conf`) get a
+  `<file>.sshb-<UTC timestamp>` backup whenever the live content differs from
+  what the role will write, plus `<file>.sshb-orig` for the first unmarked
+  original. The newest 5 timestamped copies are kept. Not restored by
   `sshb-rollback`.
+- Preflight rejects a `sshb_backup_root` whose canonical target contains
+  whitespace.
+- README: the 120 s apply budget is described as checked only at the pending
+  checks (separate from `timeout -k` limits), the fresh-login promise is
+  limited to runs that change SSH, and `policy-rc.d` cleanup is described as an
+  exact full-content match.
 - The `policy-rc.d` and EL mask-marker cleanups now delete only a file whose
   content is byte-for-byte what the role wrote; a changed file is left alone.
 - README: corrected the backup-timing, package-inhibit, timeout-coverage,

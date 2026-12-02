@@ -30,6 +30,25 @@
   loop_control:
     label: "{{ item.item }}"
 
+# The rollback script keeps the canonical snapshot path in ACTIVE/LATEST and
+# compares it as one word, so a root whose canonical target contains whitespace
+# is refused before anything is changed (the root may not exist yet: -m).
+- name: Resolve the canonical backup root
+  ansible.builtin.command:
+    argv: [realpath, -m, --, "{{ sshb_backup_root }}"]
+  register: sshb_backup_root_real
+  changed_when: false
+  check_mode: false
+
+- name: Assert the canonical backup root has no whitespace
+  ansible.builtin.assert:
+    that:
+      - sshb_backup_root_real.stdout.split() | length == 1
+    fail_msg: >-
+      sshb_backup_root resolves to '{{ sshb_backup_root_real.stdout }}', which
+      contains whitespace. Use a path without spaces. Nothing was changed.
+    success_msg: "The canonical backup root has no whitespace."
+
 - name: Look up each admin user in the passwd database
   ansible.builtin.command: "getent passwd {{ item }}"
   register: sshb_admin_passwd
