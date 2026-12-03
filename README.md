@@ -252,7 +252,7 @@ table below before the first run.
 | `sshb_fail2ban_maxretry` | `5` | Failures within `findtime` that trigger a ban. |
 | `sshb_fail2ban_banaction` | `""` (per distro: `nftables-multiport`) | fail2ban ban action written to the sshd jail. Empty keeps the distro value from `vars/`; set it only to another action the installed fail2ban ships. |
 | `sshb_fail2ban_banaction_allports` | `""` (per distro: `nftables-allports`) | Same for the all-ports action. |
-| `sshb_fail2ban_ignoreip` | `["127.0.0.1/8", "::1"]` | IP addresses and CIDR ranges that are never banned. The default exempts loopback only; see [fail2ban and your controller](#fail2ban-and-your-controller). |
+| `sshb_fail2ban_ignoreip` | `["127.0.0.1/8", "::1"]` | Addresses and CIDRs exempt from automatic bans by the role-managed SSH jail. The default exempts loopback only; see [fail2ban and your controller](#fail2ban-and-your-controller). |
 | `sshb_auto_updates_enabled` | `true` | Configure automatic updates. The update packages are installed regardless; `false` only skips the role's configuration and leaves earlier update configuration and timers in place. Exception: on Rocky, AlmaLinux and Amazon Linux it also stops and disables the role-managed auto-reboot timer and archives its timer and service units (`<unit>.<epoch>.<random>.removed~`) (see [Known limitations](#known-limitations)). |
 | `sshb_auto_updates_security_only` | `true` | Limit automatic updates to security patches only. |
 | `sshb_auto_reboot` | `false` | Reboot automatically when updates require it. On the RedHat family this installs the `needs-restarting` provider (`yum-utils`, or `dnf-utils` on Amazon Linux 2023) from the distro's stock repos; installed only when this is on. The timer reboots only when `needs-restarting -r` exits 1 (reboot required); any other failure is logged and does not reboot. Setting it back to `false` stops and disables the role-managed timer, then moves both unit files to a `.removed~` backup name. |
@@ -262,7 +262,7 @@ table below before the first run.
 
 ### fail2ban and your controller
 
-The default `sshb_fail2ban_ignoreip` exempts **loopback only**. Your Ansible
+The default `sshb_fail2ban_ignoreip` exempts **loopback only**, and the role writes it only into its own `[sshd]` jail; other jails can still ban those addresses. Your Ansible
 controller, bastion or VPN is not exempt, so a burst of failed logins from it
 (a wrong key, a retry loop) can ban the address you manage the host from.
 Add its address or CIDR, keeping the loopback entries (documentation range

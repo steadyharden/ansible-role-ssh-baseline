@@ -1,6 +1,6 @@
 ---
 # Verification for the Proxmox rollback scenario (build-plan task A10). All
-# nine hosts run every play with Ansible's default forks (5), so up to five
+# nine hosts run every VM-targeted play with Ansible's default forks (5), so up to five
 # hosts run a task at a time; each rollback wait is ~200 s. Raising forks is
 # not supported: the case A controller-ban step races its own session under
 # full parallelism.
