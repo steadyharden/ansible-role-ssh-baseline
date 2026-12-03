@@ -106,9 +106,12 @@ transaction and the fresh-login proof.
   see the failure states below). With nothing uncommitted it does nothing. It is part of
   the safety design and has no switch.
 - **Validate before anything goes live.** The new configuration is staged and
-  checked with `sshd -t` first; if sshd rejects it the run stops with the
-  `sshd -t` exit code (diagnostics are withheld; run `sshd -t` on the host)
-  and no sshd, socket or jail file is changed. (Earlier
+  checked with `sshd -t` first; if sshd rejects it at this staging check the
+  run stops with the `sshd -t` exit code (diagnostics are withheld; run
+  `sshd -t` on the host) and no sshd, socket or jail file is changed. The
+  candidate is validated a second time inside `sshb-rollback --apply`; a
+  rejection there does not pass on the validator's code: `--apply` exits 29
+  and changes nothing. (Earlier
   steps of the run do write: packages, the rollback script and boot unit, the
   backup directory; see "If something goes wrong".)
 - **Dead man's switch.** After the snapshot is complete, the role arms a
@@ -425,9 +428,11 @@ change something, the apply order is:
    still waiting before the socket switch, the publish, the fail2ban step and
    the sshd restart, and before some inner steps. It does not check again
    before writing `APPLIED` or during the fresh-login probe in step 4. The
-   120 s apply budget is enforced at those pending checks (it also caps the
-   listener and banner polling deadlines), not inside a
-   step and not on every operation. The
+   120 s apply budget is enforced at those pending checks, not inside a
+   step and not on every operation. Listener and banner polling stops once
+   the budget is used up, but one final attempt can still run after it, and
+   each probe has its own timeout, so that check can take a little longer than
+   the budget. The
    script's `systemctl`, `journalctl`, `systemd-run`, `sync`, `sshd`, `ss`,
    `fail2ban-client` and `restorecon` calls are wrapped in `timeout -k`, a separate
    per-command limit from the apply budget (the banner
@@ -562,7 +567,7 @@ these modes, all under one lock:
 
 | Mode | Purpose |
 |---|---|
-| `--apply --seconds N --stage DIR [--socket] [--fail2ban]` | The whole host-side change in one locked run (see above); prints `SNAPSHOT=<dir>`. |
+| `--apply --seconds N --stage DIR [--socket] [--fail2ban]` | The whole host-side change in one locked run (see above); prints `SNAPSHOT=<dir>`. Exits 29 for a bad or incomplete stage directory or a staged candidate that fails `sshd -t`. |
 | `--begin --seconds N [--socket] [--fail2ban]` | Snapshot, arm the timer, move `LATEST` only (no publish); prints `SNAPSHOT=<dir>`. Used by the Proxmox test harness, not by the role. |
 | `--check SNAPSHOT` | Exit 0 only while SNAPSHOT is the `ACTIVE` transaction and still pending with its own timer. |
 | `--commit SNAPSHOT` | Record `COMMITTED` durably, then stop the timer; refuses (exit 20, 21, 22, 27 or 28) unless the transaction is `ACTIVE`, applied and still pending (exit 20 if the rollback was already dispatched). Exit 23: committed, but the timer is still active. An already committed snapshot can succeed again immediately. |
@@ -646,9 +651,10 @@ If you hit a problem, please open a GitHub issue with the failure output
   checks can add time before SSH returns.
 - An interrupted auto-reboot archive operation can leave an empty
   `.removed~` reservation file.
-- The 120 s apply budget is enforced at the pending checks and also caps the
-  listener and banner polling deadlines; plain file operations are not
-  time-limited.
+- The 120 s apply budget is enforced at the pending checks. Listener and
+  banner polling stops once the budget is used up, but one final attempt can
+  still run after it, so the check can take a little longer than the budget;
+  plain file operations are not time-limited.
 - A `sshb_backup_root` whose canonical target contains whitespace is
   unsupported. Preflight runs `realpath -m -- <root>` (the root need not exist
   yet) and fails unless the output splits into exactly one whitespace-separated
