@@ -292,7 +292,24 @@
 # Its rescue only records what failed and when (sshb_rb_a_* facts), so every
 # host reaches the verify play below, which writes a redacted evidence file
 # (/tmp/a10-r39-caseA-<platform>.txt on the controller) and only then runs the
-# deferred assertions (failure came from the proof; the apply did not commit).
+# deferred assertions (failure came from the proof or from the refused commit;
+# the apply did not commit).
+#
+# Independent proof that the ban blocked the controller: the role's own
+# 'wait_for_connection' (timeout 60) can last far longer than 60 s while the
+# ban is active (hung connection attempts), and then only succeed after the
+# rollback timer has fired. The role then correctly refuses the late commit
+# ('Fail unless the commit succeeded', 'NOT committed', exit 20, rolled-back).
+# That is a known harness-timing behaviour, not changed: the timer is the
+# safety net either way. So the apply may fail in EITHER of two accepted ways,
+# and the proof that the ban held does not rest on the role's own wait. A
+# controller-side loop (one async shell task per host, started right before
+# the role runs) makes a fresh SSH login every 5 s and logs 'start end rc' to
+# /tmp/a10-r39-caseA-probe-<platform>.log. The verify play compares those
+# epochs with the VM journal epochs of the ban and of the rollback: at least
+# one probe must fail between ban+2 s and the rollback, none may succeed
+# between ban+2 s and rollback-2 s (2 s clock-skew allowance), and a probe must
+# succeed after the rollback (access is back, as seen from the controller).
 
 - name: Ban the controller inside the armed window (case A)
   hosts: all
@@ -359,8 +376,83 @@
         sshb_rb_ban_failed: false
         sshb_rb_a_failed_task: ""
         sshb_rb_a_failed_msg: ""
+        sshb_rb_a_failed_kind: ""
         sshb_rb_a_rescue_epoch: ""
         sshb_rb_a_apply_start_epoch: "{{ lookup('ansible.builtin.pipe', 'date +%s') }}"
+
+    - name: Remove stale case A probe files for this host on the controller
+      ansible.builtin.file:
+        path: "/tmp/a10-r39-caseA-probe-{{ inventory_hostname }}.{{ item }}"
+        state: absent
+      loop: [log, done]
+      delegate_to: localhost
+      become: false
+
+    # Independent controller-side probe loop (see the Case A comment). Address,
+    # user and key come from environment variables and the task is no_log, so
+    # none of them reaches the task output. Detached (async/poll 0): it neither
+    # holds a fork nor stops the play. It ends by itself: 400 s deadline, or
+    # after 3 successful logins that follow a block of 3 failed ones.
+    - name: Start the independent SSH probe loop on the controller
+      ansible.builtin.shell: |
+        set -u
+        log="/tmp/a10-r39-caseA-probe-${SHB_PROBE_HOST}.log"
+        donef="/tmp/a10-r39-caseA-probe-${SHB_PROBE_HOST}.done"
+        rm -f "${log}" "${donef}"
+        (umask 077; : > "${log}")
+        chmod 0600 "${log}"
+        if [ -z "${SHB_PROBE_ADDR}" ] || [ -z "${SHB_PROBE_USER}" ] || [ ! -r "${SHB_PROBE_KEY}" ]; then
+          echo "error" > "${donef}"
+          exit 0
+        fi
+        # macOS has no timeout(1) unless coreutils is installed (gtimeout);
+        # without either, the ssh ConnectTimeout and ServerAlive options bound it.
+        tmo=""
+        if command -v timeout >/dev/null 2>&1; then
+          tmo="timeout 15"
+        elif command -v gtimeout >/dev/null 2>&1; then
+          tmo="gtimeout 15"
+        fi
+        deadline=$(( $(date +%s) + 400 ))
+        blocked=0
+        failrun=0
+        okrun=0
+        state=deadline
+        while [ "$(date +%s)" -lt "${deadline}" ]; do
+          s=$(date +%s)
+          ${tmo} ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o ControlMaster=no -o ControlPath=none \
+            -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=1 \
+            -i "${SHB_PROBE_KEY}" "${SHB_PROBE_USER}@${SHB_PROBE_ADDR}" true \
+            </dev/null >/dev/null 2>&1
+          rc=$?
+          e=$(date +%s)
+          echo "${s} ${e} ${rc}" >> "${log}"
+          if [ "${rc}" -ne 0 ]; then
+            failrun=$(( failrun + 1 ))
+            okrun=0
+            if [ "${failrun}" -ge 3 ]; then blocked=1; fi
+          else
+            failrun=0
+            if [ "${blocked}" -eq 1 ]; then okrun=$(( okrun + 1 )); fi
+          fi
+          if [ "${okrun}" -ge 3 ]; then state=early; break; fi
+          sleep 5
+        done
+        echo "${state}" > "${donef}"
+      args:
+        executable: /bin/bash
+      environment:
+        SHB_PROBE_HOST: "{{ inventory_hostname }}"
+        SHB_PROBE_ADDR: "{{ ansible_host | default('') }}"
+        SHB_PROBE_USER: "{{ ansible_user | default('') }}"
+        SHB_PROBE_KEY: "{{ ansible_private_key_file | default('') }}"
+      async: 420
+      poll: 0
+      changed_when: true
+      no_log: true
+      delegate_to: localhost
+      become: false
 
     - name: Apply a jail that does not exempt the controller
       block:
@@ -382,7 +474,18 @@
             sshb_rb_a_failed_task: "{{ ansible_failed_task.name }}"
             sshb_rb_a_failed_msg: "{{ (ansible_failed_result.msg | default('') | string | trim)[:400] }}"
             sshb_rb_a_rescue_epoch: "{{ lookup('ansible.builtin.pipe', 'date +%s') }}"
-            sshb_rb_ban_failed: "{{ ansible_failed_task.name is search('brand-new SSH login') }}"
+            # Two accepted ways to fail: the proof (the ban held for the whole
+            # proof), or the refused commit (the proof only passed after the
+            # rollback timer fired). Anything else stays false/'other'.
+            sshb_rb_a_failed_kind: >-
+              {{ 'proof' if ansible_failed_task.name is search('brand-new SSH login')
+              else ('commit' if (ansible_failed_task.name == 'Fail unless the commit succeeded'
+              and 'NOT committed' in (ansible_failed_result.msg | default('') | string))
+              else 'other') }}
+            sshb_rb_ban_failed: >-
+              {{ ansible_failed_task.name is search('brand-new SSH login')
+              or (ansible_failed_task.name == 'Fail unless the commit succeeded'
+              and 'NOT committed' in (ansible_failed_result.msg | default('') | string)) }}
 
 - name: Verify the ban recovery (case A)
   hosts: all
@@ -403,11 +506,6 @@
     - name: Remember the case A snapshot
       ansible.builtin.set_fact:
         sshb_rb_snap_a: "{{ sshb_rb_latest_a.stdout | trim }}"
-
-    - name: Prove the rollback of the case A snapshot
-      ansible.builtin.include_tasks: tasks/rolled_back_proof.yml
-      vars:
-        sshb_rb_snap: "{{ sshb_rb_snap_a }}"
 
     - name: Read the ban helper journal
       ansible.builtin.command: "journalctl -t sshb-test-ban --no-pager"
@@ -502,6 +600,126 @@
       failed_when: false
       become: true
 
+    # Probe evidence: epochs from the VM journals (short-unix), the probe log
+    # from the controller. The loop ends by itself; wait for its .done file.
+    - name: Read the ban and rollback epochs from the VM journals
+      ansible.builtin.shell: |
+        set -o pipefail
+        ban_line="$(journalctl -t sshb-test-ban --no-pager -o short-unix | grep 'banip rc=' | tail -n 1 || true)"
+        ban_epoch="$(printf '%s' "${ban_line}" | sed -nE 's/.* ts=([0-9]+)[.0-9]* banip rc=.*/\1/p')"
+        ban_rc="$(printf '%s' "${ban_line}" | sed -nE 's/.*banip rc=([0-9]+).*/\1/p')"
+        rb_epoch=""
+        if [ -n "${ban_epoch}" ]; then
+          rb_lines="$(journalctl -t sshb-rollback --no-pager -o short-unix || true)"
+          rb_epoch="$(printf '%s\n' "${rb_lines}" | awk -v b="${ban_epoch}" -v s="${SHB_EV_SNAP}" \
+            '$1 + 0 >= b + 0 && /restoring/ && index($0, s) { print int($1); exit }')"
+          if [ -z "${rb_epoch}" ]; then
+            rb_epoch="$(printf '%s\n' "${rb_lines}" | awk -v b="${ban_epoch}" \
+              '$1 + 0 >= b + 0 && tolower($0) ~ /restoring|rollback/ { print int($1); exit }')"
+          fi
+        fi
+        printf '{"ban_epoch": "%s", "ban_rc": "%s", "rollback_epoch": "%s"}\n' "${ban_epoch}" "${ban_rc}" "${rb_epoch}"
+      args:
+        executable: /bin/bash
+      environment:
+        SHB_EV_SNAP: "{{ sshb_rb_snap_a }}"
+      register: sshb_rb_ev_epochs
+      changed_when: false
+      failed_when: false
+      become: true
+
+    - name: Remember the ban and rollback epochs
+      ansible.builtin.set_fact:
+        sshb_rb_a_ev_epochs: >-
+          {{ (sshb_rb_ev_epochs.stdout | default('') | trim | from_json)
+          if (sshb_rb_ev_epochs.stdout | default('') | trim).startswith('{') else {} }}
+
+    - name: Remember the ban and rollback epochs as numbers
+      ansible.builtin.set_fact:
+        sshb_rb_a_ban_epoch: "{{ sshb_rb_a_ev_epochs.ban_epoch | default('') | int(-1) }}"
+        sshb_rb_a_ban_rc: "{{ sshb_rb_a_ev_epochs.ban_rc | default('') | int(-1) }}"
+        sshb_rb_a_rb_epoch: "{{ sshb_rb_a_ev_epochs.rollback_epoch | default('') | int(-1) }}"
+
+    - name: Wait for the controller-side probe loop to finish
+      ansible.builtin.stat:
+        path: "/tmp/a10-r39-caseA-probe-{{ inventory_hostname }}.done"
+      register: sshb_rb_probe_done
+      until: sshb_rb_probe_done.stat.exists
+      retries: 60
+      delay: 5
+      failed_when: false
+      delegate_to: localhost
+      become: false
+
+    - name: Read the probe log
+      ansible.builtin.shell: |
+        echo "probe loop end state: $(cat "/tmp/a10-r39-caseA-probe-${SHB_EV_HOST}.done" 2>/dev/null || echo missing)"
+        echo "--- probe log (start_epoch end_epoch rc)"
+        cat "/tmp/a10-r39-caseA-probe-${SHB_EV_HOST}.log" 2>/dev/null || true
+      args:
+        executable: /bin/bash
+      environment:
+        SHB_EV_HOST: "{{ inventory_hostname }}"
+      register: sshb_rb_probe_text
+      changed_when: false
+      failed_when: false
+      delegate_to: localhost
+      become: false
+
+    # Window rules (all epochs in whole seconds): a failed probe counts when it
+    # started in [ban+2, rollback]; a success counts as inside the ban window
+    # when it started at or after ban+2 and ENDED at or before rollback-2 (a
+    # connect that hung and was admitted after the unban ends later and does
+    # not count). first_success = earliest end of a success started >= ban+2.
+    - name: Compute the probe statistics
+      ansible.builtin.shell: |
+        done_state="$(cat "/tmp/a10-r39-caseA-probe-${SHB_EV_HOST}.done" 2>/dev/null || echo missing)"
+        log="/tmp/a10-r39-caseA-probe-${SHB_EV_HOST}.log"
+        if [ ! -f "${log}" ] || [ "${SHB_EV_BAN}" -le 0 ] || [ "${SHB_EV_RB}" -le 0 ]; then
+          printf '{"done_state": "%s", "available": "no"}\n' "${done_state}"
+          exit 0
+        fi
+        awk -v b="${SHB_EV_BAN}" -v r="${SHB_EV_RB}" -v d="${done_state}" '
+          BEGIN { fs = 0; lf = 0 }
+          NF == 3 {
+            n++
+            s = $1 + 0
+            e = $2 + 0
+            if ($3 == 0) {
+              if (s >= b + 2 && (fs == 0 || e < fs)) fs = e
+              if (s >= b + 2 && e <= r - 2) okw++
+              if (e <= b) okb++
+              if (e > r) oka++
+            } else {
+              if (e > lf) lf = e
+              if (s >= b + 2 && s <= r) failw++
+            }
+          }
+          END {
+            printf "{\"done_state\": \"%s\", \"available\": \"yes\", \"probes\": \"%d\", ", d, n
+            printf "\"failed_in_window\": \"%d\", \"ok_in_window\": \"%d\", ", failw, okw
+            printf "\"ok_before_ban\": \"%d\", \"ok_after_rollback\": \"%d\", ", okb, oka
+            printf "\"first_success_after_ban\": \"%d\", \"last_failed_probe\": \"%d\"", fs, lf
+            printf "}\n"
+          }' "${log}"
+      args:
+        executable: /bin/bash
+      environment:
+        SHB_EV_HOST: "{{ inventory_hostname }}"
+        SHB_EV_BAN: "{{ sshb_rb_a_ban_epoch }}"
+        SHB_EV_RB: "{{ sshb_rb_a_rb_epoch }}"
+      register: sshb_rb_probe_stats_raw
+      changed_when: false
+      failed_when: false
+      delegate_to: localhost
+      become: false
+
+    - name: Remember the probe statistics
+      ansible.builtin.set_fact:
+        sshb_rb_a_probe: >-
+          {{ (sshb_rb_probe_stats_raw.stdout | default('') | trim | from_json)
+          if (sshb_rb_probe_stats_raw.stdout | default('') | trim).startswith('{') else {} }}
+
     - name: Write the redacted case A evidence file on the controller
       ansible.builtin.copy:
         dest: "/tmp/a10-r39-caseA-{{ inventory_hostname }}.txt"
@@ -510,6 +728,9 @@
       vars:
         sshb_rb_ev_ctrl_re: "{{ sshb_rb_controller_ip | regex_escape }}"
         sshb_rb_ev_any_ip_re: "([0-9]{1,3}[.]){3}[0-9]{1,3}"
+        sshb_rb_ev_b2r: >-
+          {{ (sshb_rb_a_rb_epoch | int - sshb_rb_a_ban_epoch | int)
+          if (sshb_rb_a_ban_epoch | int > 0 and sshb_rb_a_rb_epoch | int > 0) else 'n/a' }}
         sshb_rb_ev_delta: >-
           {{ ((sshb_rb_a_rescue_epoch | int) - (sshb_rb_a_apply_start_epoch | int))
           if (sshb_rb_a_rescue_epoch | string) != '' else 'n/a (apply did not fail)' }}
@@ -520,7 +741,16 @@
           delta_seconds: {{ sshb_rb_ev_delta }}
           failed_task: {{ sshb_rb_a_failed_task | default('') }}
           failed_msg: {{ sshb_rb_a_failed_msg | default('') | replace('\n', ' ') }}
-          ban_failed (failing task was the proof): {{ sshb_rb_ban_failed }}
+          failed_task_kind (proof | commit | other): {{ sshb_rb_a_failed_kind | default('') }}
+          ban_failed (apply failed in one of the two accepted ways): {{ sshb_rb_ban_failed }}
+          --- ban, rollback and probe timing (epochs, VM journal vs controller probes)
+          ban_epoch: {{ sshb_rb_a_ban_epoch }} (banip rc={{ sshb_rb_a_ban_rc }})
+          rollback_epoch: {{ sshb_rb_a_rb_epoch }}
+          ban_to_rollback_seconds: {{ sshb_rb_ev_b2r }}
+          probe_stats: {{ sshb_rb_a_probe | default({}) | to_json }}
+          first_success_after_ban: {{ sshb_rb_a_probe.first_success_after_ban | default('n/a') }}
+          last_failed_probe_end: {{ sshb_rb_a_probe.last_failed_probe | default('n/a') }}
+          {{ sshb_rb_probe_text.stdout | default('') }}
           --- sshb-test-ban journal
           {{ sshb_rb_ev_ban.stdout | default('') }}
           {{ sshb_rb_ev_journals.stdout | default('') }}
@@ -535,31 +765,75 @@
       diff: false
 
     # Deferred from the apply play so the evidence above exists even when
-    # these fail. Same conditions as before; nothing is ignored.
-    - name: Assert the failure came from the fresh-login proof
+    # these fail. Nothing is ignored.
+    - name: Prove the rollback of the case A snapshot
+      ansible.builtin.include_tasks: tasks/rolled_back_proof.yml
+      vars:
+        sshb_rb_snap: "{{ sshb_rb_snap_a }}"
+
+    - name: Assert the apply failed in one of the two accepted ways
       ansible.builtin.assert:
         that:
-          - sshb_rb_a_failed_task is search("brand-new SSH login")
+          - >-
+            sshb_rb_a_failed_task is search("brand-new SSH login")
+            or (sshb_rb_a_failed_task == "Fail unless the commit succeeded"
+            and "NOT committed" in sshb_rb_a_failed_msg
+            and sshb_rb_status.stdout | trim == "rolled-back")
         fail_msg: >-
-          The apply failed, but not in the fresh-login proof. Failed task:
-          {{ sshb_rb_a_failed_task }}; result: {{ sshb_rb_a_failed_msg }}
+          The apply failed, but neither in the fresh-login proof nor in the
+          refused commit after a rollback. Failed task: {{ sshb_rb_a_failed_task }};
+          result: {{ sshb_rb_a_failed_msg }}
           (evidence: /tmp/a10-r39-caseA-{{ inventory_hostname }}.txt on the controller)
-        success_msg: "Expected failure: the controller was banned, so the fresh-login proof failed."
+        success_msg: "Expected failure ({{ sshb_rb_a_failed_kind }}): the ban blocked the controller, so the apply did not commit."
 
     - name: Assert the apply failed instead of committing
       ansible.builtin.assert:
         that:
           - sshb_rb_ban_failed | bool
         fail_msg: >-
-          The apply did not fail its fresh-login proof: the ban did not land
-          before the proof (or the jail was never loaded). Check
-          'journalctl -t sshb-test-ban' on the host and run the case again.
+          The apply did not fail in one of the two accepted ways (the fresh-login
+          proof, or the commit refused after the rollback fired): the ban did not
+          land before the proof (or the jail was never loaded), or the apply
+          succeeded. Check 'journalctl -t sshb-test-ban' on the host and run
+          the case again.
 
     - name: Assert the controller really was banned inside the armed window
       ansible.builtin.assert:
         that:
           - ("banned " ~ sshb_rb_controller_ip ~ " inside the armed window") in sshb_rb_ban_log.stdout
-        fail_msg: "The ban helper never banned the controller: {{ sshb_rb_ban_log.stdout_lines[-10:] }}"
+          - ("banip rc=0 out=") in sshb_rb_ban_log.stdout
+          - sshb_rb_a_ban_rc | int == 0
+        fail_msg: "The ban helper never banned the controller (or banip rc was not 0): {{ sshb_rb_ban_log.stdout_lines[-10:] }}"
+
+    # Independent proof, from the controller's own probes, that the ban held
+    # until the rollback and that access came back after it.
+    - name: Assert the probes saw the ban block the controller until the rollback
+      ansible.builtin.assert:
+        that:
+          - sshb_rb_a_ban_epoch | int > 0
+          - sshb_rb_a_rb_epoch | int > sshb_rb_a_ban_epoch | int + 2
+          - sshb_rb_a_probe.available | default('no') == 'yes'
+          - sshb_rb_a_probe.ok_before_ban | default('0') | int > 0
+          - sshb_rb_a_probe.failed_in_window | default('0') | int > 0
+          - sshb_rb_a_probe.ok_in_window | default('1') | int == 0
+        fail_msg: >-
+          The controller probes do not prove the ban: ban_epoch={{ sshb_rb_a_ban_epoch }},
+          rollback_epoch={{ sshb_rb_a_rb_epoch }}, stats={{ sshb_rb_a_probe | default({}) | to_json }}
+          (needs a successful probe before the ban, at least one failed probe
+          between ban+2 s and the rollback and none that succeeded between
+          ban+2 s and rollback-2 s; evidence:
+          /tmp/a10-r39-caseA-{{ inventory_hostname }}.txt on the controller)
+
+    - name: Assert the probes saw access come back after the rollback
+      ansible.builtin.assert:
+        that:
+          - sshb_rb_a_probe.done_state | default('missing') == 'early'
+          - sshb_rb_a_probe.ok_after_rollback | default('0') | int > 0
+        fail_msg: >-
+          The controller probes did not see access come back after the rollback
+          (loop end state {{ sshb_rb_a_probe.done_state | default('missing') }}; 'early'
+          is the only accepted state, 'deadline' means no stable access within
+          400 s); stats={{ sshb_rb_a_probe | default({}) | to_json }}
 
     - name: Assert the ban left nftables.service not enabled
       ansible.builtin.include_tasks: tasks/nftables_not_enabled.yml
@@ -728,6 +1002,33 @@
           ansible.builtin.assert:
             that:
               - sshb_rb_socket_enabled.stdout | trim == "enabled"
+
+        # A site-made extra enablement link to ssh.socket. The socket switch
+        # runs 'systemctl disable ssh.socket', which may remove it; the
+        # snapshot must save it and the rollback must restore it.
+        - name: Find the ssh.socket unit file
+          ansible.builtin.command: "systemctl show -p FragmentPath --value ssh.socket"  # noqa: command-instead-of-module
+          register: sshb_rb_socket_fragment
+          changed_when: false
+
+        - name: Assert the ssh.socket unit file path is known
+          ansible.builtin.assert:
+            that:
+              - sshb_rb_socket_fragment.stdout | trim is match("^/.*/ssh\\.socket$")
+
+        - name: Create the site target wants directory for the extra enablement link
+          ansible.builtin.file:
+            path: /etc/systemd/system/sshb-test.target.wants
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: Create the extra ssh.socket enablement link
+          ansible.builtin.file:
+            src: "{{ sshb_rb_socket_fragment.stdout | trim }}"
+            dest: /etc/systemd/system/sshb-test.target.wants/ssh.socket
+            state: link
 
         - name: Read the clock for the injection deadline
           ansible.builtin.command: "date +%s"
@@ -929,6 +1230,28 @@
             fail_msg: |-
               ssh.socket activation was not restored:
               {{ sshb_rb_socket_state.stdout }}
+
+        - name: Check the extra ssh.socket enablement link and the enablement record
+          ansible.builtin.stat:
+            path: "{{ item }}"
+          loop:
+            - /etc/systemd/system/sshb-test.target.wants/ssh.socket
+            - "{{ sshb_rb_snap_b }}/socket-enablement.txt"
+          register: sshb_rb_enablement_stat
+          become: true
+
+        - name: Assert the rollback restored the extra enablement link
+          ansible.builtin.assert:
+            that:
+              - sshb_rb_enablement_stat.results[0].stat.exists
+              - sshb_rb_enablement_stat.results[0].stat.islnk
+              - sshb_rb_enablement_stat.results[0].stat.lnk_source is search("/ssh\\.socket$")
+              - sshb_rb_socket_state.stdout is search("socket_enabled=enabled")
+              - sshb_rb_enablement_stat.results[1].stat.exists
+            fail_msg: |-
+              The site-made ssh.socket enablement link was not restored, or the
+              snapshot has no socket-enablement.txt:
+              {{ sshb_rb_enablement_stat | to_json }}
       always:
         - name: Stop the self-heal timer
           ansible.builtin.command: "systemctl stop sshb-test-heal.timer"  # noqa: command-instead-of-module
@@ -945,6 +1268,15 @@
             - /run/sshb-test-fail-until
             - /usr/local/sbin/sshb-test-fail-start
             - /usr/local/sbin/sshb-test-heal
+          become: true
+
+        - name: Remove the case B extra enablement link and its directory
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /etc/systemd/system/sshb-test.target.wants/ssh.socket
+            - /etc/systemd/system/sshb-test.target.wants
           become: true
 
         - name: Remove the drop-in directory if the injection was all it held

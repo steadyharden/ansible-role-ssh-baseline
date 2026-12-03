@@ -17,10 +17,16 @@ record why the current design is what it is.
 
 Harness: the proxmox-rollback case A now defers its assertions: the apply rescue only records the failure, the verify play writes a redacted evidence file (`/tmp/a10-r39-caseA-<platform>.txt`) and the ban helper logs timestamped ban results, then the assertions run.
 
+Harness: the proxmox-rollback case A now proves the ban with independent controller-side SSH probes (ban and rollback epochs from the VM journals) and accepts either the failed fresh-login proof or the commit refused after the rollback fired; the role's own wait can exceed 60 s while the ban is active (known timing, unchanged). Not yet run on Proxmox.
+
+Harness: the proxmox-rollback case B now creates a site-made extra `ssh.socket` enablement link (`sshb-test.target.wants`) before the apply and asserts after the rollback that it is back, that `ssh.socket` is enabled and that the snapshot has `socket-enablement.txt`. Not yet run on Proxmox.
+
 Harness: the proxmox-rollback case C verify now waits for a new boot id (not just any login) after the reboot, probing with a controller-side ssh command that retries reliably, then resets the connection and waits for Ansible's own login, so a slow shutdown cannot hand it the old sshd.
 
 ### Fixed
 
+- Snapshots now save ssh.socket's enablement links, mask and alias; rollback restores them and reloads systemd.
+- README: lockout recovery now tells the operator to roll back to the snapshot named in `ACTIVE` (not the `LATEST` default); the scoped-`Include` advice to move the line above the first `Match` is replaced by a warning; rejected-`--apply` and listener-check wording tightened.
 - README rewritten to make fewer, conservative claims about exit codes, timings, recovery and unfinished-state handling.
 - Preflight no longer prints an admin account's full group list when the sshb_allow_groups check fails.
 - Docs: README wording corrected for `--apply` exit codes (the staging check reports the validator's own exit code; the re-validation inside `--apply` exits 29) and for listener-poll timing (the 120 s budget stops polling, but one final attempt can run after it). Older entries describe behavior as it was then; some have since been superseded.

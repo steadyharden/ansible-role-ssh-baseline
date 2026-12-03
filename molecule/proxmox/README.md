@@ -129,6 +129,15 @@ switch end to end (the helper task files are in `molecule/proxmox-rollback/tasks
    enabled, the controller is not banned and is back in `ignoreip`, and a
    fresh login works. The ban expires after 777 s on its own, so the VM
    cannot stay locked out.
+   The role's own `wait_for_connection` (60 s) can last far longer while the
+   ban is active (hung attempts) and only pass after the timer fired; the role
+   then refuses the late commit (`NOT committed`, exit 20, rolled-back). That
+   is accepted (known harness timing, the timer is the safety net), so the
+   apply may fail in the fresh-login proof or in the refused commit. The ban
+   is proven independently: a controller-side probe loop (a fresh login every
+   5 s, log `/tmp/a10-r39-caseA-probe-<platform>.log`) must show at least one
+   failed probe between ban+2 s and the rollback, no success between ban+2 s
+   and rollback-2 s, and a success after the rollback. Not yet run on Proxmox.
    The apply play does not assert on the failure; its rescue only records the
    failed task, message and timing. The verify play then writes a redacted
    evidence file on the controller, `/tmp/a10-r39-caseA-<platform>.txt` (mode
@@ -148,7 +157,10 @@ switch end to end (the helper task files are in `molecule/proxmox-rollback/tasks
    exit 1 and "switching ssh.socket failed" on stderr (the test asserts all
    three). After ~200 s: `ssh.socket` is active and enabled again,
    `ssh.service` is not enabled, `socket-switched` was in the snapshot,
-   `ROLLBACK_DONE`, one fresh login works. The injection also expires after
+   `ROLLBACK_DONE`, one fresh login works. A site-made extra enablement link
+   (`/etc/systemd/system/sshb-test.target.wants/ssh.socket`) created before the
+   apply is back after the rollback and the snapshot has `socket-enablement.txt`
+   (new assertion, not yet run on Proxmox; removed again at the end). The injection also expires after
    170 s, an independent timer (`sshb-test-heal`, 330 s) removes it, and the
    test removes it again in an `always` block.
 

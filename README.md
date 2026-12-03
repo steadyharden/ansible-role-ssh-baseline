@@ -130,7 +130,13 @@ transaction and the fresh-login proof.
 - **Ubuntu 24.04+ socket activation handled.** When `ssh.socket` is enabled and
   `sshb_socket_activation` is `disable`, the role switches to `ssh.service`
   (including leftover drop-ins and links) inside the transaction, and the
-  rollback covers this switch too. With `sshb_socket_activation: keep`, or when
+  rollback covers this switch too. The snapshot also records the enablement
+  state of `ssh.socket`: symlinks to it under `/etc/systemd/system` (search
+  depth limited to 3, for example in `sockets.target.wants` or a site target's
+  `.wants` directory) and a mask or alias link of the unit itself. A rollback
+  restores those links and runs `systemctl daemon-reload`. This is best
+  effort: links outside `/etc/systemd/system`, deeper than the search depth, or
+  created while the transaction is running are not covered. With `sshb_socket_activation: keep`, or when
   the socket is not enabled, nothing is switched; sshd is restarted only when
   the run publishes SSH changes, and an active socket can take the
   banner-only listener check instead of the "sshd owns the port" check.
@@ -422,9 +428,13 @@ change something, the apply order is:
    socket artifacts, fail2ban state), writes `COMPLETE`, records it as
    `ACTIVE`, arms the rollback timer (default 180 seconds,
    `sshb_rollback_seconds`) for that exact directory and moves `LATEST` (a
-   failure to update `LATEST` is only a warning). A rejected `--apply` leaves
-   the SSH configuration, socket and jail files, snapshots and timer arming
-   unchanged; it can still touch the lock file and recreate `/run/sshd`.
+   failure to update `LATEST` is only a warning). An `--apply` refused at its
+   stage check (a bad or stale stage directory, or a candidate that fails
+   `sshd -t`) leaves the SSH configuration, socket and jail files, snapshots
+   and timer arming unchanged; it can still touch the lock file and recreate
+   `/run/sshd`. A later nonzero exit can leave a new snapshot and an armed
+   timer in place, and can follow a partial publish; in that case the armed timer
+   is what restores the previous state.
 3. Still in that run, the script checks that the timer for this snapshot is
    still waiting at several points (before the socket switch, the publish, the
    fail2ban step and the sshd restart). Its time budget is approximately 120
@@ -437,8 +447,10 @@ change something, the apply order is:
    that were validated; only the `Include` path is rewritten), installs the
    fail2ban jail and (re)starts fail2ban, and, only when SSH files were
    published, restarts sshd and checks that the listener on the SSH port is
-   sshd and answers with an SSH banner. While `ssh.socket` is still active,
-   that check only requires some listener on the port. It then writes
+   sshd and answers with an SSH banner. While `ssh.socket` is active, the
+   listener does not have to be sshd itself, but it must still answer with an
+   SSH banner. A socket-only switch is checked the same way even when no SSH
+   file was published. It then writes
    `APPLIED` and exits, which releases the lock. No handler restarts sshd or
    fail2ban.
 4. Drop the connection and prove a brand-new SSH login works.
@@ -482,8 +494,9 @@ effort. In outline, it:
   live files if it fails; then swaps it in, which puts the role's
   `00-steadyharden.conf` drop-in and the `Include` line back as they were in
   the snapshot;
-- if the run had switched `ssh.socket` to `ssh.service`, reverts that switch,
-  with a fallback that leaves some sshd listener in place if the revert
+- if the run had switched `ssh.socket` to `ssh.service`, reverts that switch
+  (restores the saved drop-ins and enablement links, reloads systemd, then
+  enables and starts the socket), with a fallback that leaves some sshd listener in place if the revert
   fails. The restore is resumable: an interrupted restore is picked up by the
   next run (timer, boot unit or by hand), and the original snapshot stays;
 - restarts the ssh service and waits for a listener on the SSH port that
@@ -498,8 +511,17 @@ not, check the journal and the markers below. The script writes to the journal:
 `journalctl -u sshb-rollback.service`. Markers in the snapshot directory
 record what happened: `COMPLETE`, `COMMITTED`, `ROLLBACK_STARTED`, then
 `ROLLBACK_DONE` or `ROLLBACK_FAILED`. If you are locked out and the timer has
-not restored access, use the console to run `sudo /usr/local/sbin/sshb-rollback`
-(see below).
+not restored access, use the console and roll back to the snapshot named in
+`ACTIVE`, not to the `LATEST` default (see "Manual rollback" below):
+
+```bash
+snap=$(sudo cat /var/backups/steadyharden/ssh/ACTIVE)
+echo "$snap"
+sudo /usr/local/sbin/sshb-rollback "$snap"
+```
+
+If `ACTIVE` is missing or empty, no transaction is in flight; read the journal
+and the markers before restoring anything by hand.
 
 ### Unfinished transactions
 
@@ -524,15 +546,21 @@ then `systemctl reset-failed sshb-rollback.service`.
 
 ### Manual rollback and script modes
 
-The installed script is `/usr/local/sbin/sshb-rollback`. To restore by hand,
-run it with no argument (it uses the snapshot `LATEST` points at, which is
-normally the most recent armed one) or, if in doubt, with a snapshot directory
-directly below `/var/backups/steadyharden/ssh/`:
+The installed script is `/usr/local/sbin/sshb-rollback`. To restore by hand
+after a change that has not been committed, give it the snapshot directory
+named in `ACTIVE` (the transaction still in flight). Read it first:
 
 ```bash
-sudo /usr/local/sbin/sshb-rollback
-sudo /usr/local/sbin/sshb-rollback /var/backups/steadyharden/ssh/<snapshot>
+sudo cat /var/backups/steadyharden/ssh/ACTIVE
+sudo /usr/local/sbin/sshb-rollback "$(sudo cat /var/backups/steadyharden/ssh/ACTIVE)"
 ```
+
+You can also pass any snapshot directory directly below
+`/var/backups/steadyharden/ssh/`. Running it with no argument uses the
+snapshot `LATEST` points at. That is normally the most recent armed snapshot,
+but updating `LATEST` is best effort and can fail, so it can name an older
+snapshot or be missing; do not rely on it when you are recovering from a
+lockout.
 
 A snapshot without a `COMPLETE` marker is refused. The script exits nonzero
 with a message on failure; its source lists the exact codes. The role itself
@@ -596,8 +624,13 @@ If you hit a problem, please open a GitHub issue with the failure output
   `sshd_config`, `sshd_config.d` directory or
   `sshd_config.d/00-steadyharden.conf`, and an `Include` directive inside a
   `Match` block in the main `sshd_config` (a scoped Include). The role does
-  not rewrite or preserve them. Replace the link with a regular file or
-  directory, or move the `Include` above the first `Match`, then run again.
+  not rewrite or preserve them. Replace a link with a regular file or
+  directory, then run again. For a scoped `Include`, do NOT simply move the
+  line above the first `Match`: that makes every directive in the included
+  files global (for example a `ForceCommand` meant for one group would then
+  apply to the Ansible admin account too), and you would be making that edit
+  before the role can snapshot or protect it. Restructure the included files
+  yourself, and check them with `sshd -T`, before you run the role again.
 - The scoped-Include check reads only the main `sshd_config`, not included
   files.
 - The admin-access check evaluates the candidate configuration for the

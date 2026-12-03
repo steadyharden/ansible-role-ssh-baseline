@@ -388,6 +388,28 @@ begin_core() {
         cp -a --parents -- "${p}" "${snap}/socket/" || die 1 "cannot back up ${p}."
       fi
     done
+    # Enablement state: socket_switch runs 'systemctl disable', which can remove
+    # any symlink to the unit (sockets.target.wants, a site target's .wants).
+    # Save every such link (never followed) plus a mask/alias link of the unit
+    # itself. Best effort: search depth 3 below /etc/systemd/system only.
+    local link target enabled_state="unknown" saved=""
+    while IFS= read -r -d '' link; do
+      target="$(readlink -- "${link}")" || continue
+      [[ "${target##*/}" == "${service}.socket" ]] || continue
+      cp -a --parents -- "${link}" "${snap}/socket/" || die 1 "cannot back up ${link}."
+      saved+="${link}"$'\n'
+    done < <(find /etc/systemd/system -maxdepth 3 -type l -print0 2>/dev/null)
+    p="/etc/systemd/system/${service}.socket"
+    if [[ -L "${p}" ]]; then
+      cp -a --parents -- "${p}" "${snap}/socket/" || die 1 "cannot back up ${p}."
+      saved+="${p}"$'\n'
+    fi
+    enabled_state="$(systemctl is-enabled "${service}.socket" 2>/dev/null | head -n 1)" || true
+    [[ -n "${enabled_state}" ]] || enabled_state="unknown"
+    { printf 'is-enabled: %s\n' "${enabled_state}"
+      printf 'links:\n%s' "${saved}"
+    } > "${snap}/socket-enablement.txt" || die 1 "cannot write the socket enablement record."
+    chmod 0600 -- "${snap}/socket-enablement.txt" || die 1 "cannot protect the socket enablement record."
     printf '%s\n' "${service}.socket was switched to ${service}.service by this run; sshb-rollback reverts the switch." \
       > "${snap}/${marker_name}" || die 1 "cannot write the socket marker."
   fi
@@ -947,6 +969,9 @@ revert_socket() {
   if [[ -d "${snap}/socket/etc/systemd/system" ]]; then
     cp -a "${snap}/socket/etc/systemd/system/." /etc/systemd/system/ \
       || log "ERROR: could not restore the ${service}.socket drop-ins and links from ${snap}/socket; continuing with the unit switch."
+    local nlinks
+    nlinks="$(find "${snap}/socket/etc/systemd/system" -type l 2>/dev/null | wc -l)" || nlinks=0
+    log "restored ${nlinks//[[:space:]]/} symlink(s) from the backup (includes enablement links; the daemon-reload below makes systemd re-read them)"
   else
     log "no ${service}.socket drop-ins or links in the backup; nothing to restore there"
   fi
