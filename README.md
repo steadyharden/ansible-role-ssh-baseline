@@ -3,7 +3,8 @@
 `steadyharden.ssh_baseline` is an Ansible role that applies a safe,
 SSH baseline with a rollback safety net to Ubuntu, Debian, Enterprise Linux 9 and 10,
 and Amazon Linux 2023 servers: sshd hardening, fail2ban, and
-security-only automatic updates.
+automatic updates limited to security origins in the role's own configuration
+(other APT or dnf-automatic fragments on the host can still add origins).
 
 <!-- Badges are added once the repository is public and CI has run; until
 then they would show false or broken status.
@@ -503,8 +504,8 @@ effort. In outline, it:
   the snapshot;
 - if the run had switched `ssh.socket` to `ssh.service`, reverts that switch
   (restores the saved drop-ins and enablement links, reloads systemd, then
-  enables and starts the socket), with a fallback that leaves some sshd listener in place if the revert
-  fails. The restore is resumable: an interrupted restore is picked up by the
+  enables and starts the socket), with a fallback that, if the revert fails, attempts to start and verify an
+  sshd listener (best effort). The restore is resumable: an interrupted restore is picked up by the
   next run (timer, boot unit or by hand), and the original snapshot stays;
 - restarts the ssh service and waits for a listener on the SSH port that
   answers with an SSH banner (a banner check, not a full SSH handshake).
@@ -552,10 +553,10 @@ the timer is waiting or the rollback service is busy:
 |---|---|---|
 | `none` | No transaction in flight. | The run continues. |
 | `pending` | The rollback timer is armed. | Wait for it to fire and finish, then run the role again. |
-| `running` | The transaction lock is busy or the rollback service is busy. | Wait for it to finish. |
+| `running` | The transaction lock is busy or the rollback service is busy. | Wait for it to finish. If the rollback service is shown as failed, inspect `journalctl -u sshb-rollback.service` and run `systemctl reset-failed sshb-rollback.service` instead of waiting. |
 | `rolled-back` | A rollback completed: the SSH files and sshd are restored. fail2ban recovery is best effort; a failure there is logged and does not change this status. | The run continues. A rerun may find the host already converged and skip a new transaction. |
 | `rollback-failed` | A rollback started and did not finish; the host may be half restored. | Read the journal and repair by hand, or run the script again with the snapshot named in `ACTIVE`. |
-| `unresolved` | A transaction is recorded but no timer is armed (for example a reboot lost the transient timer and the boot unit did not run or failed). | Restore with `sshb-rollback <snapshot>`, then run the role again. |
+| `unresolved` | A transaction is recorded but no timer is armed (for example a reboot lost the transient timer and the boot unit did not run or failed). | Restore with `sshb-rollback <snapshot>`, then run the role again. This can also mean a timer or service exists but `ACTIVE` is missing or unusable, so there may be no snapshot to restore: list the snapshot directories under the backup root and choose one explicitly, or read the journal. |
 
 A `sshb-rollback.service` that is in the failed state also blocks the run
 (unless the record says the rollback completed): read the journal, repair,
@@ -678,12 +679,10 @@ If you hit a problem, please open a GitHub issue with the failure output
   admin login paths separately.
 - Recovery output in the recovery unit's journal (including
   `systemctl status` output) can include site details.
-- When a staged configuration is rejected, `sshd -t` has already rejected the
-  candidate and the role has discarded it; sshd's diagnostics are withheld.
-  A plain `sshd -t` on the host now validates the live configuration only and
-  will not show the candidate's error. To debug the candidate, reproduce the
-  settings in a scratch copy of the configuration or use the check-mode
-  diff/preview.
+- When a staged configuration is rejected, `sshd -t` has rejected the
+  candidate and the role has discarded it; sshd's diagnostics are withheld and
+  the live configuration is unchanged. A plain `sshd -t` on the host validates
+  the live configuration only.
 - The rollback timer variable has a 30-second minimum, and commands run under
   `timeout -k` escalate to SIGKILL about five seconds after the timeout.
 - Output is reduced, not guaranteed clean: the role suppresses sshd

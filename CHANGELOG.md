@@ -26,6 +26,8 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 ### Fixed
 
 - Message, hint and doc corrections: the fail2ban refusals no longer tell the operator to delete a possibly site-managed unit path or to install packages without the start inhibit; the staging failure and README no longer imply plain `sshd -t` shows the discarded candidate's error; the rollback lock-timeout message points to the snapshot named in `ACTIVE`; the unfinished-transaction hints cover a failed rollback service, a `rolled-back` state with a busy unit, and a missing `ACTIVE`; README qualifies `sshb_auto_updates_security_only` (only the role's own origin configuration), the `timeout` wrapping (services, not file utilities), the snapshot location rule and the exact-`enabled` socket condition.
+- Snapshot and other command failure output no longer prints site-defined paths into the apply output (only a generic step label and the exit code).
+- Message and doc corrections: README and changelog qualify "security-only" updates; the staging-failure message no longer suggests the check-mode diff shows the rejected candidate and the validator hint says the candidate was not installed; README state table, socket-fallback wording and the pending-timer hint corrected.
 - The rollback script no longer lets systemctl output (which can name site-defined enablement links) reach the apply command's output.
 - Snapshots now save ssh.socket's enablement links, mask and alias; rollback restores them and reloads systemd.
 - README: lockout recovery now tells the operator to roll back to the snapshot named in `ACTIVE` (not the `LATEST` default); the scoped-`Include` advice to move the line above the first `Match` is replaced by a warning; rejected-`--apply` and listener-check wording tightened.
@@ -330,7 +332,9 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
   links.
 - fail2ban with an sshd jail (EPEL on the RedHat family).
 - Automatic security updates: unattended-upgrades on Debian/Ubuntu,
-  dnf-automatic on the RedHat family, security-only by default, with an
+  dnf-automatic on the RedHat family, security-only by default (the role limits
+  only its own origin configuration; other APT or dnf-automatic fragments can
+  still add origins), with an
   opt-in auto-reboot (`sshb_auto_reboot`).
 - Lockout protection on every run: preflight refuses hosts whose admin
   users do not exist or lack an authorized key; every change is backed up

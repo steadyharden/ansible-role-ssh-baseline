@@ -134,6 +134,34 @@ tsys() {
   return "${rc}"
 }
 
+# Run a command with ALL of its output captured and dropped: tools such as cp,
+# mv, install, chmod or restorecon name the files they fail on, and those can
+# be site-defined (drop-ins, enablement links). The exit code is kept; the
+# failure line carries only the generic step label ($1) and the code.
+tq() {
+  local label="$1" out rc=0
+  shift
+  out="$("$@" 2>&1)" || rc=$?
+  out=""
+  if [[ "${rc}" -ne 0 ]]; then
+    echo "sshb-rollback: ${label} failed (exit ${rc})" >&2
+  fi
+  return "${rc}"
+}
+
+# Like tq, for a command whose stdout is parsed: stdout goes to the variable
+# named by $1 (no trailing newline, like $(...)); stderr is dropped.
+tcap() {
+  local __var="$1" label="$2" __out rc=0
+  shift 2
+  __out="$("$@" 2>/dev/null)" || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    echo "sshb-rollback: ${label} failed (exit ${rc})" >&2
+    return "${rc}"
+  fi
+  printf -v "${__var}" '%s' "${__out}"
+}
+
 # --apply stops starting new steps after this many seconds (checked in
 # require_pending); the rollback timer is armed for >= 30 s and normally 180 s.
 apply_limit=120
@@ -209,11 +237,12 @@ active_snapshot() {
 # flush the directory. Fails (and leaves no temp file) if any step fails.
 write_file() {
   local tmp="$1.tmp.$$"
-  if printf '%s\n' "$2" > "${tmp}" && sync -- "${tmp}" \
-     && mv -f -- "${tmp}" "$1" && sync -- "$(dirname -- "$1")"; then
+  if { printf '%s\n' "$2" > "${tmp}"; } 2>/dev/null && tq "sync of a state file" sync -- "${tmp}" \
+     && tq "rename of a state file" mv -f -- "${tmp}" "$1" \
+     && tq "sync of the state directory" sync -- "$(dirname -- "$1")"; then
     return 0
   fi
-  rm -f -- "${tmp}"
+  rm -f -- "${tmp}" 2>/dev/null
   return 1
 }
 
@@ -324,15 +353,16 @@ unban_new_bans() {
 
 record_fail2ban() {
   local d="$1/fail2ban"
-  mkdir -m 0700 -- "${d}" || return 1
-  if [[ -f "${jail}" ]]; then cp -a -- "${jail}" "${d}/steadyharden.local" || return 1; fi
-  if systemctl is-active fail2ban.service >/dev/null 2>&1; then : > "${d}/was-active"; fi
-  if systemctl is-enabled fail2ban.service >/dev/null 2>&1; then : > "${d}/was-enabled"; fi
+  tq "creating the fail2ban record" mkdir -m 0700 -- "${d}" || return 1
+  if [[ -f "${jail}" ]]; then tq "copying the fail2ban jail" cp -a -- "${jail}" "${d}/steadyharden.local" || return 1; fi
+  if systemctl is-active fail2ban.service >/dev/null 2>&1; then : > "${d}/was-active" 2>/dev/null; fi
+  if systemctl is-enabled fail2ban.service >/dev/null 2>&1; then : > "${d}/was-enabled" 2>/dev/null; fi
   # The controller's address(es): rollback always unbans these (0600, root).
   local cips
   cips="$(controller_ips)"
   if [[ -n "${cips}" ]]; then
-    printf '%s\n' "${cips}" > "${d}/controller-ips" && chmod 0600 -- "${d}/controller-ips" || return 1
+    { printf '%s\n' "${cips}" > "${d}/controller-ips"; } 2>/dev/null \
+      && tq "protecting the controller address record" chmod 0600 -- "${d}/controller-ips" || return 1
   fi
   # Bans already in place before the run, as 'jail ip' lines (0600, root). Rollback
   # unbans only what is banned beyond this list. Best effort: no fail2ban, no file.
@@ -341,11 +371,12 @@ record_fail2ban() {
   # controller). A jail whose query failed has an '@incomplete <jail>' line: rollback
   # leaves that jail's bans alone apart from the controller.
   if fail2ban_bans > "${d}/bans-before.tmp" 2>/dev/null || [[ ! -f "${d}/was-active" ]]; then
-    chmod 0600 -- "${d}/bans-before.tmp" && mv -f -- "${d}/bans-before.tmp" "${d}/bans-before" || return 1
+    tq "protecting the ban record" chmod 0600 -- "${d}/bans-before.tmp" \
+      && tq "saving the ban record" mv -f -- "${d}/bans-before.tmp" "${d}/bans-before" || return 1
   else
-    rm -f -- "${d}/bans-before.tmp"
+    rm -f -- "${d}/bans-before.tmp" 2>/dev/null
   fi
-  : > "${d}/recorded"
+  : > "${d}/recorded" 2>/dev/null
 }
 
 # ---- snapshot + arm (caller holds the lock) ------------------------------
@@ -381,21 +412,21 @@ begin_core() {
   # ACTIVE, the timer description and the SNAPSHOT= output are canonical.
   local root_real
   root_real="$(realpath -e -- "${backup_root}" 2>/dev/null)" || die 1 "cannot resolve ${backup_root}."
-  snap="$(mktemp -d "${root_real}/$(date +%Y%m%dT%H%M%S)-XXXXXX")" || die 1 "cannot allocate a snapshot directory."
+  tcap snap "creating the snapshot directory" mktemp -d "${root_real}/$(date +%Y%m%dT%H%M%S)-XXXXXX" || die 1 "cannot allocate a snapshot directory."
   armed=0
-  trap '[[ "${armed}" -eq 1 ]] || rm -rf -- "${snap}"' EXIT
+  trap '[[ "${armed}" -eq 1 ]] || tq "removing the unfinished snapshot" rm -rf -- "${snap}"' EXIT
 
-  cp -a -- "${sshd_config}" "${snap}/sshd_config" || die 1 "cannot back up ${sshd_config}."
+  tq "copying the sshd configuration into the snapshot" cp -a -- "${sshd_config}" "${snap}/sshd_config" || die 1 "cannot back up ${sshd_config}."
   # cp -a of the directory itself (the destination does not exist yet) keeps the
   # directory's own mode and owner; the restore copies it with cp -a again.
-  cp -a -- "${sshd_config_d}" "${snap}/sshd_config.d" || die 1 "cannot back up ${sshd_config_d}."
+  tq "copying the sshd drop-in directory into the snapshot" cp -a -- "${sshd_config_d}" "${snap}/sshd_config.d" || die 1 "cannot back up ${sshd_config_d}."
   if [[ "${want_socket}" -eq 1 ]]; then
-    mkdir -m 0700 -- "${snap}/socket" || die 1 "cannot create the socket backup."
+    tq "creating the socket backup directory" mkdir -m 0700 -- "${snap}/socket" || die 1 "cannot create the socket backup."
     local p
     for p in "/etc/systemd/system/${service}.socket.d" \
              "/etc/systemd/system/${service}.service.requires/${service}.socket"; do
       if [[ -e "${p}" || -L "${p}" ]]; then
-        cp -a --parents -- "${p}" "${snap}/socket/" || die 1 "cannot back up ${p}."
+        tq "copying a socket unit path into the snapshot" cp -a --parents -- "${p}" "${snap}/socket/" || die 1 "cannot back up ${p}."
       fi
     done
     # Enablement state: socket_switch runs 'systemctl disable', which can remove
@@ -404,30 +435,30 @@ begin_core() {
     # itself. Best effort: search depth 3 below /etc/systemd/system only.
     local link target enabled_state="unknown" saved=""
     while IFS= read -r -d '' link; do
-      target="$(readlink -- "${link}")" || continue
+      target="$(readlink -- "${link}" 2>/dev/null)" || continue
       [[ "${target##*/}" == "${service}.socket" ]] || continue
-      cp -a --parents -- "${link}" "${snap}/socket/" || die 1 "cannot back up ${link}."
+      tq "copying a socket enablement link into the snapshot" cp -a --parents -- "${link}" "${snap}/socket/" || die 1 "cannot back up a socket enablement link."
       saved+="${link}"$'\n'
     done < <(find /etc/systemd/system -maxdepth 3 -type l -print0 2>/dev/null)
     p="/etc/systemd/system/${service}.socket"
     if [[ -L "${p}" ]]; then
-      cp -a --parents -- "${p}" "${snap}/socket/" || die 1 "cannot back up ${p}."
+      tq "copying the socket unit link into the snapshot" cp -a --parents -- "${p}" "${snap}/socket/" || die 1 "cannot back up ${p}."
       saved+="${p}"$'\n'
     fi
     enabled_state="$(systemctl is-enabled "${service}.socket" 2>/dev/null | head -n 1)" || true
     [[ -n "${enabled_state}" ]] || enabled_state="unknown"
     { printf 'is-enabled: %s\n' "${enabled_state}"
       printf 'links:\n%s' "${saved}"
-    } > "${snap}/socket-enablement.txt" || die 1 "cannot write the socket enablement record."
-    chmod 0600 -- "${snap}/socket-enablement.txt" || die 1 "cannot protect the socket enablement record."
+    } > "${snap}/socket-enablement.txt" 2>/dev/null || die 1 "cannot write the socket enablement record."
+    tq "protecting the socket enablement record" chmod 0600 -- "${snap}/socket-enablement.txt" || die 1 "cannot protect the socket enablement record."
     printf '%s\n' "${service}.socket was switched to ${service}.service by this run; sshb-rollback reverts the switch." \
-      > "${snap}/${marker_name}" || die 1 "cannot write the socket marker."
+      > "${snap}/${marker_name}" 2>/dev/null || die 1 "cannot write the socket marker."
   fi
   if [[ "${want_f2b}" -eq 1 ]]; then
     record_fail2ban "${snap}" || die 1 "cannot record the fail2ban state."
   fi
   # Every record is on disk: only now is the snapshot complete and trusted.
-  date -u +%Y-%m-%dT%H:%M:%SZ > "${snap}/COMPLETE" || die 1 "cannot write COMPLETE."
+  date -u +%Y-%m-%dT%H:%M:%SZ > "${snap}/COMPLETE" 2>/dev/null || die 1 "cannot write COMPLETE."
   write_file "${active_file}" "${snap}" || die 1 "cannot record ACTIVE."
   armed=1
   if ! systemd-run --unit=sshb-rollback --description="SteadyHarden ssh baseline rollback ${snap}" \
@@ -498,7 +529,7 @@ mode_commit() {
     || die 1 "cannot write COMMITTED; the timer stays armed and in charge."
   systemctl stop "${timer_unit}" >/dev/null 2>&1 \
     || log "WARN: could not stop ${timer_unit}; ${snap} is committed, so a late rollback does nothing."
-  if [[ "$(active_snapshot)" == "${snap}" ]]; then rm -f -- "${active_file}"; fi
+  if [[ "$(active_snapshot)" == "${snap}" ]]; then rm -f -- "${active_file}" 2>/dev/null; fi
   systemctl reset-failed "${timer_unit}" "${rb_unit}" >/dev/null 2>&1 || true
   if [[ "$(systemctl show -p ActiveState --value "${timer_unit}" 2>/dev/null)" == "active" ]]; then
     die 23 "committed ${snap}, but ${timer_unit} is still active; run 'systemctl stop ${timer_unit}'. A late rollback is a no-op."
@@ -522,9 +553,9 @@ fi
 relabel() {
   if [[ "${selinux_mode}" == "Enforcing" ]]; then
     command -v restorecon >/dev/null 2>&1 || { log "ERROR: SELinux is Enforcing but restorecon is missing."; return 1; }
-    restorecon -RF "$@" || { log "ERROR: restorecon failed on $* (SELinux Enforcing)."; return 1; }
+    tq "SELinux relabel" restorecon -RF "$@" || { log "ERROR: restorecon failed on $* (SELinux Enforcing)."; return 1; }
   elif [[ "${selinux_mode}" == "Permissive" ]] && command -v restorecon >/dev/null 2>&1; then
-    restorecon -RF "$@" || log "WARN: restorecon failed on $* (SELinux Permissive); continuing."
+    tq "SELinux relabel" restorecon -RF "$@" || log "WARN: restorecon failed on $* (SELinux Permissive); continuing."
   fi
   return 0
 }
@@ -542,7 +573,7 @@ relabel() {
 # 'sshd -t' of every mode (apply, timer, boot, resume).
 make_privsep_dir() {
   local d="$1"
-  [[ -d "${d}" ]] || install -d -m 0755 -o root -g root "${d}" || return 1
+  [[ -d "${d}" ]] || tq "creating the privilege-separation directory" install -d -m 0755 -o root -g root "${d}" || return 1
   if command -v restorecon >/dev/null 2>&1; then
     restorecon -F "${d}" >/dev/null 2>&1 || true
   fi
@@ -582,7 +613,7 @@ sshd_check() {
     esac
   fi
   # The diagnostics can quote config lines: only a generic message is logged.
-  log "ERROR: 'sshd -t' failed (diagnostics not logged; run 'sshd -t' by hand to read them)."
+  log "ERROR: 'sshd -t' failed (diagnostics not logged). The staged candidate failed validation and was not installed; sshd -t on the host validates the live configuration only."
   return 1
 }
 
@@ -686,7 +717,7 @@ check_stage() {
   [[ -f "${given}/sshd_config" && -f "${given}/sshd_config.orig" \
      && -f "${given}/sshd_config.d/00-steadyharden.conf" ]] \
     || die 29 "the stage directory ${given} is incomplete."
-  [[ "$(head -n 1 -- "${given}/sshd_config")" == "Include ${given}/sshd_config.d/*.conf" ]] \
+  [[ "$(head -n 1 -- "${given}/sshd_config" 2>/dev/null)" == "Include ${given}/sshd_config.d/*.conf" ]] \
     || die 29 "the staged sshd_config does not start with the expected Include line."
   cmp -s -- "${given}/sshd_config.orig" "${sshd_config}" \
     || die 30 "${sshd_config} changed after it was staged; nothing was changed. Run the role again."
@@ -708,8 +739,8 @@ socket_switch() {
   tsys disable "${service}.socket" || return 1
   # ASSUMPTION: leftover socket drop-ins and the .service.requires link live
   # under /etc/systemd/system (dev-sec/ansible-collection-hardening #854/#941).
-  rm -rf -- "/etc/systemd/system/${service}.socket.d"
-  rm -f -- "/etc/systemd/system/${service}.service.requires/${service}.socket"
+  tq "removing the leftover socket drop-ins" rm -rf -- "/etc/systemd/system/${service}.socket.d"
+  tq "removing the leftover socket requires link" rm -f -- "/etc/systemd/system/${service}.service.requires/${service}.socket"
   tsys daemon-reload || return 1
   require_pending "${snap}"
   tsys enable "${service}.service" || return 1
@@ -740,22 +771,23 @@ publish_candidate() {
   published_changed=0
   if ! cmp -s -- "${stage}/sshd_config.d/00-steadyharden.conf" "${sshd_config_d}/00-steadyharden.conf"; then
     tmp="${sshd_config_d}/.00-steadyharden.conf.sshb.$$"
-    install -m 0644 -o root -g root -- "${stage}/sshd_config.d/00-steadyharden.conf" "${tmp}" || return 1
-    mv -f -- "${tmp}" "${sshd_config_d}/00-steadyharden.conf" || { rm -f -- "${tmp}"; return 1; }
+    tq "installing the staged drop-in" install -m 0644 -o root -g root -- "${stage}/sshd_config.d/00-steadyharden.conf" "${tmp}" || return 1
+    tq "publishing the staged drop-in" mv -f -- "${tmp}" "${sshd_config_d}/00-steadyharden.conf" || { rm -f -- "${tmp}" 2>/dev/null; return 1; }
     relabel "${sshd_config_d}/00-steadyharden.conf" || return 1
     published_changed=1
   fi
-  cand="$(mktemp "${sshd_config}.sshb.XXXXXX")" || return 1
-  { printf 'Include %s/*.conf\n' "${sshd_config_d}"; tail -n +2 -- "${stage}/sshd_config"; } > "${cand}" \
-    || { rm -f -- "${cand}"; return 1; }
+  tcap cand "creating the candidate file" mktemp "${sshd_config}.sshb.XXXXXX" || return 1
+  { printf 'Include %s/*.conf\n' "${sshd_config_d}"; tail -n +2 -- "${stage}/sshd_config"; } > "${cand}" 2>/dev/null \
+    || { rm -f -- "${cand}" 2>/dev/null; return 1; }
   if cmp -s -- "${cand}" "${sshd_config}"; then
-    rm -f -- "${cand}"
+    rm -f -- "${cand}" 2>/dev/null
   else
-    if ! chmod --reference="${sshd_config}" -- "${cand}" || ! chown --reference="${sshd_config}" -- "${cand}"; then
-      rm -f -- "${cand}"
+    if ! tq "copying the mode of the sshd configuration" chmod --reference="${sshd_config}" -- "${cand}" \
+       || ! tq "copying the owner of the sshd configuration" chown --reference="${sshd_config}" -- "${cand}"; then
+      rm -f -- "${cand}" 2>/dev/null
       return 1
     fi
-    mv -f -- "${cand}" "${sshd_config}" || { rm -f -- "${cand}"; return 1; }
+    tq "publishing the sshd configuration" mv -f -- "${cand}" "${sshd_config}" || { rm -f -- "${cand}" 2>/dev/null; return 1; }
     relabel "${sshd_config}" || return 1
     published_changed=1
   fi
@@ -767,8 +799,8 @@ publish_candidate() {
 apply_fail2ban() {
   local jail_changed=0 tmp="${jail}.sshb.$$"
   if ! cmp -s -- "${stage}/fail2ban/steadyharden.local" "${jail}"; then
-    install -m 0644 -o root -g root -- "${stage}/fail2ban/steadyharden.local" "${tmp}" || return 1
-    mv -f -- "${tmp}" "${jail}" || { rm -f -- "${tmp}"; return 1; }
+    tq "installing the staged fail2ban jail" install -m 0644 -o root -g root -- "${stage}/fail2ban/steadyharden.local" "${tmp}" || return 1
+    tq "publishing the fail2ban jail" mv -f -- "${tmp}" "${jail}" || { rm -f -- "${tmp}" 2>/dev/null; return 1; }
     relabel "${jail}" || return 1
     jail_changed=1
   fi
