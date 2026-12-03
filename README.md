@@ -255,7 +255,7 @@ table below before the first run.
 | `sshb_fail2ban_ignoreip` | `["127.0.0.1/8", "::1"]` | IP addresses and CIDR ranges that are never banned. The default exempts loopback only; see [fail2ban and your controller](#fail2ban-and-your-controller). |
 | `sshb_auto_updates_enabled` | `true` | Configure automatic updates. The update packages are installed regardless; `false` only skips the role's configuration and leaves earlier update configuration and timers in place. Exception: on Rocky, AlmaLinux and Amazon Linux it also stops and disables the role-managed auto-reboot timer and archives its timer and service units (`<unit>.<epoch>.<random>.removed~`) (see [Known limitations](#known-limitations)). |
 | `sshb_auto_updates_security_only` | `true` | Limit automatic updates to security patches only. |
-| `sshb_auto_reboot` | `false` | Reboot automatically when updates require it. On the RedHat family this installs the `needs-restarting` provider (`yum-utils`, or `dnf-utils` on Amazon Linux 2023) from the distro's stock repos; installed only when this is on. The timer reboots only when `needs-restarting -r` exits 1 (reboot required); any other failure is logged and does not reboot. Setting it back to `false` stops and removes the role-managed timer and service. |
+| `sshb_auto_reboot` | `false` | Reboot automatically when updates require it. On the RedHat family this installs the `needs-restarting` provider (`yum-utils`, or `dnf-utils` on Amazon Linux 2023) from the distro's stock repos; installed only when this is on. The timer reboots only when `needs-restarting -r` exits 1 (reboot required); any other failure is logged and does not reboot. Setting it back to `false` stops and disables the role-managed timer, then moves both unit files to a `.removed~` backup name. |
 | `sshb_auto_reboot_time` | `03:{{ ... }}` (minute spread per host) | Daily auto-reboot time; the minute is spread deterministically per host. |
 | `sshb_backup_root` | `/var/backups/steadyharden/ssh` | Directory holding the per-transaction snapshots, the `LATEST` and `ACTIVE` pointer files and the rollback lock. |
 | `sshb_allow_non_ssh_proof` | `false` | Test-only. Lets the role change sshd over a non-SSH connection (container scenarios). Leave `false` on real hosts. |
@@ -432,7 +432,11 @@ change something, the apply order is:
    directory), install the fail2ban jail and (re)start fail2ban, and, only
    when SSH files were published, restart sshd and check the listener on the
    SSH port is sshd and answers with an SSH banner (a fail2ban-only
-   transaction skips the SSH restart and listener check). It then writes `APPLIED`
+   transaction skips the SSH restart and listener check). While `ssh.socket`
+   is still active, that check takes the banner-only path: any listener on
+   the port counts. A socket-only switch starts `ssh.service` and runs the
+   sshd listener check at that point, even when no SSH files are published.
+   It then writes `APPLIED`
    and exits, which releases the lock. No handler restarts sshd or fail2ban.
 4. Drop the connection and prove a brand-new SSH login works.
 5. `sshb-rollback --commit`, one locked step: it refuses unless the snapshot

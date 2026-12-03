@@ -82,8 +82,8 @@ here; same env vars and VMID guard), but the sequence drops `idempotence`
 because the converge is meant to fail internally. It proves the dead man's
 switch end to end (the helper task files are in `molecule/proxmox-rollback/tasks/`):
 
-1. **Converge** (default forks, 5, so nine hosts run in two batches; raising
-   forks is not supported for `proxmox-rollback`, because the case A
+1. **Converge** (Ansible's default forks, 5, so up to five hosts run a task at a
+   time; raising forks is not supported for `proxmox-rollback`, because the case A
    controller-ban step races its own session under full parallelism): a good baseline, then two
    applies:
    - *Negative case:* an `AllowUsers` that excludes the admin user. The

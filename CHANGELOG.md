@@ -22,7 +22,8 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 - Preflight: the SSH port-mismatch failure no longer lists the ports sshd uses; it points to `sshd -T | grep -i ^port` on the host.
 - APT refresh: the retry loop now runs inside one shell command, so a failed refresh ends with the exit-code message instead of a censored task failure.
 - Docs: a fail2ban-only rollback apply skips the SSH restart and listener check.
-- Harness docs: the proxmox and proxmox-rollback scenarios run with Ansible's default forks (5), so nine platforms run in two batches. Raising forks is not supported for proxmox-rollback: the case A controller-ban step races its own session under full parallelism.
+- Docs: corrected the post-restart listener check (banner-only while `ssh.socket` is active; a socket-only switch checks the listener even with no SSH files published), the auto-reboot disable wording (timer stopped and disabled, unit files moved to a backup name) and the forks wording.
+- Harness docs: the proxmox and proxmox-rollback scenarios run with Ansible's default forks (5), so up to five hosts run a task at a time. Raising forks is not supported for proxmox-rollback: the case A controller-ban step races its own session under full parallelism.
 
 - The APT index refresh no longer uses the apt module's `update_cache`, whose fetch errors could reach Ansible warnings with repository URLs. A new `tasks/apt_refresh.yml` skips the refresh while the cache is under an hour old, then runs `apt-get update -q` with `no_log`, five attempts, and fails with a generic `apt-get update failed (rc N)` message. DNF paths never refresh metadata through the module and are unchanged.
 - README: corrected the `running` status wording, the committed-snapshot skip (timer and boot only), the apply budget capping the polling deadlines, owner/mode drift also covering the fail2ban jail file, and the fail2ban cleanup SIGTERM/SIGKILL timing.
