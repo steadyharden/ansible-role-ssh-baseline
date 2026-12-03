@@ -110,12 +110,36 @@
     label: "admin account {{ sshb_idx + 1 }}"
 
 - name: Look up the groups of each admin user
+  # The group list is host information the operator did not supply: no_log keeps
+  # it out of the task result. Only the verdict below is ever shown.
   ansible.builtin.command: "id -Gn {{ item }}"
   register: sshb_admin_groups
   changed_when: false
   check_mode: false
   failed_when: false
+  no_log: true
   loop: "{{ sshb_admin_users }}"
+  loop_control:
+    index_var: sshb_idx
+    label: "admin account {{ sshb_idx + 1 }}"
+  when: sshb_allow_groups | length > 0
+
+- name: Start the per-admin group verdict list empty
+  # Reset on every run: set_fact persists for the play, and a second include of
+  # this role must not see the first include's verdicts.
+  ansible.builtin.set_fact:
+    sshb_admin_group_summary: []
+
+- name: Reduce the group lookups to a verdict per admin user
+  # Keeps only the user name and a boolean, so the later assertion loop item and
+  # any failure output never hold the full group list.
+  ansible.builtin.set_fact:
+    sshb_admin_group_summary: >-
+      {{ sshb_admin_group_summary +
+         [{'user': item.item,
+           'in_allowed_group': ((item.stdout | default('')).split() | intersect(sshb_allow_groups) | length > 0)}] }}
+  no_log: true
+  loop: "{{ sshb_admin_groups.results }}"
   loop_control:
     index_var: sshb_idx
     label: "admin account {{ sshb_idx + 1 }}"
@@ -124,12 +148,13 @@
 - name: Assert every admin user is in an allowed group
   ansible.builtin.assert:
     that:
-      - item.stdout.split() | intersect(sshb_allow_groups) | length > 0
+      - item.in_allowed_group
     fail_msg: >-
-      {{ item.item }} is not in any group from sshb_allow_groups.
-      Add the user to one of those groups first.
+      Admin user {{ item.user }} is not in any group from sshb_allow_groups
+      ({{ sshb_allow_groups | join(', ') }}). Add the user to one of those
+      groups first, or change sshb_allow_groups.
     success_msg: "Admin account {{ sshb_idx + 1 }} is in an allowed group."
-  loop: "{{ sshb_admin_groups.results }}"
+  loop: "{{ sshb_admin_group_summary | default([]) }}"
   loop_control:
     index_var: sshb_idx
     label: "admin account {{ sshb_idx + 1 }}"

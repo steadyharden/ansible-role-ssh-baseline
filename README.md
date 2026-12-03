@@ -61,7 +61,7 @@ transaction and the fresh-login proof.
   earlier or sit outside it. Each run that
   needs a change creates a NEW directory under
   `/var/backups/steadyharden/ssh/` (timestamp plus a random suffix; an
-  existing snapshot is never reused or merged). It holds `sshd_config`,
+  existing snapshot is not reused). It holds `sshd_config`,
   `sshd_config.d`, the `ssh.socket` artifacts when the run switches them and,
   when `sshb_fail2ban_enabled` is true (every SSH transaction then, whether or
   not fail2ban itself changes), the fail2ban jail file, whether the service
@@ -69,10 +69,10 @@ transaction and the fresh-login proof.
   back, recovery removes only the bans added since the snapshot (plus the
   controller's own address) and restores the recorded service state. A
   `COMPLETE` marker is written last; the rollback refuses a snapshot
-  without it. `LATEST` points at the newest complete, armed snapshot and
-  `ACTIVE` at the transaction still in flight; both hold the canonical
-  (`realpath`) snapshot path, so a symlinked `sshb_backup_root` works. A run
-  that changes nothing writes no snapshot.
+  without it. `LATEST` normally points at the most recent armed snapshot and
+  `ACTIVE` at the transaction still in flight; if in doubt, pass the snapshot
+  directory to `sshb-rollback` explicitly. A run that changes nothing writes
+  no snapshot.
 - **Non-SSH files get an Ansible backup.** The role manages the
   auto-update and auto-reboot files, and writes each with `backup: true`:
   `/etc/apt/apt.conf.d/20auto-upgrades` and
@@ -86,7 +86,7 @@ transaction and the fresh-login proof.
   backup fails the task before the file is overwritten. Nothing is copied when
   the content already matches. When `sshb_auto_reboot` is off and a role-made
   auto-reboot unit exists, it is renamed to `<unit>.<epoch>.XXXXXX.removed~` (`XXXXXX` is a unique
-  `mktemp` suffix; never deleted; a failed move removes the reserved empty
+  `mktemp` suffix; not deleted by the role; a failed move removes the reserved empty
   name, fails the task and leaves the unit in place). There is
   no `.sshb-orig` copy and no automatic pruning: old backups stay until you
   remove them. The backup names are ignored by APT, dnf and systemd. These
@@ -106,30 +106,25 @@ transaction and the fresh-login proof.
   see the failure states below). With nothing uncommitted it does nothing. It is part of
   the safety design and has no switch.
 - **Validate before anything goes live.** The new configuration is staged and
-  checked with `sshd -t` first; if sshd rejects it at this staging check the
-  run stops with the `sshd -t` exit code (diagnostics are withheld; run
-  `sshd -t` on the host) and no sshd, socket or jail file is changed. The
-  candidate is validated a second time inside `sshb-rollback --apply`; a
-  rejection there does not pass on the validator's code: `--apply` exits 29
-  and changes nothing. (Earlier
-  steps of the run do write: packages, the rollback script and boot unit, the
-  backup directory; see "If something goes wrong".)
+  checked with `sshd -t` first, and checked again inside
+  `sshb-rollback --apply`. A candidate that fails validation is refused before
+  anything goes live. (Earlier steps of the run do write: packages, the
+  rollback script and boot unit, the backup directory; see "If something goes
+  wrong".)
 - **Dead man's switch.** After the snapshot is complete, the role arms a
   `systemd-run` timer (default 180 seconds, `sshb_rollback_seconds`) that
   restores exactly that snapshot. The pending check (under a lock shared
   with the rollback) runs before each stage of the apply script (socket
   switch, publish, fail2ban, restart and some inner steps), before the
   commit, and in the role before the test-only hook. It does not run during
-  the fresh-login probe: that probe is `wait_for_connection` with a 60 s
-  timeout. Writing the final `APPLIED` marker is also not preceded by a
-  fresh check; the commit refuses unless the timer is still waiting.
-  The role then drops its own connection, proves a *fresh* login works and
-  commits; only the commit disarms the timer, so it stays armed until the
-  commit succeeds, not just until the login works. If anything fails before the
-  commit, the timer restores the snapshot on a best-effort basis.
+  the fresh-login probe. The role then drops its own connection, proves a
+  *fresh* login works and commits; only the commit disarms the timer. If
+  anything fails before the commit, the timer restores the snapshot on a
+  best-effort basis.
 - **SSH connections only.** The fresh-login proof is only meaningful over a
-  real SSH connection, so the role refuses to change sshd when
-  `ansible_connection` is not an SSH plugin (`local`, `docker`, ...). Test
+  real SSH connection, so when a transaction is required the role refuses to
+  change sshd unless `ansible_connection` is in a fixed allowlist of SSH
+  connection plugins (it refuses `local`, `docker`, ...). Test
   scenarios can opt out with `sshb_allow_non_ssh_proof: true`; do not set it
   on real hosts.
 - **Ubuntu 24.04+ socket activation handled.** When `ssh.socket` is enabled and
@@ -263,7 +258,7 @@ table below before the first run.
 | `sshb_fail2ban_ignoreip` | `["127.0.0.1/8", "::1"]` | Addresses and CIDRs exempt from automatic bans by the role-managed SSH jail. The default exempts loopback only; see [fail2ban and your controller](#fail2ban-and-your-controller). |
 | `sshb_auto_updates_enabled` | `true` | Configure automatic updates. The update packages are installed regardless; `false` only skips the role's configuration and leaves earlier update configuration and timers in place. Exception: on Rocky, AlmaLinux and Amazon Linux it also stops and disables the role-managed auto-reboot timer and archives its timer and service units (`<unit>.<epoch>.<random>.removed~`) (see [Known limitations](#known-limitations)). |
 | `sshb_auto_updates_security_only` | `true` | Limit automatic updates to security patches only. |
-| `sshb_auto_reboot` | `false` | Reboot automatically when updates require it. On the RedHat family this installs the `needs-restarting` provider (`yum-utils`, or `dnf-utils` on Amazon Linux 2023) from the distro's stock repos; installed only when this is on. The timer reboots only when `needs-restarting -r` exits 1 (reboot required); any other failure is logged and does not reboot. Setting it back to `false` stops and disables the role-managed timer, then moves both unit files to a `.removed~` backup name. |
+| `sshb_auto_reboot` | `false` | Reboot automatically when updates require it. On the RedHat family this installs the `needs-restarting` provider (`yum-utils`, or `dnf-utils` on Amazon Linux 2023) from the distro's stock repos, but only when automatic updates are also enabled; with updates disabled this switch only runs the cleanup path. The timer reboots only when `needs-restarting -r` reports that a reboot is required; any other failure is logged and does not reboot. Setting it back to `false` stops and disables the role-managed timer, then moves both unit files to a `.removed~` backup name. |
 | `sshb_auto_reboot_time` | `03:{{ ... }}` (minute spread per host) | Daily auto-reboot time; the minute is spread deterministically per host. |
 | `sshb_backup_root` | `/var/backups/steadyharden/ssh` | Directory holding the per-transaction snapshots, the `LATEST` and `ACTIVE` pointer files and the rollback lock. |
 | `sshb_allow_non_ssh_proof` | `false` | Test-only. Lets the role change sshd over a non-SSH connection (container scenarios). Leave `false` on real hosts. |
@@ -342,6 +337,10 @@ use. The values are `"local"` (`-L` only), `"remote"` (`-R` only) and `"yes"`
 ```
 
 A bastion host that others jump through needs this override on the bastion.
+
+The role writes the value of `sshb_allow_tcp_forwarding` into its own drop-in.
+A `Match` block elsewhere or other effective controls can still override it;
+the role does not evaluate forwarding.
 
 ## Tested on
 
@@ -423,106 +422,74 @@ change something, the apply order is:
    socket artifacts, fail2ban state), writes `COMPLETE`, records it as
    `ACTIVE`, arms the rollback timer (default 180 seconds,
    `sshb_rollback_seconds`) for that exact directory and moves `LATEST` (a
-   failure to update `LATEST` is only a warning).
+   failure to update `LATEST` is only a warning). A rejected `--apply` leaves
+   the SSH configuration, socket and jail files, snapshots and timer arming
+   unchanged; it can still touch the lock file and recreate `/run/sshd`.
 3. Still in that run, the script checks that the timer for this snapshot is
-   still waiting before the socket switch, the publish, the fail2ban step and
-   the sshd restart, and before some inner steps. It does not check again
-   before writing `APPLIED` or during the fresh-login probe in step 4. The
-   120 s apply budget is enforced at those pending checks, not inside a
-   step and not on every operation. Listener and banner polling stops once
-   the budget is used up, but one final attempt can still run after it, and
-   each probe has its own timeout, so that check can take a little longer than
-   the budget. The
-   script's `systemctl`, `journalctl`, `systemd-run`, `sync`, `sshd`, `ss`,
-   `fail2ban-client` and `restorecon` calls are wrapped in `timeout -k`, a separate
-   per-command limit from the apply budget (the banner
-   and listener polls share one deadline; plain file
-   operations such as `cp`, `mv` and `rm` are not time-limited): switch `ssh.socket`
-   (Ubuntu 24.04+), publish the staged candidate (the same bytes that were
-   validated; only the `Include` path is rewritten to the live drop-in
-   directory), install the fail2ban jail and (re)start fail2ban, and, only
-   when SSH files were published, restart sshd and check the listener on the
-   SSH port is sshd and answers with an SSH banner (a fail2ban-only
-   transaction skips the SSH restart and listener check). While `ssh.socket`
-   is still active, that check takes the banner-only path: any listener on
-   the port counts. A socket-only switch starts `ssh.service` and runs the
-   sshd listener check at that point, even when no SSH files are published.
-   It then writes `APPLIED`
-   and exits, which releases the lock. No handler restarts sshd or fail2ban.
+   still waiting at several points (before the socket switch, the publish, the
+   fail2ban step and the sshd restart). Its time budget is approximately 120
+   seconds and is checked at those points, not inside a step. Listener and
+   banner polling stops at about that budget; the check can run a little past
+   it (a timed-out connection can lead to further probes), and there is no
+   hard cap. External commands the script runs are wrapped in `timeout`; plain
+   file operations are not time-limited. In order, it then: switches
+   `ssh.socket` (Ubuntu 24.04+), publishes the staged candidate (the bytes
+   that were validated; only the `Include` path is rewritten), installs the
+   fail2ban jail and (re)starts fail2ban, and, only when SSH files were
+   published, restarts sshd and checks that the listener on the SSH port is
+   sshd and answers with an SSH banner. While `ssh.socket` is still active,
+   that check only requires some listener on the port. It then writes
+   `APPLIED` and exits, which releases the lock. No handler restarts sshd or
+   fail2ban.
 4. Drop the connection and prove a brand-new SSH login works.
-5. `sshb-rollback --commit`, one locked step: it refuses unless the snapshot
-   is the `ACTIVE` one, `APPLIED`, and its own timer is still waiting (exit
-   20 if the rollback started or finished, 21 if the timer is gone or its
-   deadline passed, 22 for an incomplete snapshot, 27 for another
-   transaction, 28 if the apply did not finish, 23 if the commit is durable but
-   the timer is still active). A repeated commit of an already committed
-   snapshot can succeed immediately. If the rollback service is already busy or started (the timer had
-   dispatched it), it refuses with exit 20: an already-dispatched rollback
-   wins. Otherwise it writes `COMMITTED` durably first and only then stops
-   the timer and clears `ACTIVE`, so the timer is never cancelled before the
-   commit is on disk, and a timer or boot rollback that finds `COMMITTED` (or
-   a snapshot that is no longer `ACTIVE`) does nothing. If it refuses the
-   play fails, because the login may have been served by the
-   restored configuration.
+5. `sshb-rollback --commit`, one locked step. It is refused with a nonzero
+   exit if the snapshot is not the `ACTIVE` applied one, or if a rollback has
+   started, finished or is not pending. It records `COMMITTED` and then stops
+   the timer, and a timer or boot rollback that finds `COMMITTED` (or a
+   snapshot that is no longer `ACTIVE`) does nothing. If the commit task
+   fails, check `sshb-rollback --status` and the timer before assuming
+   anything: the commit may have been recorded while the timer is still
+   active, or the timer may already be stopped. If the commit is refused the
+   play fails, because the login may have been served by the restored
+   configuration.
 
-A rollback never runs without the lock: if the apply run is still inside its
-change when the timer fires, the rollback waits for it and then restores. The
-apply stops at the next pending check after 120 s and the listed external commands of
-the script (`systemctl`, `sshd`, `ss`, `sync` and so on) are killed after their
-timeout (60 s for `systemctl`), so the lock is normally released in bounded
-time (see [Known limitations](#known-limitations)). If the lock is still not free after 3 x 300 s while the transaction is
-`ACTIVE`, the rollback exits 26 (the unit shows as failed) and the boot unit or
-a manual `sshb-rollback` still restores the snapshot. If the host reboots before the commit, `sshb-rollback-boot.service`
-restores the snapshot at boot (journal: `journalctl -u sshb-rollback-boot.service`).
+If the host reboots before the commit, `sshb-rollback-boot.service` tries to
+restore the snapshot at boot (journal:
+`journalctl -u sshb-rollback-boot.service`). A rollback waits for the lock
+instead of ignoring it. If the timed rollback gives up waiting for the lock it
+exits nonzero (the unit shows as failed) and restores nothing in that
+attempt; boot recovery and a manual `sshb-rollback` run are separate
+best-effort attempts. A snapshot that is no longer `ACTIVE` is skipped.
 
 If any step between arming and committing fails, the timer fires
-`/usr/local/sbin/sshb-rollback` on the host. The script restores the
-snapshot it was armed with, even if a later run has since moved `LATEST`.
-In order, it:
+`/usr/local/sbin/sshb-rollback` on the host. It restores the snapshot it was
+armed with, even if a later run has since moved `LATEST`. Recovery is best
+effort. In outline, it:
 
-- when a fail2ban state was recorded in the snapshot, puts the fail2ban jail
-  (`/etc/fail2ban/jail.d/steadyharden.local`) back from it, or removes it if it
-  did not exist before; unbans, best effort, the addresses banned since the
-  snapshot when the ban record is complete (other earlier bans stay, and so do
-  all bans of a jail whose list could not be read at snapshot time, and this
-  works even without a known controller address), and the controller's own
-  address in every jail when it is known and banned, even if it was banned
-  before the run; then restores fail2ban's previous state
-  (restarted if it was running, stopped if not, and disabled if it was not
-  enabled). A fail2ban the run had just installed was recorded as not
-  running and not enabled, so it is stopped and disabled again. This step is
-  best effort and runs as a separate process that gets SIGTERM after 150 s and SIGKILL up to
-  five seconds later, so a stuck fail2ban cannot stop the sshd restore from
-  happening (it can delay it by that time);
+- puts the fail2ban jail back (or removes it if it did not exist before),
+  unbans, best effort, addresses banned since the snapshot and the
+  controller's own address when known, and restores fail2ban's previous
+  running/enabled state. This runs as a separate process with its own
+  timeout, so a stuck fail2ban should not stop the sshd restore, though it
+  can delay it;
 - stages the snapshot's `sshd_config` and `sshd_config.d` next to the live
-  files and, on the RedHat family, relabels them with `restorecon`. When
-  SELinux is Enforcing, `restorecon` must succeed before any live file is
-  touched; otherwise the script stops without restarting sshd. When SELinux
-  is Permissive, a `restorecon` failure only logs a warning. On Debian and
-  Ubuntu it recreates `/run/sshd`;
+  files and, on the RedHat family, relabels them with `restorecon`. A relabel
+  failure is reported; on an Enforcing host a failure on the staged files
+  stops the restore before live files are touched, but recovery is best
+  effort and a later relabel failure can leave restored files in place. On
+  Debian and Ubuntu it recreates `/run/sshd`;
 - re-checks the staged configuration with `sshd -t` and does not touch the
-  live files or restart sshd if it fails; then swaps it in with `mv -T`,
-  which puts the role's `00-steadyharden.conf` drop-in and the `Include`
-  line back as they were in the snapshot. An artifact absent from the snapshot
-  is absent after rollback; one present in the snapshot is restored as it was;
-- if the run had switched `ssh.socket` to `ssh.service`, reverts that
-  switch (restores the socket drop-ins and links, reloads systemd, stops and
-  disables `ssh.service`, enables and starts `ssh.socket`, and checks it is
-  active; if that fails (the fallback can itself fail) it stops and disables the socket, removes the link
-  that pulls it in, then enables and starts `ssh.service` and checks the
-  listener on the SSH port is sshd, so a listener remains). The restore is
-  resumable: the new tree is built in `/etc/ssh/.sshb-restore`, the live copy
-  is kept in its `trash/` directory, and a crash or power loss at any point of the restore
-  (even with the live drop-in directory already moved away; if installing the
-  restored directory fails in the same run, the previous one is put back) is picked up by the
-  next run (timer, boot unit or by hand). Nothing is deleted until the
-  restored configuration is live and passes `sshd -t`; the scratch copies are
-  then removed before the listener check, and the original snapshot stays.
-  Otherwise it restarts
-  the ssh service, then waits for a listener on the SSH port that answers with
-  an SSH banner (a banner check, not a full SSH handshake). `ROLLBACK_DONE` is
-  written atomically, only after that check; if the check or the write
-  fails the rollback is `ROLLBACK_FAILED` and the retained configuration stays.
+  live files if it fails; then swaps it in, which puts the role's
+  `00-steadyharden.conf` drop-in and the `Include` line back as they were in
+  the snapshot;
+- if the run had switched `ssh.socket` to `ssh.service`, reverts that switch,
+  with a fallback that leaves some sshd listener in place if the revert
+  fails. The restore is resumable: an interrupted restore is picked up by the
+  next run (timer, boot unit or by hand), and the original snapshot stays;
+- restarts the ssh service and waits for a listener on the SSH port that
+  answers with an SSH banner (a banner check, not a full SSH handshake).
+  `ROLLBACK_DONE` is written only after that check; if the check or the write
+  fails the rollback is `ROLLBACK_FAILED`.
 
 Give the rollback timer (180 seconds by default) time to fire, then log in
 again; lock waits, fail2ban cleanup and listener checks can add time before
@@ -530,13 +497,17 @@ SSH returns. The host should then be back on its previous configuration; if
 not, check the journal and the markers below. The script writes to the journal:
 `journalctl -u sshb-rollback.service`. Markers in the snapshot directory
 record what happened: `COMPLETE`, `COMMITTED`, `ROLLBACK_STARTED`, then
-`ROLLBACK_DONE` or `ROLLBACK_FAILED`.
+`ROLLBACK_DONE` or `ROLLBACK_FAILED`. If you are locked out and the timer has
+not restored access, use the console to run `sudo /usr/local/sbin/sshb-rollback`
+(see below).
 
 ### Unfinished transactions
 
 Before it changes anything, the role reads `sshb-rollback --status` and
 refuses to continue (changing nothing and touching no timer) unless the state
-is `none` or `rolled-back`:
+is `none` or `rolled-back`. The role also checks the live timer and rollback
+service independently, so `none` and `rolled-back` can still be refused when
+the timer is waiting or the rollback service is busy:
 
 | State | Meaning | What to do |
 |---|---|---|
@@ -554,23 +525,25 @@ then `systemctl reset-failed sshb-rollback.service`.
 ### Manual rollback and script modes
 
 The installed script is `/usr/local/sbin/sshb-rollback`. To restore by hand,
-run it with no argument (it uses the snapshot `LATEST` points at) or with a
-snapshot directory directly below `/var/backups/steadyharden/ssh/`:
+run it with no argument (it uses the snapshot `LATEST` points at, which is
+normally the most recent armed one) or, if in doubt, with a snapshot directory
+directly below `/var/backups/steadyharden/ssh/`:
 
 ```bash
 sudo /usr/local/sbin/sshb-rollback
 sudo /usr/local/sbin/sshb-rollback /var/backups/steadyharden/ssh/<snapshot>
 ```
 
-A snapshot without a `COMPLETE` marker is refused. The role itself uses
-these modes, all under one lock:
+A snapshot without a `COMPLETE` marker is refused. The script exits nonzero
+with a message on failure; its source lists the exact codes. The role itself
+uses these modes, all under one lock:
 
 | Mode | Purpose |
 |---|---|
-| `--apply --seconds N --stage DIR [--socket] [--fail2ban]` | The whole host-side change in one locked run (see above); prints `SNAPSHOT=<dir>`. Exits 29 for a bad or incomplete stage directory or a staged candidate that fails `sshd -t`. |
+| `--apply --seconds N --stage DIR [--socket] [--fail2ban]` | The whole host-side change in one locked run (see above); prints `SNAPSHOT=<dir>`. Exits nonzero with a message on a bad stage directory or a candidate that fails validation. |
 | `--begin --seconds N [--socket] [--fail2ban]` | Snapshot, arm the timer, move `LATEST` only (no publish); prints `SNAPSHOT=<dir>`. Used by the Proxmox test harness, not by the role. |
-| `--check SNAPSHOT` | Exit 0 only while SNAPSHOT is the `ACTIVE` transaction and still pending with its own timer. |
-| `--commit SNAPSHOT` | Record `COMMITTED` durably, then stop the timer; refuses (exit 20, 21, 22, 27 or 28) unless the transaction is `ACTIVE`, applied and still pending (exit 20 if the rollback was already dispatched). Exit 23: committed, but the timer is still active. An already committed snapshot can succeed again immediately. |
+| `--check SNAPSHOT` | Succeeds only while SNAPSHOT is the `ACTIVE` transaction and still pending with its own timer. |
+| `--commit SNAPSHOT` | Record `COMMITTED`, then stop the timer; refused with a nonzero exit unless the transaction is `ACTIVE`, applied and still pending, or if a rollback has started, finished or is not pending. If it fails, check `--status` and the timer. |
 | `--boot` | Roll back an uncommitted `ACTIVE` snapshot (run by `sshb-rollback-boot.service` at boot). |
 | `--status` | Print `none`, `pending`, `running`, `rolled-back`, `rollback-failed` or `unresolved`. |
 | `[--timer] [SNAPSHOT]` | Roll back (what the timer runs). |
@@ -610,10 +583,10 @@ If you hit a problem, please open a GitHub issue with the failure output
   remove bans added after the original run ended.
 - Concurrent runs against the same host are unsupported.
 - Non-SSH file backups (`<file>.<pid>.<date>@<time>~`, `*.removed~`) are not
-  restored by `sshb-rollback` and are never pruned. This includes the backups
+  restored by `sshb-rollback` and are not pruned. This includes the backups
   of the rollback script and the boot unit, which are written before the SSH
   snapshot, and the archived auto-reboot units (`<unit>.<epoch>.<random>.removed~`;
-  each name is unique and an existing archive is never overwritten).
+  each name is unique and an existing archive is not overwritten).
 - If staging fails before validation (for example, the backup filesystem is
   full), the role can report that sshd rejected the candidate even though
   validation never ran.
@@ -631,11 +604,13 @@ If you hit a problem, please open a GitHub issue with the failure output
   controller's source address (`sshd -T` with a connection spec). It does not
   prove the login path; the later fresh-connection check does. Test other
   admin login paths separately.
-- If rollback fails, its error output can include recent SSH service journal
-  lines, which may contain site details.
-- When a staged configuration is rejected, the role reports only the
-  `sshd -t` exit code and does not keep the rejected candidate; running
-  `sshd -t` afterwards checks the live configuration.
+- Recovery output in the recovery unit's journal (including
+  `systemctl status` output) can include site details.
+- When a staged configuration is rejected, the role does not keep the
+  rejected candidate and withholds sshd's diagnostics. A plain `sshd -t` on
+  the host validates the live configuration, not the rejected candidate.
+- The rollback timer variable has a 30-second minimum, and commands run under
+  `timeout -k` escalate to SIGKILL about five seconds after the timeout.
 - Output is reduced, not guaranteed clean: the role suppresses sshd
   diagnostics, `sshd -T` reads, planning probes and the staged-file diffs, but
   `-vvv`, debug callbacks and third-party plugins may still show more than a
@@ -651,10 +626,10 @@ If you hit a problem, please open a GitHub issue with the failure output
   checks can add time before SSH returns.
 - An interrupted auto-reboot archive operation can leave an empty
   `.removed~` reservation file.
-- The 120 s apply budget is enforced at the pending checks. Listener and
-  banner polling stops once the budget is used up, but one final attempt can
-  still run after it, so the check can take a little longer than the budget;
-  plain file operations are not time-limited.
+- The apply time budget is approximately 120 seconds, checked at the pending
+  checks. Listener polling stops at about the budget but can run a little
+  past it; there is no hard cap, and plain file operations are not
+  time-limited.
 - A `sshb_backup_root` whose canonical target contains whitespace is
   unsupported. Preflight runs `realpath -m -- <root>` (the root need not exist
   yet) and fails unless the output splits into exactly one whitespace-separated

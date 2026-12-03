@@ -54,6 +54,7 @@
   register: sshb_login_groups
   changed_when: false
   check_mode: false
+  no_log: true
   loop: "{{ sshb_admin_users }}"
   loop_control:
     index_var: sshb_idx

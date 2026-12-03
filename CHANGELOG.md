@@ -21,6 +21,8 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 
 ### Fixed
 
+- README rewritten to make fewer, conservative claims about exit codes, timings, recovery and unfinished-state handling.
+- Preflight no longer prints an admin account's full group list when the sshb_allow_groups check fails.
 - Docs: README wording corrected for `--apply` exit codes (the staging check reports the validator's own exit code; the re-validation inside `--apply` exits 29) and for listener-poll timing (the 120 s budget stops polling, but one final attempt can run after it). Older entries describe behavior as it was then; some have since been superseded.
 - Docs: the SSH snapshot description now matches the code: with fail2ban enabled, every SSH transaction records the jail file, the service's running and enabled state and the existing bans, and a rollback removes only the bans added since, then restores that state. Recovery also attempts to unban the controller's address in every jail when it is banned, even if the ban predates the snapshot.
 - Local fact: the write task uses `diff: false`, so `--check --diff` does not print fields an operator added to an existing fact file.
