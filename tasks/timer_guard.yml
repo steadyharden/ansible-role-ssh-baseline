@@ -94,7 +94,15 @@
       pending: >-
         Wait for the timer to fire and finish (up to {{ sshb_rollback_seconds }}
         seconds), check journalctl -u sshb-rollback.service, then run the role again.
-      running: A rollback is running or a unit is failed; wait for it to finish, then run the role again.
+      running: >-
+        A rollback may be running (wait for it to finish) or the rollback
+        service may have failed (it can be shown here as running). Read
+        journalctl -u sshb-rollback.service; if the service is failed, check the
+        result and run systemctl reset-failed sshb-rollback.service, then run
+        the role again.
+      rolled-back: >-
+        The rollback was recorded as done, but a rollback unit is still busy.
+        Wait for the timer or service to finish, then run the role again.
       rollback-failed: >-
         A rollback started but did not finish, so the host may be half restored.
         Read journalctl -u sshb-rollback.service and repair /etc/ssh by hand, or
@@ -104,6 +112,9 @@
         A change was recorded but no rollback timer is armed (a reboot loses
         it). Run /usr/local/sbin/sshb-rollback with the snapshot named in
         {{ sshb_backup_root }}/ACTIVE to restore it, then run the role again.
+        If ACTIVE is missing, that pointer cannot supply a snapshot: list the
+        snapshot directories under {{ sshb_backup_root }} and restore the
+        correct one explicitly, or inspect journalctl -u sshb-rollback.service.
   when: sshb_guard_state in ['pending', 'running', 'rollback-failed', 'unresolved'] or sshb_guard_units_busy | bool
 
 - name: Note that an earlier rollback already restored the host

@@ -25,6 +25,8 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 
 ### Fixed
 
+- Message, hint and doc corrections: the fail2ban refusals no longer tell the operator to delete a possibly site-managed unit path or to install packages without the start inhibit; the staging failure and README no longer imply plain `sshd -t` shows the discarded candidate's error; the rollback lock-timeout message points to the snapshot named in `ACTIVE`; the unfinished-transaction hints cover a failed rollback service, a `rolled-back` state with a busy unit, and a missing `ACTIVE`; README qualifies `sshb_auto_updates_security_only` (only the role's own origin configuration), the `timeout` wrapping (services, not file utilities), the snapshot location rule and the exact-`enabled` socket condition.
+- The rollback script no longer lets systemctl output (which can name site-defined enablement links) reach the apply command's output.
 - Snapshots now save ssh.socket's enablement links, mask and alias; rollback restores them and reloads systemd.
 - README: lockout recovery now tells the operator to roll back to the snapshot named in `ACTIVE` (not the `LATEST` default); the scoped-`Include` advice to move the line above the first `Match` is replaced by a warning; rejected-`--apply` and listener-check wording tightened.
 - README rewritten to make fewer, conservative claims about exit codes, timings, recovery and unfinished-state handling.
@@ -64,8 +66,10 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 - Debian automatic updates now match the security archive by origin, codename
   and label (`Origins-Pattern`), which works with the `oldstable-security` and
   `stable-security` suites of Debian 12 and 13. Only security patterns are
-  allowed unless `sshb_auto_updates_security_only` is `false`. Ubuntu output is
-  unchanged.
+  allowed in the role's own file unless `sshb_auto_updates_security_only` is
+  `false`; other APT or dnf-automatic configuration fragments on the host can
+  still add or enable other origins, which the role does not inspect or remove.
+  Ubuntu output is unchanged.
 - Preflight no longer prints account records or home paths when an admin key
   is missing; it reports only the user and whether a key is present.
 

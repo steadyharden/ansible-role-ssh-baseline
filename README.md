@@ -131,7 +131,9 @@ transaction and the fresh-login proof.
   connection plugins (it refuses `local`, `docker`, ...). Test
   scenarios can opt out with `sshb_allow_non_ssh_proof: true`; do not set it
   on real hosts.
-- **Ubuntu 24.04+ socket activation handled.** When `ssh.socket` is enabled and
+- **Ubuntu 24.04+ socket activation handled.** The socket branch is taken only
+  when `systemctl is-enabled ssh.socket` reports exactly `enabled` (not
+  `enabled-runtime`, `static` or anything else). When it does and
   `sshb_socket_activation` is `disable`, the role switches to `ssh.service`
   (including leftover drop-ins and links) inside the transaction, and the
   rollback covers this switch too. The snapshot also records the enablement
@@ -267,7 +269,7 @@ table below before the first run.
 | `sshb_fail2ban_banaction_allports` | `""` (per distro: `nftables-allports`) | Same for the all-ports action. |
 | `sshb_fail2ban_ignoreip` | `["127.0.0.1/8", "::1"]` | Addresses and CIDRs exempt from automatic bans by the role-managed SSH jail. The default exempts loopback only; see [fail2ban and your controller](#fail2ban-and-your-controller). |
 | `sshb_auto_updates_enabled` | `true` | Configure automatic updates. The update packages are installed regardless; `false` only skips the role's configuration and leaves earlier update configuration and timers in place. Exception: on Rocky, AlmaLinux and Amazon Linux it also stops and disables the role-managed auto-reboot timer and archives its timer and service units (`<unit>.<epoch>.<random>.removed~`) (see [Known limitations](#known-limitations)). |
-| `sshb_auto_updates_security_only` | `true` | Limit automatic updates to security patches only. |
+| `sshb_auto_updates_security_only` | `true` | Limit automatic updates to security patches only. This limits the origins in the role's own configuration (its `52steadyharden-unattended-upgrades` file on Debian/Ubuntu; the `upgrade_type` in the dnf-automatic configuration it writes on Rocky/Alma/Amazon Linux). Other APT or dnf-automatic configuration fragments on the host can still add or enable other origins; the role does not inspect or remove them. |
 | `sshb_auto_reboot` | `false` | Reboot automatically when updates require it. On the RedHat family this installs the `needs-restarting` provider (`yum-utils`, or `dnf-utils` on Amazon Linux 2023) from the distro's stock repos, but only when automatic updates are also enabled; with updates disabled this switch only runs the cleanup path. The timer reboots only when `needs-restarting -r` reports that a reboot is required; any other failure is logged and does not reboot. Setting it back to `false` stops and disables the role-managed timer, then moves both unit files to a `.removed~` backup name. |
 | `sshb_auto_reboot_time` | `03:{{ ... }}` (minute spread per host) | Daily auto-reboot time; the minute is spread deterministically per host. |
 | `sshb_backup_root` | `/var/backups/steadyharden/ssh` | Directory holding the per-transaction snapshots, the `LATEST` and `ACTIVE` pointer files and the rollback lock. |
@@ -445,8 +447,9 @@ change something, the apply order is:
    seconds and is checked at those points, not inside a step. Listener and
    banner polling stops at about that budget; the check can run a little past
    it (a timed-out connection can lead to further probes), and there is no
-   hard cap. External commands the script runs are wrapped in `timeout`; plain
-   file operations are not time-limited. In order, it then: switches
+   hard cap. The script's calls to `systemctl`, `sshd`, `fail2ban-client` and similar
+   services are wrapped in `timeout`; plain file utilities (`cmp`, `diff`,
+   `install`, `mv`, `cp`) are not time-limited. In order, it then: switches
    `ssh.socket` (Ubuntu 24.04+), publishes the staged candidate (the bytes
    that were validated; only the `Include` path is rewritten), installs the
    fail2ban jail and (re)starts fail2ban, and, only when SSH files were
@@ -581,8 +584,9 @@ named in `ACTIVE` (the transaction still in flight). Read it first:
 Use the same block as in the lockout recovery above: it never passes an empty
 value, and `backup_root` is where a custom `sshb_backup_root` goes.
 
-You can also pass any snapshot directory directly below
-`/var/backups/steadyharden/ssh/`. Running it with no argument uses the
+The helper uses the configured `sshb_backup_root` (default
+`/var/backups/steadyharden/ssh/`) and only accepts a snapshot directory
+directly below it. Running it with no argument uses the
 snapshot `LATEST` points at. That is normally the most recent armed snapshot,
 but updating `LATEST` is best effort and can fail, so it can name an older
 snapshot or be missing; do not rely on it when you are recovering from a
@@ -674,9 +678,12 @@ If you hit a problem, please open a GitHub issue with the failure output
   admin login paths separately.
 - Recovery output in the recovery unit's journal (including
   `systemctl status` output) can include site details.
-- When a staged configuration is rejected, the role does not keep the
-  rejected candidate and withholds sshd's diagnostics. A plain `sshd -t` on
-  the host validates the live configuration, not the rejected candidate.
+- When a staged configuration is rejected, `sshd -t` has already rejected the
+  candidate and the role has discarded it; sshd's diagnostics are withheld.
+  A plain `sshd -t` on the host now validates the live configuration only and
+  will not show the candidate's error. To debug the candidate, reproduce the
+  settings in a scratch copy of the configuration or use the check-mode
+  diff/preview.
 - The rollback timer variable has a 30-second minimum, and commands run under
   `timeout -k` escalate to SIGKILL about five seconds after the timeout.
 - Output is reduced, not guaranteed clean: the role suppresses sshd

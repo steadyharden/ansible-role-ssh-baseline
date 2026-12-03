@@ -169,4 +169,7 @@
           made (no snapshot, no timer, no live SSH file written; packages and role
           helpers may already be installed).
           (sshd -t exit code {{ sshb_stage_validate.rc | default('unknown') }};
-          the diagnostics are not printed. Run sshd -t on the host to read them.)
+          the diagnostics are not printed, and the rejected candidate was
+          discarded, so sshd -t on the host now checks the live configuration
+          only and will not show this error. To debug the candidate, reproduce
+          the settings in a scratch copy or use the check-mode diff.)

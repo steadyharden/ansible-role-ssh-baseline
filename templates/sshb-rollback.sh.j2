@@ -119,9 +119,19 @@ ss() { timeout -k 5 10 ss "$@"; }
 fail2ban-client() { timeout -k 5 30 fail2ban-client "$@"; }
 restorecon() { timeout -k 5 120 restorecon "$@"; }
 
-# Kept as a name for the apply burst: same bounded systemctl.
+# Bounded systemctl whose output never reaches this script's stdout/stderr:
+# 'disable' and friends can print "Removed '<path>'." lines that name
+# site-defined enablement links, and the apply command's captured output must
+# not carry them. The exit code is kept; the failure message names only the
+# verb and the units (the arguments), never anything systemctl printed.
 tsys() {
-  systemctl "$@"
+  local out rc=0
+  out="$(systemctl "$@" 2>&1)" || rc=$?
+  out=""
+  if [[ "${rc}" -ne 0 ]]; then
+    echo "sshb-rollback: systemctl $* failed (exit ${rc})" >&2
+  fi
+  return "${rc}"
 }
 
 # --apply stops starting new steps after this many seconds (checked in
@@ -837,10 +847,10 @@ restore_fail2ban() {
   unban_new_bans "${f2b}"
   if [[ -f "${f2b}/was-active" ]]; then
     systemctl reset-failed fail2ban.service >/dev/null 2>&1 || true
-    systemctl restart fail2ban.service \
+    tsys restart fail2ban.service \
       || { log "ERROR: could not restart fail2ban.service"; return 1; }
   else
-    systemctl stop fail2ban.service \
+    tsys stop fail2ban.service \
       || { log "ERROR: could not stop fail2ban.service"; return 1; }
   fi
   if [[ ! -f "${f2b}/was-enabled" ]]; then
@@ -953,7 +963,7 @@ service_fallback() {
   systemctl reset-failed "${service}.socket" "${service}.service" >/dev/null 2>&1 || true
   systemctl enable "${service}.service" >/dev/null 2>&1 \
     || log "WARN: could not enable ${service}.service; it will not survive a reboot."
-  if systemctl start "${service}.service" && wait_sshd_listener; then
+  if tsys start "${service}.service" && wait_sshd_listener; then
     log "WARN: ${service}.service is listening again (enabled), but ${service}.socket activation was NOT restored. Manual repair needed."
     return 0
   fi
@@ -975,14 +985,14 @@ revert_socket() {
   else
     log "no ${service}.socket drop-ins or links in the backup; nothing to restore there"
   fi
-  systemctl daemon-reload || { log "ERROR: systemctl daemon-reload failed; not switching the SSH listener back."; return 1; }
+  tsys daemon-reload || { log "ERROR: systemctl daemon-reload failed; not switching the SSH listener back."; return 1; }
   # Port ${port} has one owner: stop the service, then bind the socket at once.
-  systemctl stop "${service}.service" || { log "ERROR: could not stop ${service}.service; ${service}.socket cannot take port ${port}."; service_fallback; return 1; }
-  systemctl disable "${service}.service" || log "WARN: could not disable ${service}.service; continuing."
+  tsys stop "${service}.service" || { log "ERROR: could not stop ${service}.service; ${service}.socket cannot take port ${port}."; service_fallback; return 1; }
+  tsys disable "${service}.service" || log "WARN: could not disable ${service}.service; continuing."
   local ok=1
-  if ! systemctl enable "${service}.socket"; then log "ERROR: could not enable ${service}.socket."; ok=0
-  elif ! systemctl start "${service}.socket"; then log "ERROR: could not start ${service}.socket."; ok=0
-  elif ! systemctl is-active "${service}.socket" >/dev/null; then log "ERROR: ${service}.socket is not active after the revert."; ok=0
+  if ! tsys enable "${service}.socket"; then log "ERROR: could not enable ${service}.socket."; ok=0
+  elif ! tsys start "${service}.socket"; then log "ERROR: could not start ${service}.socket."; ok=0
+  elif ! tsys is-active "${service}.socket" >/dev/null; then log "ERROR: ${service}.socket is not active after the revert."; ok=0
   elif ! wait_listener; then ok=0
   fi
   if [[ "${ok}" -ne 1 ]]; then
@@ -1011,7 +1021,7 @@ do_rollback() {
   fi
   # A failed or start-limited service refuses a plain restart: clear that first.
   systemctl reset-failed "${service}.service" >/dev/null 2>&1 || true
-  if ! systemctl restart "${service}.service"; then
+  if ! tsys restart "${service}.service"; then
     log "ERROR: systemctl restart ${service} failed:"
     log_status "${service}.service"
     return 1
@@ -1073,7 +1083,7 @@ take_lock_for_rollback() {
     fi
     log "WARN: the lock ${lock_file} is still held after ${try} x 300 s; the transaction is still ACTIVE, trying again."
   done
-  die 26 "could not get the lock ${lock_file} in 900 s; NOTHING was rolled back. Run '${self}' by hand or reboot (the boot unit restores an uncommitted ACTIVE snapshot)."
+  die 26 "could not get the lock ${lock_file} in 900 s; NOTHING was rolled back. Run '${self}' with the snapshot directory named in ${backup_root}/ACTIVE, or reboot (the boot unit restores an uncommitted ACTIVE snapshot)."
 }
 
 mode_rollback() {

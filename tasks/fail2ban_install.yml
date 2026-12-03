@@ -158,8 +158,11 @@
             fail_msg: >-
               {{ item.item }} is not masked ('{{ item.stdout | trim }}'), so the
               package install could start it before the rollback timer is armed.
-              Nothing was installed. Remove whatever is in
-              /run/systemd/system/{{ item.item }} and run the role again.
+              Nothing was installed. The unit path
+              /run/systemd/system/{{ item.item }} is occupied by something the
+              role did not create, so the role refuses to continue. Inspect it,
+              and remove or move it only if it is not site-managed, then run
+              the role again.
           loop: "{{ sshb_el_mask_check.results | default([]) }}"
           loop_control:
             label: "{{ item.item }}"
@@ -249,9 +252,11 @@
             fail_msg: >-
               /usr/sbin/policy-rc.d does not forbid starting {{ item.svc }} (exit {{ item.rc }}, 101
               expected), so the package install could start it before the
-              rollback timer is armed. Nothing was installed. Install the
-              packages yourself first, or make that policy-rc.d exit 101 for
-              them during the run.
+              rollback timer is armed. Nothing was installed. Let the role
+              install the packages with its start inhibit (policy-rc.d exit
+              101 for them), or, if you install them manually first, keep or
+              recreate that policy-rc.d inhibit so the services do not start
+              before the rollback timer is armed.
           loop: "{{ sshb_policy_rc_codes }}"
           loop_control:
             label: "{{ item.svc }}"
