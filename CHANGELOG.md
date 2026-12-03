@@ -17,9 +17,9 @@ record why the current design is what it is.
 
 Harness: the proxmox-rollback case A now defers its assertions: the apply rescue only records the failure, the verify play writes a redacted evidence file (`/tmp/a10-r39-caseA-<platform>.txt`) and the ban helper logs timestamped ban results, then the assertions run.
 
-Harness: the proxmox-rollback case A now proves the ban with independent controller-side SSH probes (ban and rollback epochs from the VM journals) and accepts either the failed fresh-login proof or the commit refused after the rollback fired; the role's own wait can exceed 60 s while the ban is active (known timing, unchanged). Not yet run on Proxmox.
+Harness: the proxmox-rollback case A now proves the ban with independent controller-side SSH probes (ban and rollback epochs from the VM journals) and accepts either the failed fresh-login proof or the commit refused after the rollback fired; the role's own wait can exceed 60 s while the ban is active (known timing, unchanged). These revised harnesses have since run and passed on all nine platforms.
 
-Harness: the proxmox-rollback case B now creates a site-made extra `ssh.socket` enablement link (`sshb-test.target.wants`) before the apply and asserts after the rollback that it is back, that `ssh.socket` is enabled and that the snapshot has `socket-enablement.txt`. Not yet run on Proxmox.
+Harness: the proxmox-rollback case B now creates a site-made extra `ssh.socket` enablement link (`sshb-test.target.wants`) before the apply and asserts after the rollback that it is back, that `ssh.socket` is enabled and that the snapshot has `socket-enablement.txt`. These revised harnesses have since run and passed on all nine platforms.
 
 Harness: the proxmox-rollback case C verify now waits for a new boot id (not just any login) after the reboot, probing with a controller-side ssh command that retries reliably, then resets the connection and waits for Ansible's own login, so a slow shutdown cannot hand it the old sshd.
 

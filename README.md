@@ -67,7 +67,11 @@ transaction and the fresh-login proof.
   not fail2ban itself changes), the fail2ban jail file, whether the service
   was running and enabled, and the bans in place. If that transaction rolls
   back, recovery removes only the bans added since the snapshot (plus the
-  controller's own address) and restores the recorded service state. A
+  controller's own address) and returns fail2ban to the state recorded in the snapshot: it restores the
+  jail file, then restarts the service if it was running, or stops it if it
+  was not. If it was not enabled, recovery disables it; a service that was
+  enabled before is not explicitly re-enabled by recovery, and enablement is
+  best effort. A
   `COMPLETE` marker is written last; the rollback refuses a snapshot
   without it. `LATEST` normally points at the most recent armed snapshot and
   `ACTIVE` at the transaction still in flight; if in doubt, pass the snapshot
@@ -515,13 +519,23 @@ not restored access, use the console and roll back to the snapshot named in
 `ACTIVE`, not to the `LATEST` default (see "Manual rollback" below):
 
 ```bash
-snap=$(sudo cat /var/backups/steadyharden/ssh/ACTIVE)
-echo "$snap"
-sudo /usr/local/sbin/sshb-rollback "$snap"
+(
+  set -eu
+  backup_root=/var/backups/steadyharden/ssh    # your sshb_backup_root if you changed it
+  snap="$(sudo cat "$backup_root/ACTIVE")" || snap=""
+  if [ -z "$snap" ]; then
+    echo "No ACTIVE snapshot: nothing is in flight. Check 'journalctl -u sshb-rollback.service' and the markers in $backup_root before restoring anything." >&2
+    exit 1
+  fi
+  echo "Rolling back to: $snap"
+  sudo /usr/local/sbin/sshb-rollback "$snap"
+)
 ```
 
-If `ACTIVE` is missing or empty, no transaction is in flight; read the journal
-and the markers before restoring anything by hand.
+The block runs in a subshell, so a failure does not close your console
+session. If `ACTIVE` is missing or empty it stops without calling the script
+(the script treats an empty argument as no argument and would fall back to
+`LATEST`). If you changed `sshb_backup_root`, put that path in `backup_root`.
 
 ### Unfinished transactions
 
@@ -551,9 +565,21 @@ after a change that has not been committed, give it the snapshot directory
 named in `ACTIVE` (the transaction still in flight). Read it first:
 
 ```bash
-sudo cat /var/backups/steadyharden/ssh/ACTIVE
-sudo /usr/local/sbin/sshb-rollback "$(sudo cat /var/backups/steadyharden/ssh/ACTIVE)"
+(
+  set -eu
+  backup_root=/var/backups/steadyharden/ssh    # your sshb_backup_root if you changed it
+  snap="$(sudo cat "$backup_root/ACTIVE")" || snap=""
+  if [ -z "$snap" ]; then
+    echo "No ACTIVE snapshot: nothing is in flight. Check 'journalctl -u sshb-rollback.service' and the markers in $backup_root before restoring anything." >&2
+    exit 1
+  fi
+  echo "Rolling back to: $snap"
+  sudo /usr/local/sbin/sshb-rollback "$snap"
+)
 ```
+
+Use the same block as in the lockout recovery above: it never passes an empty
+value, and `backup_root` is where a custom `sshb_backup_root` goes.
 
 You can also pass any snapshot directory directly below
 `/var/backups/steadyharden/ssh/`. Running it with no argument uses the
@@ -571,7 +597,7 @@ uses these modes, all under one lock:
 | `--apply --seconds N --stage DIR [--socket] [--fail2ban]` | The whole host-side change in one locked run (see above); prints `SNAPSHOT=<dir>`. Exits nonzero with a message on a bad stage directory or a candidate that fails validation. |
 | `--begin --seconds N [--socket] [--fail2ban]` | Snapshot, arm the timer, move `LATEST` only (no publish); prints `SNAPSHOT=<dir>`. Used by the Proxmox test harness, not by the role. |
 | `--check SNAPSHOT` | Succeeds only while SNAPSHOT is the `ACTIVE` transaction and still pending with its own timer. |
-| `--commit SNAPSHOT` | Record `COMMITTED`, then stop the timer; refused with a nonzero exit unless the transaction is `ACTIVE`, applied and still pending, or if a rollback has started, finished or is not pending. If it fails, check `--status` and the timer. |
+| `--commit SNAPSHOT` | Record `COMMITTED`, then stop the timer. On a snapshot that is already committed it succeeds (idempotent). Exit 23 means `COMMITTED` was recorded but the timer is still active; a late rollback does nothing, and you can stop the timer yourself. Otherwise refused with a nonzero exit unless the transaction is `ACTIVE`, applied and still pending, or if a rollback has started, finished or is not pending. If it fails, check `--status` and the timer. |
 | `--boot` | Roll back an uncommitted `ACTIVE` snapshot (run by `sshb-rollback-boot.service` at boot). |
 | `--status` | Print `none`, `pending`, `running`, `rolled-back`, `rollback-failed` or `unresolved`. |
 | `[--timer] [SNAPSHOT]` | Roll back (what the timer runs). |
@@ -633,6 +659,15 @@ If you hit a problem, please open a GitHub issue with the failure output
   yourself, and check them with `sshd -T`, before you run the role again.
 - The scoped-Include check reads only the main `sshd_config`, not included
   files.
+- The `ssh.socket` enablement scan records direct symlinks whose target
+  basename is `ssh.socket` (and the unit's own path, for example a mask), to a
+  depth of 3 under `/etc/systemd/system` only. It does not resolve differently
+  named aliases. Rollback runs `systemctl enable`, which can recreate vendor
+  links, so it is not an exact replay of the earlier state.
+- Proxmox test harness: the case A check samples with periodic probes and
+  cannot rule out a successful login between samples; its rollback timestamp
+  is read from the VM journal. Case B does not prove that the extra enablement
+  link actually disappeared during the switch, and it accepts `enabled-runtime`.
 - The admin-access check evaluates the candidate configuration for the
   controller's source address (`sshd -T` with a connection spec). It does not
   prove the login path; the later fresh-connection check does. Test other

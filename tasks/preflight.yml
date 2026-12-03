@@ -208,8 +208,10 @@
       - sshb_scoped_include.stdout | trim == 'ok'
     fail_msg: >-
       {{ sshb_sshd_config }} has an Include directive inside a Match block. The
-      role does not manage a scoped Include: move the Include above the first
-      Match block (or remove it) and run again. No SSH change was made.
+      role refuses this layout and does not rewrite it. Restructure the
+      included files yourself and verify them with sshd -T before running the
+      role again. Moving the Include above the first Match block can make
+      conditional directives global. No SSH change was made.
     success_msg: "{{ sshb_sshd_config }} has no Include inside a Match block."
 
 - name: Validate the current sshd configuration
