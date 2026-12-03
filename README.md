@@ -429,9 +429,10 @@ change something, the apply order is:
    operations such as `cp`, `mv` and `rm` are not time-limited): switch `ssh.socket`
    (Ubuntu 24.04+), publish the staged candidate (the same bytes that were
    validated; only the `Include` path is rewritten to the live drop-in
-   directory), install the fail2ban jail and (re)start fail2ban, restart sshd
-   and check the listener on the SSH port is sshd and answers with an SSH
-   banner. It then writes `APPLIED`
+   directory), install the fail2ban jail and (re)start fail2ban, and, only
+   when SSH files were published, restart sshd and check the listener on the
+   SSH port is sshd and answers with an SSH banner (a fail2ban-only
+   transaction skips the SSH restart and listener check). It then writes `APPLIED`
    and exits, which releases the lock. No handler restarts sshd or fail2ban.
 4. Drop the connection and prove a brand-new SSH login works.
 5. `sshb-rollback --commit`, one locked step: it refuses unless the snapshot

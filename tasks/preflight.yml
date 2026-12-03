@@ -234,13 +234,10 @@
   # set up the new port out of band first.
   ansible.builtin.fail:
     msg: >-
-      sshb_port is {{ sshb_port }} but sshd currently listens on
-      {{ sshb_current_ports }}. Changing the SSH port in place is not
-      supported: the fresh-login proof and the rollback path cannot safely
-      cover it. Keep sshb_port at the current port.
-  vars:
-    sshb_current_ports: >-
-      {{ sshb_current_effective.stdout | regex_findall('(?m)^port (\d+)$') | join(', ') }}
+      The configured SSH port does not match what sshd currently uses;
+      check `sshd -T | grep -i ^port` on the host. Changing the SSH port in
+      place is not supported: the fresh-login proof and the rollback path
+      cannot safely cover it. Keep sshb_port at the current port.
   when: sshb_port | string not in (sshb_current_effective.stdout | regex_findall('(?m)^port (\d+)$'))
 
 # noqa next line: command-instead-of-module — the systemd module cannot report the enablement state of a unit.

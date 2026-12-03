@@ -30,16 +30,25 @@
              | list | length) == 0 }}
 
 - name: Refresh the APT package index
-  ansible.builtin.command: apt-get update -q  # noqa: command-instead-of-module
+  # The retry loop lives inside one shell command: an until/retries task is
+  # marked failed by Ansible once the retries run out, whatever failed_when
+  # says, and that failure would pre-empt the exit-code message below.
+  ansible.builtin.shell:  # noqa: command-instead-of-module
+    cmd: >-
+      set -u; i=0;
+      while :; do
+      apt-get update -q && exit 0;
+      rc=$?; i=$((i+1));
+      [ "$i" -ge 5 ] && exit "$rc";
+      sleep 12;
+      done
+    executable: /bin/sh
   environment:
     DEBIAN_FRONTEND: noninteractive
   register: sshb_apt_update_result
   changed_when: false
   failed_when: false
   no_log: true  # fetch errors carry repository URLs and stderr
-  retries: 5
-  delay: 12
-  until: sshb_apt_update_result.rc == 0
   when:
     - not ansible_check_mode
     - sshb_apt_refresh_needed | bool

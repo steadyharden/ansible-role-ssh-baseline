@@ -82,7 +82,9 @@ here; same env vars and VMID guard), but the sequence drops `idempotence`
 because the converge is meant to fail internally. It proves the dead man's
 switch end to end (the helper task files are in `molecule/proxmox-rollback/tasks/`):
 
-1. **Converge** (all hosts in parallel): a good baseline, then two
+1. **Converge** (default forks, 5, so nine hosts run in two batches; raising
+   forks is not supported for `proxmox-rollback`, because the case A
+   controller-ban step races its own session under full parallelism): a good baseline, then two
    applies:
    - *Negative case:* an `AllowUsers` that excludes the admin user. The
      role's admin-access check must refuse it before arming anything. The
@@ -165,9 +167,9 @@ switch end to end (the helper task files are in `molecule/proxmox-rollback/tasks
 Every role include in this scenario passes the same `sshb_fail2ban_ignoreip`
 (loopback plus the controller address read from `SSH_CONNECTION`), except
 case A, which removes the controller exemption on purpose. Expected total:
-about 28 minutes for nine hosts in parallel (four ~200 s waits, one reboot
+about 35 minutes for nine hosts (four ~200 s waits, one reboot
 of about two minutes, plus the baseline converge and VM create/destroy);
-keep it well under 40.
+keep it under 40.
 
 **Summary requirement.** The job that records a run must state which tree was
 tested, so an audit can match it to a commit. The last play of
