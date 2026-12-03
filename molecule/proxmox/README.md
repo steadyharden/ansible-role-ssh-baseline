@@ -129,6 +129,15 @@ switch end to end (the helper task files are in `molecule/proxmox-rollback/tasks
    enabled, the controller is not banned and is back in `ignoreip`, and a
    fresh login works. The ban expires after 777 s on its own, so the VM
    cannot stay locked out.
+   The apply play does not assert on the failure; its rescue only records the
+   failed task, message and timing. The verify play then writes a redacted
+   evidence file on the controller, `/tmp/a10-r39-caseA-<platform>.txt` (mode
+   0600; ban helper journal, rollback and fail2ban event journals, timer state,
+   accepted logins, nft table names and a count, whether the controller is in
+   `ignoreip`; the controller address is `<controller>`, other IPv4 addresses
+   `<ip>`). Only after that do the deferred assertions run (the failing task
+   was the fresh-login proof; the apply did not commit), so a failing host
+   still leaves evidence.
 6. **Case B, failure mid socket switch (needs Ubuntu 24.04+ and an available
    `ssh.socket` unit; other hosts print a skip message):** the test puts the host back on
    `ssh.socket`, then installs a test drop-in whose `ExecStartPre` fails

@@ -77,6 +77,9 @@
     mode: "0755"
 
 - name: Write the steadyharden_ssh local fact
+  # An existing fact file may hold fields an operator added; --diff must not
+  # print them.
+  diff: false
   ansible.builtin.template:
     src: steadyharden_ssh.fact.j2
     dest: /etc/ansible/facts.d/steadyharden_ssh.fact

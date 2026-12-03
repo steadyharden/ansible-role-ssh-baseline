@@ -98,7 +98,7 @@
           VMID {{ item.item.vmid }} for platform {{ item.item.name }} is already in use on the
           cluster. Nothing was created or changed. Remove or move that VM yourself
           (or run 'molecule destroy -s proxmox' if it is a leftover test VM).
-        success_msg: "VMID {{ item.item.vmid }} is free."
+        success_msg: "The VMID for platform {{ item.item.name }} is free."
       loop: "{{ sshb_vmid_lookup.results }}"
       loop_control:
         label: "molecule-{{ item.item.name }}"

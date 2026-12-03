@@ -15,11 +15,14 @@ heading, are pre-release work towards the first release, so they live in one
 written earlier in the same unreleased series; they stay listed because they
 record why the current design is what it is.
 
+Harness: the proxmox-rollback case A now defers its assertions: the apply rescue only records the failure, the verify play writes a redacted evidence file (`/tmp/a10-r39-caseA-<platform>.txt`) and the ban helper logs timestamped ban results, then the assertions run.
+
 Harness: the proxmox-rollback case C verify now waits for a new boot id (not just any login) after the reboot, probing with a controller-side ssh command that retries reliably, then resets the connection and waits for Ansible's own login, so a slow shutdown cannot hand it the old sshd.
 
 ### Fixed
 
-- Docs: the SSH snapshot description now matches the code: with fail2ban enabled, every SSH transaction records the jail file, the service's running and enabled state and the existing bans, and a rollback removes only the bans added since, then restores that state.
+- Docs: the SSH snapshot description now matches the code: with fail2ban enabled, every SSH transaction records the jail file, the service's running and enabled state and the existing bans, and a rollback removes only the bans added since, then restores that state. Recovery also attempts to unban the controller's address in every jail when it is banned, even if the ban predates the snapshot.
+- Local fact: the write task uses `diff: false`, so `--check --diff` does not print fields an operator added to an existing fact file.
 - Local fact: the role-owned `steadyharden_ssh.fact` is rewritten with the role's fields only; a changed file is now backed up next to it (`~` backup name, not loaded as a fact) instead of being overwritten without a copy.
 - Preflight: the admin `authorized_keys` check now follows symlinks and requires a regular, non-empty file, so a dangling symlink or a directory no longer passes. The failure message is unchanged.
 - Harness: the proxmox scenarios label successful loop items with the VM name only, so guest IPs and VM IDs are not printed in passing runs.

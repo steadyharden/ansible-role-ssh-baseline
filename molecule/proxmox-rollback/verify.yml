@@ -281,11 +281,18 @@
 # ban therefore lands before the proof, so the proof fails and the timer fires;
 # the rollback then restores the old jail, unbans only the addresses banned
 # since its snapshot and restarts fail2ban. A pre-existing ban of a documentation
-# address (203.0.113.77, sshd jail) is added before the run and must survive. There is no poller and no race. The ban itself expires after 777 s
+# address (203.0.113.77, sshd jail) is added before the run and must survive.
+# There is no poller and no race. The ban itself expires after 777 s
 # even if everything else failed, so the VM cannot stay locked out. On hosts
 # where the ban also drops the established connection the later role tasks
 # report UNREACHABLE; the play ignores that (ignore_unreachable) because the
 # fresh-login proof is the failure under test.
+#
+# Evidence first, assertions after: the apply play never asserts on the failure.
+# Its rescue only records what failed and when (sshb_rb_a_* facts), so every
+# host reaches the verify play below, which writes a redacted evidence file
+# (/tmp/a10-r39-caseA-<platform>.txt on the controller) and only then runs the
+# deferred assertions (failure came from the proof; the apply did not commit).
 
 - name: Ban the controller inside the armed window (case A)
   hosts: all
@@ -307,6 +314,8 @@
           # Bans address $1, but only with the role's new jail (bantime 777)
           # loaded and a rollback transaction pending. Logs to the journal.
           set -u
+          ts=$(date +%s.%N)
+          echo "sshb-test-ban: start ts=${ts}" | systemd-cat -t sshb-test-ban
           ip="$1"
           bantime="$(fail2ban-client get sshd bantime 2>/dev/null)"
           state="$(/usr/local/sbin/sshb-rollback --status)"
@@ -315,17 +324,23 @@
             echo "sshb-test-ban: refused: bantime=${bantime} status=${state}" >&2
             exit 1
           fi
-          fail2ban-client set sshd banip "${ip}"
+          banout="$(fail2ban-client set sshd banip "${ip}" 2>&1)"
+          banrc=$?
+          printf '%s\n' "${banout}"
+          banline="$(printf '%s' "${banout}" | tr '\n' ' ' | cut -c1-120)"
+          echo "sshb-test-ban: ts=$(date +%s.%N) banip rc=${banrc} out=${banline}" | systemd-cat -t sshb-test-ban
           echo "sshb-test-ban: banned ${ip} inside the armed window" | systemd-cat -t sshb-test-ban
           # The ban must be an nftables entry too (set name depends on the
           # action, so grep the whole ruleset). The ban is gone after the
           # rollback, so the evidence is logged here for the verify step.
           sleep 1
           if nft list ruleset 2>/dev/null | grep -qF "${ip}"; then
-            echo "sshb-test-ban: nft ruleset contains ${ip}" | systemd-cat -t sshb-test-ban
+            echo "sshb-test-ban: ts=$(date +%s.%N) nft ruleset contains ${ip}" | systemd-cat -t sshb-test-ban
           else
-            echo "sshb-test-ban: nft ruleset does NOT contain ${ip}" | systemd-cat -t sshb-test-ban -p err
+            echo "sshb-test-ban: ts=$(date +%s.%N) nft ruleset does NOT contain ${ip}" | systemd-cat -t sshb-test-ban -p err
           fi
+          jailline="$(fail2ban-client status sshd 2>&1 | grep -E 'Currently banned|Total banned' | tr -s ' \t\n' ' ' | cut -c1-120)"
+          echo "sshb-test-ban: ts=$(date +%s.%N) jail status: ${jailline}" | systemd-cat -t sshb-test-ban
         dest: /usr/local/sbin/sshb-test-ban
         owner: root
         group: root
@@ -336,9 +351,16 @@
       ansible.builtin.command: fail2ban-client set sshd banip 203.0.113.77
       changed_when: true
 
+    # Deferred: the facts below are asserted in the verify play, after the
+    # evidence is written. ban_failed stays false unless the proof was the
+    # failing task.
     - name: Expect the fresh-login proof to fail
       ansible.builtin.set_fact:
         sshb_rb_ban_failed: false
+        sshb_rb_a_failed_task: ""
+        sshb_rb_a_failed_msg: ""
+        sshb_rb_a_rescue_epoch: ""
+        sshb_rb_a_apply_start_epoch: "{{ lookup('ansible.builtin.pipe', 'date +%s') }}"
 
     - name: Apply a jail that does not exempt the controller
       block:
@@ -354,27 +376,13 @@
             sshb_fail2ban_maxretry: 1
             sshb_test_pre_proof_command: "/usr/local/sbin/sshb-test-ban {{ sshb_rb_controller_ip }}"
       rescue:
-        - name: Assert the failure came from the fresh-login proof
-          ansible.builtin.assert:
-            that:
-              - ansible_failed_task.name is search("brand-new SSH login")
-            fail_msg: >-
-              The apply failed, but not in the fresh-login proof. Failed task:
-              {{ ansible_failed_task.name }}; result: {{ ansible_failed_result | to_json }}
-            success_msg: "Expected failure: the controller was banned, so the fresh-login proof failed."
-
-        - name: Remember that the proof failed
+        # Record only; the assertion on the failed task is deferred (verify play).
+        - name: Record what failed and when
           ansible.builtin.set_fact:
-            sshb_rb_ban_failed: true
-
-    - name: Assert the apply failed instead of committing
-      ansible.builtin.assert:
-        that:
-          - sshb_rb_ban_failed | bool
-        fail_msg: >-
-          The apply did not fail its fresh-login proof: the ban did not land
-          before the proof (or the jail was never loaded). Check
-          'journalctl -t sshb-test-ban' on the host and run the case again.
+            sshb_rb_a_failed_task: "{{ ansible_failed_task.name }}"
+            sshb_rb_a_failed_msg: "{{ (ansible_failed_result.msg | default('') | string | trim)[:400] }}"
+            sshb_rb_a_rescue_epoch: "{{ lookup('ansible.builtin.pipe', 'date +%s') }}"
+            sshb_rb_ban_failed: "{{ ansible_failed_task.name is search('brand-new SSH login') }}"
 
 - name: Verify the ban recovery (case A)
   hosts: all
@@ -406,6 +414,146 @@
       register: sshb_rb_ban_log
       changed_when: false
       become: true
+
+    # Evidence (case A). Every command is read-only and may not fail the play:
+    # the deferred assertions below decide the result. The file is written on
+    # the controller, redacted: the controller address becomes <controller>,
+    # any other IPv4 address becomes <ip>, journal host fields are removed.
+    - name: Read the ban helper journal with timestamps
+      ansible.builtin.shell: |
+        set -o pipefail
+        journalctl -t sshb-test-ban --no-pager -o short-iso-precise | sed -E 's/^([^ ]+) [^ ]+ /\1 /'
+      args:
+        executable: /bin/bash
+      register: sshb_rb_ev_ban
+      changed_when: false
+      failed_when: false
+      become: true
+
+    - name: Read the rollback and fail2ban event journals
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "--- sshb-rollback journal (last 40)"
+        journalctl -t sshb-rollback --no-pager -o short-iso-precise | sed -E 's/^([^ ]+) [^ ]+ /\1 /' | tail -n 40
+        echo "--- fail2ban journal (ban/ignore/unban/restart/start/stop, last 30)"
+        journalctl -u fail2ban --no-pager -o short-iso-precise | sed -E 's/^([^ ]+) [^ ]+ /\1 /' | grep -iE 'ban|ignore|unban|restart|start|stop' | tail -n 30
+      args:
+        executable: /bin/bash
+      register: sshb_rb_ev_journals
+      changed_when: false
+      failed_when: false
+      become: true
+
+    - name: Read the rollback timing state
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "snapshot (armed at, UTC name): $(basename "$(cat /var/backups/steadyharden/ssh/LATEST)")"
+        systemctl show -p ActiveEnterTimestamp,Result sshb-rollback-boot
+        echo "--- timers"
+        systemctl list-timers --all --no-pager | grep -i sshb
+        echo "--- vm date -u"
+        date -u +%FT%T
+      args:
+        executable: /bin/bash
+      register: sshb_rb_ev_timing
+      changed_when: false
+      failed_when: false
+      become: true
+
+    - name: Read the accepted SSH logins
+      ansible.builtin.shell: |
+        set -o pipefail
+        journalctl -u ssh -u sshd --no-pager -o short-iso-precise | grep Accepted | tail -n 8 \
+          | sed -E 's/^([^ ]+) [^ ]+ /\1 /; s/ssh2: .*/ssh2/'
+      args:
+        executable: /bin/bash
+      register: sshb_rb_ev_accepted
+      changed_when: false
+      failed_when: false
+      become: true
+
+    - name: Read the nftables and fail2ban state
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "--- nft tables"
+        nft list tables
+        echo "ruleset lines with the controller address: $(nft list ruleset | grep -cF "${SHB_EV_CTRL}")"
+        echo "--- fail2ban sshd banaction"
+        fail2ban-client get sshd banaction
+      args:
+        executable: /bin/bash
+      environment:
+        SHB_EV_CTRL: "{{ sshb_rb_controller_ip }}"
+      register: sshb_rb_ev_nft
+      changed_when: false
+      failed_when: false
+      become: true
+
+    - name: Read whether the controller is in the effective ignore list
+      ansible.builtin.shell: |
+        set -o pipefail
+        fail2ban-client get sshd ignoreip | grep -qF "${SHB_EV_CTRL}" && echo yes || echo no
+      args:
+        executable: /bin/bash
+      environment:
+        SHB_EV_CTRL: "{{ sshb_rb_controller_ip }}"
+      register: sshb_rb_ev_ignore
+      changed_when: false
+      failed_when: false
+      become: true
+
+    - name: Write the redacted case A evidence file on the controller
+      ansible.builtin.copy:
+        dest: "/tmp/a10-r39-caseA-{{ inventory_hostname }}.txt"
+        mode: "0600"
+        content: "{{ sshb_rb_ev_text | regex_replace(sshb_rb_ev_ctrl_re, '<controller>') | regex_replace(sshb_rb_ev_any_ip_re, '<ip>') }}\n"
+      vars:
+        sshb_rb_ev_ctrl_re: "{{ sshb_rb_controller_ip | regex_escape }}"
+        sshb_rb_ev_any_ip_re: "([0-9]{1,3}[.]){3}[0-9]{1,3}"
+        sshb_rb_ev_delta: >-
+          {{ ((sshb_rb_a_rescue_epoch | int) - (sshb_rb_a_apply_start_epoch | int))
+          if (sshb_rb_a_rescue_epoch | string) != '' else 'n/a (apply did not fail)' }}
+        sshb_rb_ev_text: |-
+          platform: {{ inventory_hostname }}
+          apply_start_epoch: {{ sshb_rb_a_apply_start_epoch }}
+          rescue_epoch: {{ sshb_rb_a_rescue_epoch | default('') }}
+          delta_seconds: {{ sshb_rb_ev_delta }}
+          failed_task: {{ sshb_rb_a_failed_task | default('') }}
+          failed_msg: {{ sshb_rb_a_failed_msg | default('') | replace('\n', ' ') }}
+          ban_failed (failing task was the proof): {{ sshb_rb_ban_failed }}
+          --- sshb-test-ban journal
+          {{ sshb_rb_ev_ban.stdout | default('') }}
+          {{ sshb_rb_ev_journals.stdout | default('') }}
+          --- rollback timing
+          {{ sshb_rb_ev_timing.stdout | default('') }}
+          --- accepted logins (source redacted, key fingerprint removed)
+          {{ sshb_rb_ev_accepted.stdout | default('') }}
+          {{ sshb_rb_ev_nft.stdout | default('') }}
+          CONTROLLER_IN_IGNOREIP={{ sshb_rb_ev_ignore.stdout | default('no') | trim }}
+      delegate_to: localhost
+      become: false
+      diff: false
+
+    # Deferred from the apply play so the evidence above exists even when
+    # these fail. Same conditions as before; nothing is ignored.
+    - name: Assert the failure came from the fresh-login proof
+      ansible.builtin.assert:
+        that:
+          - sshb_rb_a_failed_task is search("brand-new SSH login")
+        fail_msg: >-
+          The apply failed, but not in the fresh-login proof. Failed task:
+          {{ sshb_rb_a_failed_task }}; result: {{ sshb_rb_a_failed_msg }}
+          (evidence: /tmp/a10-r39-caseA-{{ inventory_hostname }}.txt on the controller)
+        success_msg: "Expected failure: the controller was banned, so the fresh-login proof failed."
+
+    - name: Assert the apply failed instead of committing
+      ansible.builtin.assert:
+        that:
+          - sshb_rb_ban_failed | bool
+        fail_msg: >-
+          The apply did not fail its fresh-login proof: the ban did not land
+          before the proof (or the jail was never loaded). Check
+          'journalctl -t sshb-test-ban' on the host and run the case again.
 
     - name: Assert the controller really was banned inside the armed window
       ansible.builtin.assert:

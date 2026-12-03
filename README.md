@@ -153,7 +153,9 @@ transaction and the fresh-login proof.
   the fresh-login proof) is skipped, so a check run cannot tell you whether
   the real run will pass those steps. The planning probes do run in check
   mode (`tasks/plan.yml`), but they use `diff: false`, so `--diff` does not
-  print SSH configuration content for them. A check run does not preview or
+  print SSH configuration content for them. The task that writes the local
+  fact file also uses `diff: false`, so `--diff` does not print fields an
+  operator added to an existing fact file. A check run does not preview or
   validate the complete staged candidate: the `sshd -t` of the full candidate
   is skipped.
 
@@ -326,13 +328,14 @@ tunnel through the host stop working: `ssh -J` / `ProxyJump` through this
 host, `ssh -L` and `ssh -R` port forwards, and VS Code Remote SSH (it sets
 up a forwarded connection to its server). To allow them, override the
 variable. `"local"` is enough for `ProxyJump` and for most VS Code Remote SSH
-use; use `"yes"` only if you also need remote (`-R`) forwards:
+use. The values are `"local"` (`-L` only), `"remote"` (`-R` only) and `"yes"`
+(both); use `"yes"` only if you need both kinds of forward:
 
 ```yaml
 - role: steadyharden.ssh_baseline
   vars:
     sshb_admin_users: [deploy]
-    sshb_allow_tcp_forwarding: local   # or "yes" to allow -R as well
+    sshb_allow_tcp_forwarding: local   # "remote" for -R only, "yes" for -L and -R
 ```
 
 A bastion host that others jump through needs this override on the bastion.
@@ -535,7 +538,7 @@ is `none` or `rolled-back`:
 | `none` | No transaction in flight. | The run continues. |
 | `pending` | The rollback timer is armed. | Wait for it to fire and finish, then run the role again. |
 | `running` | The transaction lock is busy or the rollback service is busy. | Wait for it to finish. |
-| `rolled-back` | A rollback completed; the host is on the snapshot's state. | The run continues. A rerun may find the host already converged and skip a new transaction. |
+| `rolled-back` | A rollback completed: the SSH files and sshd are restored. fail2ban recovery is best effort; a failure there is logged and does not change this status. | The run continues. A rerun may find the host already converged and skip a new transaction. |
 | `rollback-failed` | A rollback started and did not finish; the host may be half restored. | Read the journal and repair by hand, or run the script again with the snapshot named in `ACTIVE`. |
 | `unresolved` | A transaction is recorded but no timer is armed (for example a reboot lost the transient timer and the boot unit did not run or failed). | Restore with `sshb-rollback <snapshot>`, then run the role again. |
 
