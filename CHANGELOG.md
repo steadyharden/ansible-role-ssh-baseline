@@ -19,6 +19,11 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 
 ### Fixed
 
+- Preflight: the admin `authorized_keys` check now follows symlinks and requires a regular, non-empty file, so a dangling symlink or a directory no longer passes. The failure message is unchanged.
+- Harness: the proxmox scenarios label successful loop items with the VM name only, so guest IPs and VM IDs are not printed in passing runs.
+- Docs: `sshb_fail2ban_ignoreip` default comment now says the addresses are exempt from automatic bans by the role-managed SSH jail. Harness docs list the Ubuntu listener check's process-name counting as a known limitation.
+- Note: older entries in this changelog describe superseded pre-release behavior.
+
 - Preflight: the SSH port-mismatch failure no longer lists the ports sshd uses; it points to `sshd -T | grep -i ^port` on the host.
 - APT refresh: the retry loop now runs inside one shell command, so a failed refresh ends with the exit-code message instead of a censored task failure.
 - Docs: a fail2ban-only rollback apply skips the SSH restart and listener check.

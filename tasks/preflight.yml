@@ -75,6 +75,7 @@
 - name: Check each admin user's authorized_keys file
   ansible.builtin.stat:
     path: "{{ item.stdout.split(':')[5] }}/.ssh/authorized_keys"
+    follow: true
   register: sshb_admin_keys
   no_log: true
   loop: "{{ sshb_admin_passwd.results }}"
@@ -84,12 +85,14 @@
 
 # Reduce the stat results to user name and a boolean so the assertion below
 # cannot print account records or home paths.
-- name: Summarize which admin users have a non-empty authorized_keys file
+- name: Summarize which admin users have a non-empty regular authorized_keys file
   ansible.builtin.set_fact:
     sshb_admin_key_summary: >-
       {{ sshb_admin_key_summary | default([]) +
          [{'user': item.item.item,
-           'key_present': (item.stat.exists | bool) and (item.stat.size | default(0) | int > 0)}] }}
+           'key_present': (item.stat.exists | bool)
+                           and (item.stat.isreg | default(false) | bool)
+                           and (item.stat.size | default(0) | int > 0)}] }}
   loop: "{{ sshb_admin_keys.results }}"
   loop_control:
     index_var: sshb_idx

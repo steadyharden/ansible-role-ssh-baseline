@@ -192,6 +192,8 @@ Docker only); it stays a local/owner-run proof.
 
 ## Known limitations
 
+- The Ubuntu listener assertion counts distinct process names, not PIDs, so
+  several `sshd` processes listening on the port would still pass.
 - The unattended-upgrades origin check reads the dry-run output and only
   checks that an exit code exists, so it can pass if the expected origin text
   was printed before a failed or timed-out dry run.

@@ -85,7 +85,7 @@
       register: sshb_vmid_lookup
       loop: "{{ sshb_platforms }}"
       loop_control:
-        label: "molecule-{{ item.name }} ({{ item.vmid }})"
+        label: "molecule-{{ item.name }}"
 
     - name: Refuse to touch a VMID that is already in use
       # The harness only configures VMs it clones itself. An occupied VMID
@@ -101,7 +101,7 @@
         success_msg: "VMID {{ item.item.vmid }} is free."
       loop: "{{ sshb_vmid_lookup.results }}"
       loop_control:
-        label: "{{ item.item.vmid }}"
+        label: "molecule-{{ item.item.name }}"
 
     - name: Clone the template into the test pool
       # vmid is the SOURCE template VMID; the module requires clone but
@@ -155,7 +155,7 @@
       register: sshb_owned_lookup
       loop: "{{ sshb_platforms }}"
       loop_control:
-        label: "molecule-{{ item.name }} ({{ item.vmid }})"
+        label: "molecule-{{ item.name }}"
 
     - name: Assert every clone carries the owner tag and is in the test pool
       # Destroy only removes VMs that pass this same check.
@@ -169,7 +169,7 @@
           {{ sshb_pool }}. It is not started; the harness will not manage it.
       loop: "{{ sshb_owned_lookup.results }}"
       loop_control:
-        label: "{{ item.item.vmid }}"
+        label: "molecule-{{ item.item.name }}"
 
     - name: Start the VM
       community.proxmox.proxmox_kvm:
@@ -193,7 +193,7 @@
       ignore_errors: true
       loop: "{{ sshb_platforms }}"
       loop_control:
-        label: "molecule-{{ item.name }} ({{ item.address }})"
+        label: "molecule-{{ item.name }}"
 
     - name: Reboot the VM once when the first-boot network setup did not settle
       # Ubuntu 26.04 first-boot race: dracut's zzzz-dracut-default.network
@@ -213,7 +213,7 @@
       when: item.failed
       loop: "{{ sshb_ssh_banner_wait.results }}"
       loop_control:
-        label: "molecule-{{ item.item.name }} ({{ item.item.address }})"
+        label: "molecule-{{ item.item.name }}"
 
     - name: Wait for sshd to answer on the SSH port after the reboot
       ansible.builtin.wait_for:
@@ -228,7 +228,7 @@
       when: item.failed
       loop: "{{ sshb_ssh_banner_wait.results }}"
       loop_control:
-        label: "molecule-{{ item.item.name }} ({{ item.item.address }})"
+        label: "molecule-{{ item.item.name }}"
 
     - name: Wait for cloud-init to finish on the VM
       # The SSH banner comes up before cloud-init completes; converging
@@ -251,7 +251,7 @@
       failed_when: "sshb_cloud_init_wait.stdout is not search('status: (degraded )?(done|error)')"
       loop: "{{ sshb_platforms }}"
       loop_control:
-        label: "molecule-{{ item.name }} ({{ item.address }})"
+        label: "molecule-{{ item.name }}"
 
     - name: Collect cloud-init error context from VMs that did not finish done
       # Read-only. SHB_EL=1 is printed only on dnf-based EL/Amazon Linux
@@ -275,7 +275,7 @@
       no_log: true  # the captured log tail stays out of Ansible output
       loop: "{{ sshb_ci_pending }}"
       loop_control:
-        label: "molecule-{{ item.name }} ({{ item.address }})"
+        label: "molecule-{{ item.name }}"
 
     - name: Pick the VMs that show the EL first-boot dnf upgrade skew
       # Needs an EL/dnf platform, a package_upgrade / dnf upgrade trace and a
@@ -325,7 +325,7 @@
       failed_when: false
       loop: "{{ sshb_ci_skew }}"
       loop_control:
-        label: "molecule-{{ item.name }} ({{ item.address }})"
+        label: "molecule-{{ item.name }}"
 
     - name: Log what dnf skipped during the --nobest upgrade
       # The full output stays in the registered result (-vv shows it).

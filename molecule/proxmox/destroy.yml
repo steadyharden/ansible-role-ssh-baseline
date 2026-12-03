@@ -48,7 +48,7 @@
       register: sshb_vm_lookup
       loop: "{{ molecule_yml.platforms }}"
       loop_control:
-        label: "molecule-{{ item.name }} ({{ item.vmid }})"
+        label: "molecule-{{ item.name }}"
 
     - name: Pick only the VMs this harness created
       # Owned = exists, carries the harness tag and sits in the test pool.
@@ -66,7 +66,7 @@
              and item.proxmox_vms[0].pool | default('') == sshb_pool }}
       loop: "{{ sshb_vm_lookup.results }}"
       loop_control:
-        label: "molecule-{{ item.item.name }} ({{ item.item.vmid }})"
+        label: "molecule-{{ item.item.name }}"
 
     - name: Report VMs that were left alone
       ansible.builtin.debug:
@@ -75,7 +75,7 @@
           (no {{ sshb_owner_tag }} tag or not in pool {{ sshb_pool }}); it was not touched.
       loop: "{{ sshb_skipped | default([]) }}"
       loop_control:
-        label: "{{ item.vmid }}"
+        label: "molecule-{{ item.name }}"
 
     - name: Hard-stop the VM
       # failed_when: false so a VM that is already gone does not abort the
