@@ -83,3 +83,6 @@
     owner: root
     group: root
     mode: "0644"
+    # The fact file is role-owned: a changed file is backed up next to it with
+    # a "~" name, which Ansible does not load as a fact.
+    backup: true

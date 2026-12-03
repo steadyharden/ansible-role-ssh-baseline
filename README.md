@@ -63,8 +63,11 @@ transaction and the fresh-login proof.
   `/var/backups/steadyharden/ssh/` (timestamp plus a random suffix; an
   existing snapshot is never reused or merged). It holds `sshd_config`,
   `sshd_config.d`, the `ssh.socket` artifacts when the run switches them and,
-  only when the run touches fail2ban, the fail2ban jail plus whether it was
-  running and enabled. A
+  when `sshb_fail2ban_enabled` is true (every SSH transaction then, whether or
+  not fail2ban itself changes), the fail2ban jail file, whether the service
+  was running and enabled, and the bans in place. If that transaction rolls
+  back, recovery removes only the bans added since the snapshot (plus the
+  controller's own address) and restores the recorded service state. A
   `COMPLETE` marker is written last; the rollback refuses a snapshot
   without it. `LATEST` points at the newest complete, armed snapshot and
   `ACTIVE` at the transaction still in flight; both hold the canonical
@@ -569,6 +572,11 @@ If you hit a problem, please open a GitHub issue with the failure output
 
 ## Known limitations
 
+- The role owns `/etc/ansible/facts.d/steadyharden_ssh.fact` and rewrites it
+  with its own fields (`managed_by`, `role_version`, `configured_at`,
+  `settings_sha256`); fields added by an operator are not kept. When the
+  content changes, the previous file is backed up next to it with a `~`
+  backup name, which Ansible does not load as a fact.
 - If only the owner or mode of a managed drop-in or of the fail2ban jail file
   has drifted, each run reports a change but does not correct it; fix the
   permissions by hand. (The plan step sees the owner/mode difference and

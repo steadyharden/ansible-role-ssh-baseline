@@ -19,6 +19,8 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 
 ### Fixed
 
+- Docs: the SSH snapshot description now matches the code: with fail2ban enabled, every SSH transaction records the jail file, the service's running and enabled state and the existing bans, and a rollback removes only the bans added since, then restores that state.
+- Local fact: the role-owned `steadyharden_ssh.fact` is rewritten with the role's fields only; a changed file is now backed up next to it (`~` backup name, not loaded as a fact) instead of being overwritten without a copy.
 - Preflight: the admin `authorized_keys` check now follows symlinks and requires a regular, non-empty file, so a dangling symlink or a directory no longer passes. The failure message is unchanged.
 - Harness: the proxmox scenarios label successful loop items with the VM name only, so guest IPs and VM IDs are not printed in passing runs.
 - Docs: `sshb_fail2ban_ignoreip` default comment now says the addresses are exempt from automatic bans by the role-managed SSH jail. Harness docs list the Ubuntu listener check's process-name counting as a known limitation.

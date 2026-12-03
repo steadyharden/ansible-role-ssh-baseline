@@ -192,6 +192,8 @@ Docker only); it stays a local/owner-run proof.
 
 ## Known limitations
 
+- Failure results of the harness can expose lab addressing through command
+  arguments and connection errors; review and redact them before sharing.
 - The Ubuntu listener assertion counts distinct process names, not PIDs, so
   several `sshd` processes listening on the port would still pass.
 - The unattended-upgrades origin check reads the dry-run output and only
