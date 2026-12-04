@@ -1598,6 +1598,12 @@
             group: root
             mode: "0644"
 
+        - name: Note whether the managed fail2ban jail exists before the manual restore
+          ansible.builtin.stat:
+            path: /etc/fail2ban/jail.d/steadyharden.local
+            follow: false
+          register: sshb_rb_c_jail_before
+
         - name: Restore the case C snapshot by hand
           ansible.builtin.command: "/usr/local/sbin/sshb-rollback {{ sshb_rb_snap_c }}"
           register: sshb_rb_c_manual
@@ -1610,6 +1616,9 @@
             echo "mode=$(stat -c %a "$d")"
             echo "kept=$([ -f "$d/sshd_config.d/98-sshb-prerestore-test.conf" ] && echo yes || echo no)"
             echo "live=$([ -e /etc/ssh/sshd_config.d/98-sshb-prerestore-test.conf ] && echo yes || echo no)"
+            echo "manifest=$([ -f "$d/MANIFEST" ] && stat -c %a "$d/MANIFEST" || echo none)"
+            echo "jail_copy=$([ -e "$d/fail2ban/steadyharden.local" ] || [ -L "$d/fail2ban/steadyharden.local" ] && echo yes || echo no)"
+            echo "marker=$([ -e /etc/ssh/.sshb-restore/MANUAL ] && echo yes || echo no)"
             echo "latest_is_snapshot=$(case "$(cat /var/backups/steadyharden/ssh/LATEST)" in */pre-restore-*) echo no ;; *) echo yes ;; esac)"
           args:
             executable: /bin/bash
@@ -1623,6 +1632,14 @@
               - sshb_rb_c_prerestore.stdout is search("kept=yes")
               - sshb_rb_c_prerestore.stdout is search("live=no")
               - sshb_rb_c_prerestore.stdout is search("latest_is_snapshot=yes")
+              # the archive carries a 0600 manifest, and the jail copy when the
+              # managed jail file existed before the manual restore
+              - sshb_rb_c_prerestore.stdout is search("manifest=600")
+              - >-
+                not (sshb_rb_c_jail_before.stat.exists | default(false))
+                or sshb_rb_c_prerestore.stdout is search("jail_copy=yes")
+              # no manual-restore marker once the archive succeeded
+              - sshb_rb_c_prerestore.stdout is search("marker=no")
             fail_msg: "The pre-restore backup is wrong: {{ sshb_rb_c_prerestore.stdout }}"
 
     - name: Assert the reboot case left nftables.service not enabled

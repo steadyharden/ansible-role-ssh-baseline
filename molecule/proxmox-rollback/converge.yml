@@ -19,6 +19,153 @@
 # for any other failing task. This file is the only place a failure is
 # intentionally absorbed; the role's safeguards are untouched.
 
+- name: Refuse a socket-activated host whose ssh.socket listens on another port
+  # Runs BEFORE the baseline because the refusal only applies while ssh.socket
+  # is still enabled (the baseline switches it to ssh.service). Ubuntu 24.04
+  # only: that is where ssh.socket is the stock listener. The drop-in changes
+  # the merged unit that `systemctl show` reports after daemon-reload; the
+  # running socket is never restarted, so it keeps listening on 22 and the
+  # controller's connection is untouched. The cleanup always removes the
+  # drop-in and checks the unit reports port 22 again.
+  hosts: all
+  become: true
+  tasks:
+    - name: Run the socket-port refusal case on Ubuntu 24.04 only
+      when:
+        - ansible_distribution == "Ubuntu"
+        - ansible_distribution_version == "24.04"
+      block:
+        - name: Learn the controller address and the fail2ban exemption for it
+          ansible.builtin.include_tasks: tasks/controller_ip.yml
+
+        - name: Check that ssh.socket is enabled, so the refusal can apply
+          ansible.builtin.command: systemctl is-enabled ssh.socket  # noqa: command-instead-of-module
+          register: sshb_rb_sock_enabled
+          changed_when: false
+          failed_when: sshb_rb_sock_enabled.stdout != "enabled"
+
+        - name: Record the host state before the refused apply
+          ansible.builtin.shell: |
+            set -o pipefail
+            root=/var/backups/steadyharden/ssh
+            echo "latest=$(cat "$root/LATEST" 2>/dev/null)"
+            echo "snapshots=$(find "$root" -maxdepth 1 -name '2*' 2>/dev/null | wc -l)"
+            echo "stages=$(find "$root" -maxdepth 1 -name 'stage.*' 2>/dev/null | wc -l)"
+            echo "sshd_config=$(sha256sum /etc/ssh/sshd_config | cut -d' ' -f1)"
+            echo "dropin=$(ls /etc/ssh/sshd_config.d | sha256sum | cut -d' ' -f1)"
+            echo "socket=$(systemctl is-enabled ssh.socket) $(systemctl is-active ssh.socket)"
+            echo "timer=$(systemctl show -p ActiveState --value sshb-rollback.timer)"
+          args:
+            executable: /bin/bash
+          register: sshb_rb_sock_before
+          changed_when: false
+
+        - name: Expect the refusal
+          ansible.builtin.set_fact:
+            sshb_rb_sock_refused: false
+
+        - name: Apply the role while ssh.socket has a ListenStream override
+          block:
+            - name: Check whether the ssh.socket drop-in directory exists already
+              ansible.builtin.stat:
+                path: /etc/systemd/system/ssh.socket.d
+              register: sshb_rb_sock_dir
+
+            - name: Create the ssh.socket drop-in directory when it is missing
+              ansible.builtin.file:
+                path: /etc/systemd/system/ssh.socket.d
+                state: directory
+                owner: root
+                group: root
+                mode: "0755"
+
+            - name: Add a ssh.socket drop-in that listens on another port
+              ansible.builtin.copy:
+                dest: /etc/systemd/system/ssh.socket.d/sshb-test-port.conf
+                content: "[Socket]\nListenStream=\nListenStream=2222\n"
+                owner: root
+                group: root
+                mode: "0644"
+
+            - name: Reload systemd so the merged socket unit reports the drop-in
+              ansible.builtin.systemd_service:
+                daemon_reload: true
+
+            - name: Apply the role
+              ansible.builtin.include_role:
+                name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+              vars:
+                sshb_fail2ban_ignoreip: "{{ sshb_rb_ignoreip }}"
+          rescue:
+            - name: Assert the refusal came from the ssh.socket port check
+              ansible.builtin.assert:
+                that:
+                  - ansible_failed_task.name is search("ssh.socket port that differs")
+                  - ansible_failed_result | to_json is search("ssh.socket listens on a port other than the configured SSH port")
+                fail_msg: >-
+                  The apply failed, but not in the ssh.socket port check. Failed task:
+                  {{ ansible_failed_task.name }}
+                success_msg: "Refused by the ssh.socket port check before anything changed."
+
+            - name: Remember that the role refused
+              ansible.builtin.set_fact:
+                sshb_rb_sock_refused: true
+          always:
+            - name: Remove the ssh.socket test drop-in
+              ansible.builtin.file:
+                path: /etc/systemd/system/ssh.socket.d/sshb-test-port.conf
+                state: absent
+
+            - name: Remove the drop-in directory again when this test created it
+              ansible.builtin.command: rmdir /etc/systemd/system/ssh.socket.d
+              changed_when: true
+              when: not (sshb_rb_sock_dir.stat.exists | default(true))
+
+            - name: Reload systemd after removing the drop-in
+              ansible.builtin.systemd_service:
+                daemon_reload: true
+
+            - name: Check that ssh.socket reports port 22 again
+              ansible.builtin.command: systemctl show ssh.socket -p Listen --value  # noqa: command-instead-of-module
+              register: sshb_rb_sock_listen
+              changed_when: false
+              failed_when: sshb_rb_sock_listen.stdout is search("2222")
+
+        - name: Assert the role refused the other-port socket
+          ansible.builtin.assert:
+            that:
+              - sshb_rb_sock_refused | bool
+            fail_msg: "The role accepted an ssh.socket that listens on another port."
+
+        - name: Record the host state after the refused apply
+          ansible.builtin.shell: |
+            set -o pipefail
+            root=/var/backups/steadyharden/ssh
+            echo "latest=$(cat "$root/LATEST" 2>/dev/null)"
+            echo "snapshots=$(find "$root" -maxdepth 1 -name '2*' 2>/dev/null | wc -l)"
+            echo "stages=$(find "$root" -maxdepth 1 -name 'stage.*' 2>/dev/null | wc -l)"
+            echo "sshd_config=$(sha256sum /etc/ssh/sshd_config | cut -d' ' -f1)"
+            echo "dropin=$(ls /etc/ssh/sshd_config.d | sha256sum | cut -d' ' -f1)"
+            echo "socket=$(systemctl is-enabled ssh.socket) $(systemctl is-active ssh.socket)"
+            echo "timer=$(systemctl show -p ActiveState --value sshb-rollback.timer)"
+          args:
+            executable: /bin/bash
+          register: sshb_rb_sock_after
+          changed_when: false
+
+        - name: Assert the refusal changed nothing (no snapshot, no timer, same config)
+          ansible.builtin.assert:
+            that:
+              - sshb_rb_sock_after.stdout == sshb_rb_sock_before.stdout
+              - sshb_rb_sock_after.stdout is search("stages=0")
+              - sshb_rb_sock_after.stdout is search("timer=inactive")
+            fail_msg: |-
+              The refused apply changed the host.
+              before:
+              {{ sshb_rb_sock_before.stdout }}
+              after:
+              {{ sshb_rb_sock_after.stdout }}
+
 - name: Converge the good baseline
   hosts: all
   become: true

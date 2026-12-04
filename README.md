@@ -70,8 +70,8 @@ transaction and the fresh-login proof.
   not fail2ban itself changes), the fail2ban jail file, whether the service
   was running and enabled, and the bans in place. If that transaction rolls
   back, recovery removes only the bans added since the snapshot (plus the
-  controller's own address) and returns fail2ban to the state recorded in the snapshot: it restores the
-  jail file, then restarts the service if it was running, or stops it if it
+  controller's own address), restores the
+  jail file from the snapshot, then restarts the service if it was running, or stops it if it
   was not. If it was not enabled, recovery disables it; a service that was
   enabled before is not explicitly re-enabled by recovery, and enablement is
   best effort. A
@@ -123,7 +123,8 @@ transaction and the fresh-login proof.
   restores exactly that snapshot. The pending check (under a lock shared
   with the rollback) runs before each stage of the apply script (socket
   switch, publish, fail2ban, restart and some inner steps), before the
-  commit, and in the role before the test-only hook. It does not run during
+  commit, and in the role only when the test-only hook
+  (`sshb_test_pre_proof_command`) is configured. It does not run during
   the fresh-login probe. The role then drops its own connection, proves a
   *fresh* login works and commits; only the commit disarms the timer. If
   anything fails before the commit, the timer restores the snapshot on a
@@ -147,7 +148,9 @@ transaction and the fresh-login proof.
   effort: links outside `/etc/systemd/system`, deeper than the search depth, or
   created while the transaction is running are not covered. With `sshb_socket_activation: keep`, or when
   the socket is not enabled, nothing is switched; sshd is restarted only when
-  the run publishes SSH changes, and an active socket can take the
+  the run publishes SSH changes (an actual socket switch stops and starts
+  `ssh.service` even when no SSH file changes, and the later restart is
+  conditional on the publication), and an active socket can take the
   banner-only listener check instead of the "sshd owns the port" check.
 - **Distro-aware.** Service names, fail2ban backends, and update mechanisms
   are handled per OS family. On Rocky/Alma, ciphers and MACs stay with
@@ -247,7 +250,7 @@ table below before the first run.
 | Variable | Default | Description |
 |---|---|---|
 | `sshb_admin_users` | `[]` | Admin users that must already exist with an SSH key; required, must be non-empty. |
-| `sshb_port` | `22` | TCP port sshd listens on. Must equal the current port — the role refuses an in-place port change (see preflight), because the fresh-login proof and rollback cannot safely cover it. |
+| `sshb_port` | `22` | TCP port sshd listens on. Must equal the port sshd currently listens on: the role refuses a run when `sshb_port` differs from it, and on socket-activated Ubuntu (ssh.socket enabled) also when any ssh.socket `ListenStream` port differs from `sshb_port` (align them, or switch to ssh.service, first). The fresh-login proof and rollback cannot safely cover an in-place port change. |
 | `sshb_permit_root_login` | `no` | Permit root login: `"no"`, `"prohibit-password"`, or `"yes"`. |
 | `sshb_password_authentication` | `false` | Allow password authentication. |
 | `sshb_kbd_interactive_authentication` | `false` | Allow keyboard-interactive (PAM) authentication. |
@@ -490,8 +493,9 @@ effort. In outline, it:
 
 - puts the fail2ban jail back (or removes it if it did not exist before),
   unbans, best effort, addresses banned since the snapshot and the
-  controller's own address when known, and restores fail2ban's previous
-  running/enabled state. This runs as a separate process with its own
+  controller's own address when known, and restarts or stops fail2ban
+  according to whether it was running, and disables it if it was not enabled
+  (a service that was enabled is not re-enabled). This runs as a separate process with its own
   timeout, so a stuck fail2ban should not stop the sshd restore, though it
   can delay it;
 - stages the snapshot's `sshd_config` and `sshd_config.d` next to the live
@@ -597,17 +601,34 @@ but updating `LATEST` is best effort and can fail, so it can name an older
 snapshot or be missing; do not rely on it when you are recovering from a
 lockout.
 
-When you restore a snapshot by hand (you name it), the configuration that the
-restore replaces (the live `sshd_config` and drop-in directory, which can be
-newer than any snapshot) is kept at `<sshb_backup_root>/pre-restore-<UTC
-timestamp>` (a `.N` suffix if that name exists), mode `0700`, with the files'
-own modes unchanged. The role never deletes it and it is not a snapshot (the
-helper refuses it as an argument and `LATEST` never points at it); delete it by
-hand once you have checked the restored SSH. It holds a copy of `/etc/ssh`
-configuration, so it adds a few kilobytes per manual restore. If the copy
-cannot be made, the replaced files stay in `/etc/ssh/.sshb-restore/trash` and
-the restore carries on. A rollback started by the timer or the boot unit
-replaces the role's own failed change and does not keep that copy.
+When you restore a snapshot by hand (you name it, or run it with no argument
+so it uses `LATEST`), the state that the restore replaces is kept at
+`<sshb_backup_root>/pre-restore-<UTC timestamp>` (a `.N` suffix if that name
+exists), mode `0700`, with the files' own modes unchanged. It holds the live
+`sshd_config` and drop-in directory (which can be newer than any snapshot)
+and, where they exist, the managed fail2ban jail (`fail2ban/`), and, when the
+restore reverts an `ssh.socket` switch, the `ssh.socket` drop-ins
+(`socket/`) and the `ssh.socket` / `ssh.service` enablement and mask links
+(`enablement/`), all copied before the restore changes them. A `MANIFEST`
+file (mode `0600`) lists them. The role never deletes it and it is not a
+snapshot (the helper refuses it as an argument and `LATEST` never points at
+it); delete it by hand once you have checked the restored SSH. It adds a few
+kilobytes per manual restore. The copy is made in a hidden
+`.pre-restore-tmp.*` directory, compared, synced and renamed into place before
+the retained files are removed; if a `.pre-restore-tmp.*` is left behind (an
+interrupted restore) the next manual restore logs a WARN, because it may hold
+a previous archive, and never deletes it.
+
+While a manual restore runs, a `MANUAL` marker (mode `0600`, written durably
+before anything is changed) sits in `/etc/ssh/.sshb-restore`. It is removed
+only after the archive is in place. A timer or boot rollback that finds the
+marker (the manual run was interrupted, or its archive failed) keeps the
+retained files and archives them instead of dropping them. If the archive copy
+fails, the retained files stay in `/etc/ssh/.sshb-restore/trash`, the marker
+stays and the restore carries on; copy `trash` elsewhere before running
+another restore, because the fixed work directory keeps the oldest retained
+tree. A rollback started by the timer or the boot unit with no marker replaces
+the role's own failed change and does not keep a copy.
 
 A snapshot without a `COMPLETE` marker is refused. The script exits nonzero
 with a message on failure; its source lists the exact codes. The role itself
@@ -662,9 +683,10 @@ If you hit a problem, please open a GitHub issue with the failure output
   of the rollback script and the boot unit, which are written before the SSH
   snapshot, and the archived auto-reboot units (`<unit>.<epoch>.<random>.removed~`;
   each name is unique and an existing archive is not overwritten).
-- If staging fails before validation (for example, the backup filesystem is
-  full), the role can report that sshd rejected the candidate even though
-  validation never ran.
+- Staging can fail before validation (for example, the backup filesystem is
+  full); the role can then report that sshd rejected the candidate even
+  though validation never ran. The rescue covers the whole staging block, and
+  removing the stage directory afterwards is best effort.
 - On a fresh host, check mode can fail when a template needs a directory that
   an earlier task only previewed creating.
 - Unusual layouts are refused in preflight, before any SSH change: a symlinked

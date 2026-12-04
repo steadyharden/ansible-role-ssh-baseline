@@ -281,3 +281,75 @@
 - name: Record the ssh.socket state for the socket task
   ansible.builtin.set_fact:
     sshb_ssh_socket_enabled: "{{ sshb_ssh_socket_probe.stdout == 'enabled' }}"
+
+# The socket branch (plan.yml) is taken when ssh.socket is exactly `enabled`
+# and sshb_socket_activation is `disable`; an active-but-not-enabled socket
+# does not take it, so it is not checked here either. On that branch the role
+# moves the listener to ssh.service on sshb_port, so a socket that listens
+# elsewhere (a ListenStream drop-in) would be silently moved: refuse it first.
+# `systemctl show` reports the loaded (merged, drop-ins included) unit.
+# noqa next line: command-instead-of-module — the systemd module cannot report socket listeners.
+- name: Read the ssh.socket listeners
+  ansible.builtin.command: systemctl show ssh.socket -p Listen --value  # noqa: command-instead-of-module
+  register: sshb_ssh_socket_listen
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  no_log: true  # raw listener strings (addresses) stay out of results and -v output
+  when:
+    - sshb_ssh_socket_enabled | bool
+    - sshb_socket_activation == 'disable'
+
+- name: Parse the ssh.socket Stream listener ports
+  # Entries look like `[::]:22 (Stream)`, `0.0.0.0:22 (Stream)` or `22 (Stream)`;
+  # the port is the last `:`-separated field. Datagram entries are ignored.
+  ansible.builtin.set_fact:
+    sshb_socket_stream_entries: "{{ sshb_ssh_socket_listen.stdout | default('') | regex_findall('(\\S+) \\(Stream\\)') }}"
+    sshb_socket_listen_rc: "{{ sshb_ssh_socket_listen.rc | default(1) }}"
+  no_log: true
+  when:
+    - sshb_ssh_socket_enabled | bool
+    - sshb_socket_activation == 'disable'
+
+- name: Derive the ssh.socket ports
+  ansible.builtin.set_fact:
+    sshb_socket_ports: "{{ sshb_socket_stream_entries | map('regex_replace', '^.*:', '') | list }}"
+  no_log: true
+  when:
+    - sshb_ssh_socket_enabled | bool
+    - sshb_socket_activation == 'disable'
+
+- name: Refuse an ssh.socket that listens on a port other than sshb_port
+  # Fail closed: an unreadable, empty or unparseable Listen property also
+  # refuses. The messages carry port numbers only, never listener strings.
+  ansible.builtin.assert:
+    that:
+      - sshb_socket_listen_rc | int == 0
+      - sshb_socket_ports | length > 0
+      - sshb_socket_ports | select('match', '^[0-9]+$') | list | length == sshb_socket_ports | length
+    quiet: true
+    fail_msg: >-
+      Cannot read a usable listener port from ssh.socket, and this host would
+      take the socket-activation branch. The role refuses to continue when it
+      cannot confirm that ssh.socket listens on the configured SSH port
+      ({{ sshb_port }}). Check `systemctl show ssh.socket -p Listen`, or
+      switch to ssh.service, and re-run.
+  when:
+    - sshb_ssh_socket_enabled | bool
+    - sshb_socket_activation == 'disable'
+
+- name: Refuse an ssh.socket port that differs from the configured SSH port
+  ansible.builtin.assert:
+    that: sshb_socket_ports | reject('equalto', sshb_port | string) | list | length == 0
+    quiet: true
+    fail_msg: >-
+      ssh.socket listens on a port other than the configured SSH port
+      (sshb_port is {{ sshb_port }}; ssh.socket port(s) other than that:
+      {{ sshb_socket_ports | reject('equalto', sshb_port | string) | unique | join(', ') }}).
+      The role refuses socket-activated hosts with a non-default socket port,
+      because switching to ssh.service would move the listener to
+      {{ sshb_port }}. Align ssh.socket's ListenStream and sshb_port (or
+      switch to ssh.service first) and re-run.
+  when:
+    - sshb_ssh_socket_enabled | bool
+    - sshb_socket_activation == 'disable'

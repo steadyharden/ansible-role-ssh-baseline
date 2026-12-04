@@ -66,7 +66,10 @@
 # (trash/) in place, and the next run (timer, boot unit or by hand) starts from
 # whatever is left, including a live drop-in directory that is already gone.
 # A manual restore (snapshot named by hand) keeps the config it replaced in
-# <backup root>/pre-restore-<timestamp> (0700, never deleted by the role).
+# <backup root>/pre-restore-<timestamp> (0700, never deleted by the role),
+# together with the fail2ban jail, socket drop-ins and enablement links it
+# replaced (MANIFEST lists them). A MANUAL marker in the work directory makes a
+# later timer or boot run keep the retained copies until they are archived.
 # Nothing is deleted until the restored tree is live and passes sshd -t. Only
 # then ssh is restarted, and a rollback is only DONE after a real SSH banner
 # was read from the listener. When the armed run also switched ssh.socket activation the
@@ -998,35 +1001,126 @@ restore_config() {
   return 0
 }
 
-# The restored tree is live and valid. For a MANUAL restore (an operator named a
-# snapshot; manual_restore=1) the config it replaced (${work}/trash) is kept for
-# good in ${backup_root}/pre-restore-<UTC timestamp>[.N] (mode 0700, never
-# removed by this script or the role): it may be newer than any snapshot. The
-# name does not start with '2', so resolve_snapshot refuses it as a snapshot,
-# and it is not stage.* either. The copy is built in a hidden temporary
-# directory (the backup root can be on another filesystem), compared with the
-# source, then renamed into place. If any step fails ${work} (with trash/) is
-# kept and the restore carries on: the live config is never lost without a
-# copy. A timer or boot rollback replaces the role's own failed candidate, which
-# is dropped as before.
+# A MANUAL restore (an operator named a snapshot, or a retained-copy marker
+# from an interrupted manual restore exists; manual_restore=1) first records
+# that fact: ${work}/MANUAL (0600, written durably) BEFORE anything is moved
+# aside or changed. Then capture_manual copies, still before they are touched,
+# the current managed fail2ban jail, the socket drop-ins and the ssh.socket /
+# ssh.service enablement links into ${work}/trash (fail2ban/, socket/,
+# enablement/, plus a MANIFEST, 0600), next to the sshd_config copies
+# restore_config puts there. The first capture wins: a resumed run keeps it.
+capture_manual() {
+  ( umask 077; capture_body )
+}
+
+add_item() {
+  case $'\n'"${items}" in
+    *$'\n'"$1"$'\n'*) ;;
+    *) items+="$1"$'\n' ;;
+  esac
+}
+
+capture_body() {
+  local trash="${work}/trash" p link target items=""
+  if compgen -G "${backup_root}/.pre-restore-tmp.*" >/dev/null; then
+    log "WARN: ${backup_root} holds a hidden .pre-restore-tmp.* directory from an interrupted manual restore; it may contain a previous pre-restore copy. It is never deleted automatically; inspect it by hand."
+  fi
+  if [[ -e "${work}/MANUAL" && -e "${work}/CAPTURED" ]]; then
+    log "a manual restore was started earlier; keeping the copies it captured (the oldest are the ones that matter)"
+    return 0
+  fi
+  rm -rf -- "${work}/CAPTURED" "${trash}/fail2ban" "${trash}/socket" "${trash}/enablement" "${trash}/MANIFEST"
+  [[ -d "${work}" ]] || mkdir -m 0700 -- "${work}" || { log "ERROR: cannot create ${work}; nothing changed."; return 1; }
+  [[ -d "${trash}" ]] || mkdir -m 0700 -- "${trash}" || { log "ERROR: cannot create ${trash}; nothing changed."; return 1; }
+  write_file "${work}/MANUAL" "manual restore of ${snap} started $(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    && tq "sync of the restore work directory" sync \
+    || { log "ERROR: cannot persist the manual-restore marker in ${work}; nothing changed."; return 1; }
+  if [[ -e "${jail}" || -L "${jail}" ]]; then
+    mkdir -m 0700 -p -- "${trash}/fail2ban" \
+      && tq "copying the fail2ban jail" cp -a -- "${jail}" "${trash}/fail2ban/" \
+      || { log "ERROR: cannot keep a copy of the fail2ban jail; nothing changed."; return 1; }
+    add_item "fail2ban/${jail##*/}"
+  fi
+  # Only when revert_socket will run: the paths it overwrites or its
+  # 'systemctl disable' removes (same discovery as the snapshot's record).
+  if [[ -f "${snap}/${marker_name}" ]]; then
+    mkdir -m 0700 -p -- "${trash}/socket" "${trash}/enablement" \
+      || { log "ERROR: cannot create the socket copy directories; nothing changed."; return 1; }
+    for p in "/etc/systemd/system/${service}.socket.d" \
+             "/etc/systemd/system/${service}.service.requires/${service}.socket"; do
+      if [[ -e "${p}" || -L "${p}" ]]; then
+        tq "copying a socket unit path" cp -a --parents -- "${p}" "${trash}/socket/" \
+          || { log "ERROR: cannot keep a copy of a socket unit path; nothing changed."; return 1; }
+        add_item "socket${p}"
+      fi
+    done
+    while IFS= read -r -d '' link; do
+      target="$(readlink -- "${link}" 2>/dev/null)" || continue
+      if [[ "${target##*/}" == "${service}.socket" || "${target##*/}" == "${service}.service" ]]; then
+        tq "copying an enablement link" cp -a --parents -- "${link}" "${trash}/enablement/" \
+          || { log "ERROR: cannot keep a copy of an enablement link; nothing changed."; return 1; }
+        add_item "enablement${link}"
+      fi
+    done < <(find /etc/systemd/system -maxdepth 3 -type l -print0 2>/dev/null)
+    for p in "/etc/systemd/system/${service}.socket" "/etc/systemd/system/${service}.service"; do
+      if [[ -L "${p}" ]]; then
+        tq "copying a unit link" cp -a --parents -- "${p}" "${trash}/enablement/" \
+          || { log "ERROR: cannot keep a copy of a unit link; nothing changed."; return 1; }
+        add_item "enablement${p}"
+      fi
+    done
+  fi
+  { printf '%s\n' "# SteadyHarden: what a manual restore replaced (written before the restore changed anything)" \
+      "snapshot: ${snap}" "captured: $(date -u +%Y-%m-%dT%H:%M:%SZ)" "items:"
+    printf '%s' "${items}"
+    printf '%s\n' "sshd_config" "sshd_config.d"
+  } > "${trash}/MANIFEST" 2>/dev/null \
+    && tq "protecting the manifest" chmod 0600 -- "${trash}/MANIFEST" \
+    && write_file "${work}/CAPTURED" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    && tq "sync of the captured copies" sync \
+    || { log "ERROR: cannot finish the copies of the current state; nothing changed."; return 1; }
+}
+
+# The restored tree is live and valid. For a MANUAL restore the config it
+# replaced plus the captured items (${work}/trash) are kept for good in
+# ${backup_root}/pre-restore-<UTC timestamp>[.N] (mode 0700, never removed by
+# this script or the role): they may be newer than any snapshot. The name does
+# not start with '2', so resolve_snapshot refuses it as a snapshot, and it is
+# not stage.* either. Order: cp -a into a hidden temporary directory (the
+# backup root can be on another filesystem; an existing .pre-restore-tmp.* is
+# never reused or deleted) -> compare (symlink-tolerant) -> chmod -> sync ->
+# rename -> sync -> only then the MANUAL marker and the source are removed. If
+# any step fails ${work} (trash/ and the MANUAL marker) is kept, so an
+# automatic retry keeps it too, and the restore carries on: the replaced state
+# is never lost without a copy. A timer or boot rollback with no marker
+# replaces the role's own failed candidate, which is dropped as before.
 finish_restore() {
-  local cfgdir keep tmp stamp n=0
+  local cfgdir keep tmp stamp n=0 k=0
   cfgdir="$(dirname -- "${sshd_config}")"
   if [[ "${manual_restore}" -eq 1 && -d "${work}/trash" && -n "$(ls -A -- "${work}/trash" 2>/dev/null)" ]]; then
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
     keep="${backup_root}/pre-restore-${stamp}"
     while [[ -e "${keep}" ]]; do n=$((n + 1)); keep="${backup_root}/pre-restore-${stamp}.${n}"; done
     tmp="${backup_root}/.pre-restore-tmp.$$"
-    if tq "removing an old temporary pre-restore copy" rm -rf -- "${tmp}" \
-       && tq "copying the replaced configuration" cp -a -- "${work}/trash" "${tmp}" \
-       && tq "comparing the pre-restore copy" diff -r -- "${work}/trash" "${tmp}" \
+    while [[ -e "${tmp}" || -L "${tmp}" ]]; do k=$((k + 1)); tmp="${backup_root}/.pre-restore-tmp.$$.${k}"; done
+    # --no-dereference: a dangling or relative symlink in the copy is compared
+    # as a link (GNU diffutils >= 3.3, present on every supported distro).
+    if tq "copying the replaced configuration" cp -a -- "${work}/trash" "${tmp}" \
+       && tq "comparing the pre-restore copy" diff -r --no-dereference -- "${work}/trash" "${tmp}" \
        && tq "securing the pre-restore copy" chmod -- 0700 "${tmp}" \
        && tq "sync of the pre-restore copy" sync \
-       && tq "naming the pre-restore copy" mv -T -- "${tmp}" "${keep}"; then
+       && tq "naming the pre-restore copy" mv -T -- "${tmp}" "${keep}" \
+       && tq "sync of the named pre-restore copy" sync; then
       log "the configuration this restore replaced is kept in ${keep} (mode 0700; delete it by hand once the restored SSH is verified)"
     else
       rm -rf -- "${tmp}" 2>/dev/null
-      log "ERROR: could not keep the replaced configuration under ${backup_root}; it stays in ${work}/trash (not deleted). Copy it elsewhere before the next restore."
+      log "ERROR: could not keep the replaced configuration under ${backup_root}; it stays in ${work}/trash (not deleted; the MANUAL marker stays so a retry keeps it too). Copy it elsewhere before the next restore."
+      return 0
+    fi
+    # The copy is durable: only now the marker, then the source, go.
+    if ! tq "removing the manual-restore marker" rm -f -- "${work}/MANUAL" \
+       || ! tq "sync of the removed marker" sync; then
+      log "WARN: could not remove ${work}/MANUAL; ${work} is kept (its content is already in ${keep})."
       return 0
     fi
   fi
@@ -1099,6 +1193,11 @@ revert_socket() {
 }
 
 do_rollback() {
+  # A manual restore persists its marker and copies the current jail, socket
+  # drop-ins and enablement links BEFORE anything below changes them.
+  if [[ "${manual_restore}" -eq 1 ]]; then
+    capture_manual || return 1
+  fi
   # Best effort and time-bounded: a stuck fail2ban step is killed after 150 s
   # (own process, own process group; the lock fd is not passed on) and the
   # sshd restore goes on.
@@ -1144,7 +1243,9 @@ rollback_locked() {
     log "${snap} is not the ACTIVE transaction (ACTIVE: '$(active_snapshot)'); the timer rollback does nothing."
     return 0
   fi
-  [[ "${from_timer}" -eq 0 ]] && manual_restore=1
+  # A manual run, or any run that finds the marker of an interrupted manual
+  # restore (retained copies still outside an archive), keeps what it replaces.
+  [[ "${from_timer}" -eq 0 || -e "${work}/MANUAL" ]] && manual_restore=1
   [[ -e "${snap}/COMPLETE" ]] \
     || die 22 "snapshot ${snap} has no COMPLETE marker, so it may be partial; refusing to restore. If you checked it by hand, create the file COMPLETE in it and run again."
   rm -f -- "${snap}/ROLLBACK_DONE" "${snap}/ROLLBACK_FAILED"
