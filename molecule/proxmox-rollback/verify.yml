@@ -1657,6 +1657,26 @@
             follow: false
           register: sshb_rb_c_jail_before
 
+        # A site-made fail2ban.service enablement link: a manual restore of a
+        # snapshot taken while fail2ban was disabled runs 'systemctl disable',
+        # so the archive must hold this link whatever the snapshot contains.
+        - name: Create a site-made fail2ban.service link when the unit exists
+          ansible.builtin.shell: |
+            set -o pipefail
+            fp="$(systemctl show -p FragmentPath --value fail2ban.service 2>/dev/null)"
+            if [ -z "$fp" ] || [ ! -e "$fp" ]; then echo "f2b=absent"; exit 0; fi
+            d=/etc/systemd/system/sshb-test.target.wants
+            made=no
+            if [ ! -d "$d" ]; then mkdir -m 0755 "$d" && made=yes; fi
+            ln -sfn "$fp" "$d/fail2ban.service"
+            systemctl daemon-reload
+            echo "f2b=present"
+            echo "dir_made=$made"
+          args:
+            executable: /bin/bash
+          register: sshb_rb_c_f2b_link
+          changed_when: "'f2b=present' in sshb_rb_c_f2b_link.stdout"
+
         - name: Restore the case C snapshot by hand
           ansible.builtin.command: "/usr/local/sbin/sshb-rollback {{ sshb_rb_snap_c }}"
           register: sshb_rb_c_manual
@@ -1694,6 +1714,42 @@
               # no manual-restore marker once the archive succeeded
               - sshb_rb_c_prerestore.stdout is search("marker=no")
             fail_msg: "The pre-restore backup is wrong: {{ sshb_rb_c_prerestore.stdout }}"
+
+        - name: Read the fail2ban.service link in the pre-restore archive
+          ansible.builtin.shell: |
+            set -o pipefail
+            d="$(ls -d /var/backups/steadyharden/ssh/pre-restore-* | tail -n 1)"
+            l="$d/enablement/etc/systemd/system/sshb-test.target.wants/fail2ban.service"
+            echo "islnk=$([ -L "$l" ] && echo yes || echo no)"
+            echo "target=$(readlink "$l" 2>/dev/null)"
+            echo "manifest_lists=$(grep -cxF 'enablement/etc/systemd/system/sshb-test.target.wants/fail2ban.service' "$d/MANIFEST")"
+          args:
+            executable: /bin/bash
+          register: sshb_rb_c_f2b_archive
+          changed_when: false
+          when: "'f2b=present' in sshb_rb_c_f2b_link.stdout"
+
+        - name: Assert the archive holds the site-made fail2ban.service link and lists it
+          ansible.builtin.assert:
+            that:
+              - sshb_rb_c_f2b_archive.stdout is search("islnk=yes")
+              - sshb_rb_c_f2b_archive.stdout is search("target=.*fail2ban\\.service")
+              - sshb_rb_c_f2b_archive.stdout is search("manifest_lists=1")
+            fail_msg: "The pre-restore archive lost the fail2ban.service link: {{ sshb_rb_c_f2b_archive.stdout }}"
+          when: "'f2b=present' in sshb_rb_c_f2b_link.stdout"
+
+      always:
+        - name: Remove the site-made fail2ban.service link and its directory
+          ansible.builtin.shell: |
+            rm -f /etc/systemd/system/sshb-test.target.wants/fail2ban.service
+            {% if 'dir_made=yes' in (sshb_rb_c_f2b_link.stdout | default('')) %}
+            rmdir /etc/systemd/system/sshb-test.target.wants 2>/dev/null || true
+            {% endif %}
+            systemctl daemon-reload
+          args:
+            executable: /bin/bash
+          changed_when: false
+          when: "'f2b=present' in (sshb_rb_c_f2b_link.stdout | default(''))"
 
     - name: Assert the reboot case left nftables.service not enabled
       ansible.builtin.include_tasks: tasks/nftables_not_enabled.yml

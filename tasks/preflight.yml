@@ -359,9 +359,11 @@
       ssh.socket listens on a port other than the configured SSH port
       (sshb_port is {{ sshb_port }}; ssh.socket port(s) other than that:
       {{ sshb_socket_ports | reject('equalto', sshb_port | string) | unique | join(', ') }}).
-      The role refuses socket-activated hosts with a non-default socket port,
+      The role refuses a socket-activated host whose ssh.socket INET Stream
+      port(s) differ from sshb_port (a matching non-default port is allowed),
       because switching to ssh.service would move the listener to
-      {{ sshb_port }}. Align ssh.socket's ListenStream and sshb_port (or
+      {{ sshb_port }}. An empty list of parsed INET Stream ports is also
+      refused. Align ssh.socket's ListenStream and sshb_port (or
       switch to ssh.service first) and re-run.
   when:
     - sshb_ssh_socket_enabled | bool

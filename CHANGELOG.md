@@ -25,6 +25,11 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 
 ### Fixed
 
+- A manual restore now also keeps, before it changes anything, every symlink below `/etc/systemd/system` (same depth as the ssh enablement discovery) that points at `fail2ban.service`, a mask at `/etc/systemd/system/fail2ban.service` and a regular unit file there, under `enablement/` in the pre-restore archive and listed in the `MANIFEST`, because restoring a snapshot taken while fail2ban was disabled runs `systemctl disable fail2ban.service`. Restore behavior is unchanged; the README says how to put a link back.
+- The pre-restore capture no longer loses `find`'s exit status (the walks write to a temporary list, and a `find` failure aborts the capture before anything is changed).
+- Staging failure message omits the `sshd -t exit code` label when the validator never ran; the README says a rejected candidate can remain in the stage directory but is never published.
+- ssh.socket port refusal text (preflight message and README) now says the role refuses a socket whose INET Stream port(s) differ from `sshb_port` (a matching non-default port is allowed) and an empty parsed list.
+- README wording: timer/boot recovery restores only the snapshot still named in `ACTIVE`; a failure while arming can leave an armed timer; the recovery outline scopes "untouched" to the SSH files; the `fail2ban-client status sshd` readiness probe is covered by the 30 s `timeout` wrapper; Ciphers/MACs wording on Red Hat-family hosts matches `sshb_extra_options`.
 - A manual restore now also copies, before it overwrites them, whatever currently sits at every path the socket restore and the service-link restore write (a regular custom `ssh.service`/`ssh.socket` unit, a link, a directory, a drop-in): into `replaced/` of the pre-restore archive, mirroring absolute paths, links kept as links; the `MANIFEST` lists only captured paths (`replaced/...`, and `sshd_config`/`sshd_config.d` only when they exist). Nothing that is restored changed. The proxmox-rollback case B now puts a regular marker file where a site-made link was and asserts the archive keeps it. Not covered: a destination reached through a symlinked parent directory.
 - Preflight's ssh.socket port check parses INET Stream listeners only (AF_UNIX `/...`, abstract `@...` and other non-numeric-address entries are ignored); no INET Stream entry still fails closed. README states the rule exactly (socket enabled and switch would run; every INET Stream port equals `sshb_port`; `sshb_port` is among the `sshd -T` ports).
 - README/message wording: the archive-failure note says the retained `trash`/`MANUAL`/`CAPTURED` hold the first capture; the staging-failure text says the rescue covers the whole staging block (before or during validation, live configuration unchanged); the capture-wrapper claim is limited to the archive and snapshot commands (older restore-path commands still print to the recovery journal); the Proxmox test record no longer names results for an unnamed commit.
@@ -91,6 +96,7 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 
 ### Docs
 
+- Known limitations: a manual restore's `cp -a` merge of saved systemd directories can change the mode or owner of an existing directory such as a `<target>.wants` directory (file contents unaffected; previous directory attributes are not archived).
 - README known limitations: Ansible's own failure output for a failed module or command task may include raw system error text naming site-defined paths, units, users or SSH diagnostics; the role does not filter it.
 - README: the apply-time comparison excludes `00-steadyharden.conf`; a second
   run reports `changed=0` only on converged, unchanged hosts, with a known
@@ -312,8 +318,8 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
   `/etc/dnf/automatic.conf`, and `dnf-automatic.timer`. Its stock
   amazonlinux repository carries fail2ban 1.1.0 and fail2ban-systemd, so
   the EPEL install is skipped there and no third-party repo is added.
-  AL2023 has no crypto-policies; the role still never writes Ciphers/MACs
-  on the RedHat family. OpenSSH is 9.9p1 with the same layout as EL 10.
+  AL2023 has no crypto-policies; on the RedHat family the role's built-in
+  crypto policy leaves Ciphers/MACs alone (`sshb_extra_options` can still render them). OpenSSH is 9.9p1 with the same layout as EL 10.
   A new `molecule/amazonlinux2023` scenario builds a local image from the
   official `amazonlinux:2023` base (which ships neither systemd nor sudo;
   Dockerfile.j2 adds both) and reuses the default scenario's playbooks.
@@ -331,8 +337,9 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
   EL 9 package name, `/etc/dnf/automatic.conf`, and `dnf-automatic.timer`;
   EPEL 10 carries fail2ban 1.1.0 and installs without CRB; OpenSSH is
   9.9p1 (sshd-session split, 0600 host keys), which changes nothing for
-  the role — it never writes Ciphers/MACs on the RedHat family
-  (crypto-policies owns them) and never touches host key modes. Note for
+  the role — on the RedHat family its built-in crypto policy leaves
+  Ciphers/MACs to crypto-policies (`sshb_extra_options` can still render
+  them) and it never touches host key modes. Note for
   x86_64 testers: official EL 10 images require an x86-64-v3 CPU; the
   images are multi-arch, so arm64 hosts run the native arm64 variant.
 - SSH hardening through a single drop-in,

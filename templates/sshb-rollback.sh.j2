@@ -167,6 +167,20 @@ tcap() {
   printf -v "${__var}" '%s' "${__out}"
 }
 
+# Run find with its NUL-separated output written to the file $2 (a variable
+# would drop the NULs) so that find's own exit status is kept, which a process
+# substitution loses. stderr is dropped; the failure line carries only the
+# generic label ($1) and the code. Arguments after $2 are find's.
+tfind() {
+  local label="$1" file="$2" rc=0
+  shift 2
+  find "$@" > "${file}" 2>/dev/null || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    echo "sshb-rollback: ${label} failed (exit ${rc})" >&2
+  fi
+  return "${rc}"
+}
+
 # --apply stops starting new steps after this many seconds (checked in
 # require_pending); the rollback timer is armed for >= 30 s and normally 180 s.
 apply_limit=120
@@ -1031,8 +1045,10 @@ add_item() {
 # the restore would put the directory; otherwise its entries are visited
 # one by one. Runs before anything is touched.
 capture_replaced() {
-  local base="$1" ent dest
+  local base="$1" ent dest list="${work}/.walk.$$"
   [[ -d "${base}" ]] || return 0
+  tfind "listing the saved socket entries" "${list}" "${base}" -mindepth 1 -print0 \
+    || { rm -f -- "${list}"; return 1; }
   while IFS= read -r -d '' ent; do
     dest="/etc/systemd/system/${ent#"${base}"/}"
     if [[ -d "${ent}" && ! -L "${ent}" ]]; then
@@ -1040,13 +1056,15 @@ capture_replaced() {
     else
       [[ -e "${dest}" || -L "${dest}" ]] || continue
     fi
-    tq "copying a path the restore replaces" cp -a --parents -- "${dest}" "${work}/trash/replaced/" || return 1
+    tq "copying a path the restore replaces" cp -a --parents -- "${dest}" "${work}/trash/replaced/" \
+      || { rm -f -- "${list}"; return 1; }
     add_item "replaced${dest}"
-  done < <(find "${base}" -mindepth 1 -print0 2>/dev/null)
+  done < "${list}"
+  rm -f -- "${list}"
 }
 
 capture_body() {
-  local trash="${work}/trash" p link target items=""
+  local trash="${work}/trash" p link target items="" list="${work}/.walk.$$"
   if compgen -G "${backup_root}/.pre-restore-tmp.*" >/dev/null; then
     log "WARN: ${backup_root} holds a hidden .pre-restore-tmp.* directory from an interrupted manual restore; it may contain a previous pre-restore copy. It is never deleted automatically; inspect it by hand."
   fi
@@ -1054,7 +1072,7 @@ capture_body() {
     log "a manual restore was started earlier; keeping the copies it captured (the oldest are the ones that matter)"
     return 0
   fi
-  rm -rf -- "${work}/CAPTURED" "${trash}/fail2ban" "${trash}/socket" "${trash}/enablement" "${trash}/replaced" "${trash}/MANIFEST"
+  rm -rf -- "${work}/CAPTURED" "${work}/.walk.$$" "${trash}/fail2ban" "${trash}/socket" "${trash}/enablement" "${trash}/replaced" "${trash}/MANIFEST"
   [[ -d "${work}" ]] || mkdir -m 0700 -- "${work}" || { log "ERROR: cannot create ${work}; nothing changed."; return 1; }
   [[ -d "${trash}" ]] || mkdir -m 0700 -- "${trash}" || { log "ERROR: cannot create ${trash}; nothing changed."; return 1; }
   write_file "${work}/MANUAL" "manual restore of ${snap} started $(date -u +%Y-%m-%dT%H:%M:%SZ)" \
@@ -1065,6 +1083,37 @@ capture_body() {
       && tq "copying the fail2ban jail" cp -a -- "${jail}" "${trash}/fail2ban/" \
       || { log "ERROR: cannot keep a copy of the fail2ban jail; nothing changed."; return 1; }
     add_item "fail2ban/${jail##*/}"
+  fi
+  # fail2ban.service links: the restore of a snapshot taken while fail2ban was
+  # disabled runs 'systemctl disable fail2ban.service', which can remove a
+  # site-added <target>.wants / .requires / alias link, so every symlink below
+  # /etc/systemd/system (same depth as the ssh discovery) whose target is
+  # fail2ban.service, a mask at /etc/systemd/system/fail2ban.service (link to
+  # /dev/null) and a regular unit file there are kept under enablement/,
+  # mirroring the absolute path, and listed in the MANIFEST. The mirrored
+  # parent is created explicitly and the link copied to its exact path
+  # (cp -a on a symlink copies the link): `cp --parents` of a symlink failed on
+  # Debian 12 in the proxmox-rollback scenario.
+  tfind "listing the fail2ban unit links" "${list}" /etc/systemd/system -maxdepth 3 -type l -print0 \
+    || { rm -f -- "${list}"; log "ERROR: cannot list the fail2ban unit links; nothing changed."; return 1; }
+  mkdir -m 0700 -p -- "${trash}/enablement" \
+    || { rm -f -- "${list}"; log "ERROR: cannot create the enablement copy directory; nothing changed."; return 1; }
+  while IFS= read -r -d '' link; do
+    target="$(readlink -- "${link}" 2>/dev/null)" || continue
+    if [[ "${target##*/}" == "fail2ban.service" ]]; then
+      mkdir -m 0700 -p -- "${trash}/enablement${link%/*}" \
+        && tq "copying a fail2ban unit link" cp -a -- "${link}" "${trash}/enablement${link}" \
+        || { rm -f -- "${list}"; log "ERROR: cannot keep a copy of a fail2ban unit link; nothing changed."; return 1; }
+      add_item "enablement${link}"
+    fi
+  done < "${list}"
+  rm -f -- "${list}"
+  p="/etc/systemd/system/fail2ban.service"
+  if [[ -L "${p}" || -f "${p}" ]]; then
+    mkdir -m 0700 -p -- "${trash}/enablement${p%/*}" \
+      && tq "copying the fail2ban unit mask or file" cp -a -- "${p}" "${trash}/enablement${p}" \
+      || { log "ERROR: cannot keep a copy of the fail2ban unit mask or file; nothing changed."; return 1; }
+    add_item "enablement${p}"
   fi
   # Only when revert_socket will run: the paths it overwrites or its
   # 'systemctl disable' removes (same discovery as the snapshot's record).
@@ -1079,14 +1128,17 @@ capture_body() {
         add_item "socket${p}"
       fi
     done
+    tfind "listing the enablement links" "${list}" /etc/systemd/system -maxdepth 3 -type l -print0 \
+      || { rm -f -- "${list}"; log "ERROR: cannot list the enablement links; nothing changed."; return 1; }
     while IFS= read -r -d '' link; do
       target="$(readlink -- "${link}" 2>/dev/null)" || continue
       if [[ "${target##*/}" == "${service}.socket" || "${target##*/}" == "${service}.service" ]]; then
         tq "copying an enablement link" cp -a --parents -- "${link}" "${trash}/enablement/" \
-          || { log "ERROR: cannot keep a copy of an enablement link; nothing changed."; return 1; }
+          || { rm -f -- "${list}"; log "ERROR: cannot keep a copy of an enablement link; nothing changed."; return 1; }
         add_item "enablement${link}"
       fi
-    done < <(find /etc/systemd/system -maxdepth 3 -type l -print0 2>/dev/null)
+    done < "${list}"
+    rm -f -- "${list}"
     for p in "/etc/systemd/system/${service}.socket" "/etc/systemd/system/${service}.service"; do
       if [[ -L "${p}" ]]; then
         tq "copying a unit link" cp -a --parents -- "${p}" "${trash}/enablement/" \

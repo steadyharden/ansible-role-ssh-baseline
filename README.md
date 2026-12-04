@@ -250,7 +250,7 @@ table below before the first run.
 | Variable | Default | Description |
 |---|---|---|
 | `sshb_admin_users` | `[]` | Admin users that must already exist with an SSH key; required, must be non-empty. |
-| `sshb_port` | `22` | TCP port sshd listens on. Must equal the port sshd currently listens on: the role refuses a run when `sshb_port` differs from it, and, only on hosts where ssh.socket is enabled (`is-enabled` exactly `enabled`) and the socket switch would run (`sshb_socket_activation: disable`), also when any INET Stream listener port of the merged ssh.socket differs from `sshb_port` (align them, or switch to ssh.service, first). `sshb_port` must also be among the ports `sshd -T` reports. The fresh-login proof and rollback cannot safely cover an in-place port change. |
+| `sshb_port` | `22` | TCP port sshd listens on. Must equal the port sshd currently listens on: the role refuses a run when `sshb_port` differs from it, and, only on hosts where ssh.socket is enabled (`is-enabled` exactly `enabled`) and the socket switch would run (`sshb_socket_activation: disable`), also when any INET Stream listener port of the merged ssh.socket differs from `sshb_port` (a socket whose INET Stream port(s) all equal `sshb_port` is allowed, even when that is not 22; an empty or unparseable INET Stream list is refused; align them, or switch to ssh.service, first). `sshb_port` must also be among the ports `sshd -T` reports. The fresh-login proof and rollback cannot safely cover an in-place port change. |
 | `sshb_permit_root_login` | `no` | Permit root login: `"no"`, `"prohibit-password"`, or `"yes"`. |
 | `sshb_password_authentication` | `false` | Allow password authentication. |
 | `sshb_kbd_interactive_authentication` | `false` | Allow keyboard-interactive (PAM) authentication. |
@@ -262,7 +262,7 @@ table below before the first run.
 | `sshb_x11_forwarding` | `false` | Allow X11 forwarding. |
 | `sshb_allow_tcp_forwarding` | `no` | Allow TCP forwarding: `"no"`, `"local"`, `"remote"`, or `"yes"`. See [TCP forwarding](#tcp-forwarding-proxyjump-and-vs-code-remote-ssh). |
 | `sshb_allow_agent_forwarding` | `false` | Allow SSH agent forwarding. |
-| `sshb_crypto` | `distro` | Crypto policy: `"distro"` (leave to the distro/crypto-policies) or `"modern"` (explicit lists, Ubuntu/Debian only). |
+| `sshb_crypto` | `distro` | Crypto policy: `"distro"` (leave to the distro/crypto-policies) or `"modern"` (explicit lists, Ubuntu/Debian only). On Red Hat-family hosts the role never renders Ciphers/MACs itself and the crypto policy owns them, but `sshb_extra_options` can still render those directives. |
 | `sshb_extra_options` | `{}` | Extra sshd config options rendered as `Key value` lines. |
 | `sshb_socket_activation` | `disable` | Ubuntu 24.04+ `ssh.socket` handling: `"disable"` (switch to `ssh.service` when the socket is enabled) or `"keep"`. |
 | `sshb_rollback_seconds` | `180` | Seconds before the armed rollback starts if the transaction is not committed. |
@@ -454,7 +454,8 @@ change something, the apply order is:
    seconds and is checked at those points, not inside a step. Listener and
    banner polling stops at about that budget; the check can run a little past
    it (a timed-out connection can lead to further probes), and there is no
-   hard cap. The script's calls to `systemctl`, `sshd`, `fail2ban-client` and similar
+   hard cap. The script's calls to `systemctl`, `sshd`, `fail2ban-client` (including the
+   `fail2ban-client status sshd` readiness probe, 30 seconds per call) and similar
    services are wrapped in `timeout`; plain file utilities (`cmp`, `diff`,
    `install`, `mv`, `cp`) are not time-limited. In order, it then: switches
    `ssh.socket` (Ubuntu 24.04+), publishes the staged candidate (the bytes
@@ -485,12 +486,12 @@ restore the snapshot at boot (journal:
 instead of ignoring it. If the timed rollback gives up waiting for the lock it
 exits nonzero (the unit shows as failed) and restores nothing in that
 attempt; boot recovery and a manual `sshb-rollback` run are separate
-best-effort attempts. A snapshot that is no longer `ACTIVE` is skipped.
+best-effort attempts. A snapshot that is no longer `ACTIVE` is skipped: timer and boot recovery restore only the snapshot still named in `ACTIVE`, and a timer invocation for a snapshot that is no longer `ACTIVE` does nothing. A failure while arming can leave an armed timer in place before anything is published.
 
 If any step between arming and committing fails, the timer fires
 `/usr/local/sbin/sshb-rollback` on the host. It restores the snapshot it was
 armed with, even if a later run has since moved `LATEST`. Recovery is best
-effort. In outline, it:
+effort. In outline, it (the SSH files stay untouched until the `sshd -t` re-check below passes; the fail2ban step comes first and may already have changed the jail or the service):
 
 - puts the fail2ban jail back (or removes it if it did not exist before),
   unbans, best effort, addresses banned since the snapshot and the
@@ -610,7 +611,15 @@ exists), mode `0700`, with the files' own modes unchanged. It holds the live
 and, where they exist, the managed fail2ban jail (`fail2ban/`), and, when the
 restore reverts an `ssh.socket` switch, the `ssh.socket` drop-ins
 (`socket/`) and the `ssh.socket` / `ssh.service` enablement and mask links
-(`enablement/`). It also holds whatever now sits at each path the socket
+(`enablement/`). Every manual restore also keeps, under `enablement/`, each
+symlink below `/etc/systemd/system` (the same search depth) that points at
+`fail2ban.service` (a site-added `<target>.wants` or `.requires` link or an
+alias), a mask at `/etc/systemd/system/fail2ban.service` and a regular unit file
+there, because restoring a snapshot taken while fail2ban was disabled runs
+`systemctl disable fail2ban.service`, which can remove such a link. To put one
+back, run `sudo cp -a <archive>/enablement/etc/systemd/system/<path> /etc/systemd/system/<path>` (create the parent `.wants` directory first if it is gone)
+for each path the `MANIFEST` lists as `enablement/etc/systemd/system/<path>`,
+then `sudo systemctl daemon-reload`. It also holds whatever now sits at each path the socket
 restore will write (a regular file, link or directory an operator installed
 since the snapshot), mirrored under `replaced/` by absolute path (links kept as
 links). All of it is copied before the restore changes anything. A `MANIFEST`
@@ -683,6 +692,10 @@ If you hit a problem, please open a GitHub issue with the failure output
   retry.
 - A manual rollback compares current bans with the chosen snapshot, so it can
   remove bans added after the original run ended.
+- During a manual restore, the `cp -a` merge of saved systemd directories can
+  change the mode or owner of an existing directory such as a `<target>.wants`
+  directory; file contents are not affected, and the previous directory
+  attributes are not archived.
 - Concurrent runs against the same host are unsupported.
 - Non-SSH file backups (`<file>.<pid>.<date>@<time>~`, `*.removed~`) are not
   restored by `sshb-rollback` and are not pruned. This includes the backups
@@ -694,7 +707,7 @@ If you hit a problem, please open a GitHub issue with the failure output
   because validation never ran. The rescue covers the whole staging block, so
   a staging failure can happen before or during validation; when `sshd -t`
   rejected the candidate it was discarded. The live configuration is unchanged
-  in every case, and removing the stage directory afterwards is best effort.
+  in every case, and removing the stage directory afterwards is best effort: a rejected candidate can remain in the stage directory, but it is never published. The `sshd -t` exit code appears in the message only when `sshd -t` actually ran.
 - On a fresh host, check mode can fail when a template needs a directory that
   an earlier task only previewed creating.
 - Unusual layouts are refused in preflight, before any SSH change: a symlinked
