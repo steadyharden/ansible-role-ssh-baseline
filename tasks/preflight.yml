@@ -45,8 +45,9 @@
     that:
       - sshb_backup_root_real.stdout.split() | length == 1
     fail_msg: >-
-      sshb_backup_root resolves to '{{ sshb_backup_root_real.stdout }}', which
-      contains whitespace. Use a path without spaces. Nothing was changed.
+      sshb_backup_root '{{ sshb_backup_root }}' resolves to a path that
+      contains whitespace. Use a path whose resolved location has no spaces.
+      Nothing was changed.
     success_msg: "The canonical backup root has no whitespace."
 
 - name: Look up each admin user in the passwd database

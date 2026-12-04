@@ -155,7 +155,8 @@ transaction and the fresh-login proof.
 - **Distro-aware.** Service names, fail2ban backends, and update mechanisms
   are handled per OS family. On Rocky/Alma, ciphers and MACs stay with
   crypto-policies; Amazon Linux 2023 has no crypto-policies and keeps the
-  stock sshd defaults. On Amazon Linux 2023, fail2ban comes from the stock
+  stock sshd crypto defaults unless `sshb_extra_options` renders `Ciphers` or
+  `MACs`. On Amazon Linux 2023, fail2ban comes from the stock
   amazonlinux repository — the role skips the EPEL step there and never
   adds third-party repos. `sshb_fail2ban_enabled: false` is a real opt-out:
   the role does not install fail2ban at all.
@@ -251,7 +252,7 @@ table below before the first run.
 | Variable | Default | Description |
 |---|---|---|
 | `sshb_admin_users` | `[]` | Admin users that must already exist with an SSH key; required, must be non-empty. |
-| `sshb_port` | `22` | TCP port sshd listens on. Must equal the port sshd currently listens on: the role refuses a run when `sshb_port` differs from it, and, only on hosts where ssh.socket is enabled (`is-enabled` exactly `enabled`) and the socket switch would run (`sshb_socket_activation: disable`), also when any INET Stream listener port of the merged ssh.socket differs from `sshb_port` (a socket whose INET Stream port(s) all equal `sshb_port` is allowed, even when that is not 22; an empty or unparseable INET Stream list is refused; align them, or switch to ssh.service, first). On the plain-service path the role only checks that `sshb_port` is among the ports `sshd -T` reports (it does not inspect live sockets); the INET Stream listener check applies only on the socket-switch path, and its refusal message does not list the discovered ports. The fresh-login proof and rollback cannot safely cover an in-place port change. |
+| `sshb_port` | `22` | TCP port sshd listens on. `sshb_port` must be among the ports `sshd -T` reports (the plain-service check; the role refuses a run otherwise). The role also refuses, only on hosts where ssh.socket is enabled (`is-enabled` exactly `enabled`) and the socket switch would run (`sshb_socket_activation: disable`), when any INET Stream listener port of the merged ssh.socket differs from `sshb_port` (a socket whose INET Stream port(s) all equal `sshb_port` is allowed, even when that is not 22; an empty or unparseable INET Stream list is refused; align them, or switch to ssh.service, first). On the plain-service path the role only checks that `sshb_port` is among the ports `sshd -T` reports (it does not inspect live sockets); the INET Stream listener check applies only on the socket-switch path, and its refusal message does not list the discovered ports. The fresh-login proof and rollback cannot safely cover an in-place port change. |
 | `sshb_permit_root_login` | `no` | Permit root login: `"no"`, `"prohibit-password"`, or `"yes"`. |
 | `sshb_password_authentication` | `false` | Allow password authentication. |
 | `sshb_kbd_interactive_authentication` | `false` | Allow keyboard-interactive (PAM) authentication. |
@@ -627,12 +628,14 @@ for each path the `MANIFEST` lists as `enablement/etc/systemd/system/<path>`,
 then `sudo systemctl daemon-reload`. It also holds whatever now sits at each path the socket
 restore will write (a regular file, link or directory an operator installed
 since the snapshot), mirrored under `replaced/` by absolute path (links kept as
-links). All of it is copied before the restore changes anything. A `MANIFEST`
+links). The ancillary files (fail2ban jail, socket and enablement links) are
+captured before the restore changes anything; the SSH config files are captured
+just before their own replacement, after fail2ban recovery has run. A `MANIFEST`
 file (mode `0600`) lists only the paths actually captured (absent paths are
 not listed). The role never deletes it and it is not a
 snapshot (the helper refuses it as an argument and `LATEST` never points at
-it); delete it by hand once you have checked the restored SSH. It adds a few
-kilobytes per manual restore. The copy is made in a hidden
+it); delete it by hand once you have checked the restored SSH. Its size depends
+on the live configuration. The copy is made in a hidden
 `.pre-restore-tmp.*` directory, compared, synced and renamed into place before
 the retained files are removed; if a `.pre-restore-tmp.*` is left behind (an
 interrupted restore) the next manual restore logs a WARN, because it may hold
@@ -796,7 +799,13 @@ If you hit a problem, please open a GitHub issue with the failure output
 - A `sshb_backup_root` whose canonical target contains whitespace is
   unsupported. Preflight runs `realpath -m -- <root>` (the root need not exist
   yet) and fails unless the output splits into exactly one whitespace-separated
-  word; it checks only that canonical path string, before any change.
+  word; it checks only that canonical path string, before any change. The
+  refusal message names only the configured `sshb_backup_root`, not the
+  resolved target.
+- During a manual `ssh.socket` restore, if a saved regular drop-in's live
+  destination is now a symlink, the restore's `cp -a` merge can overwrite the
+  symlink's target file, and the pre-restore archive keeps only the symlink,
+  not the target's previous contents.
 
 ## Want the whole baseline?
 

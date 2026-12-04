@@ -199,6 +199,12 @@ open_lock() {
   exec 9>"${lock_file}" || die 1 "cannot open ${lock_file}."
 }
 
+# How messages name a snapshot: its directory name under the configured
+# sshb_backup_root, never the symlink-resolved path (that stays internal).
+sref() {
+  printf 'snapshot %s under %s' "$(basename -- "$1")" "${backup_root}"
+}
+
 # A snapshot is only ever a year-named directory directly below backup_root.
 resolve_snapshot() {
   local given="$1" root_real
@@ -207,7 +213,7 @@ resolve_snapshot() {
   if [[ -z "${root_real}" || -z "${snap}" || ! -d "${snap}" \
         || "$(dirname -- "${snap}")" != "${root_real}" \
         || "$(basename -- "${snap}")" != 2* ]]; then
-    die 1 "'${given}' is not a backup directly under ${backup_root}; refusing."
+    die 1 "'$(basename -- "${given}")' is not a backup directly under ${backup_root}; refusing."
   fi
 }
 
@@ -276,14 +282,14 @@ require_pending() {
   case "${st}" in
     pending) ;;
     started | rolled-back | rollback-failed | running)
-      die 20 "the rollback of ${1} has started or finished (state: ${st}); the host may be back on its previous configuration. Nothing was changed by this step." ;;
-    incomplete) die 22 "snapshot ${1} has no COMPLETE marker; refusing." ;;
-    *) die 21 "the rollback transaction for ${1} is not pending (state: ${st}); the timer is gone or its deadline passed. Nothing was changed by this step." ;;
+      die 20 "the rollback of $(sref "$1") has started or finished (state: ${st}); the host may be back on its previous configuration. Nothing was changed by this step." ;;
+    incomplete) die 22 "$(sref "$1") has no COMPLETE marker; refusing." ;;
+    *) die 21 "the rollback transaction for $(sref "$1") is not pending (state: ${st}); the timer is gone or its deadline passed. Nothing was changed by this step." ;;
   esac
   [[ "$(active_snapshot)" == "$1" ]] \
-    || die 27 "${1} is not the ACTIVE transaction (ACTIVE: '$(active_snapshot)'); refusing."
+    || die 27 "$(sref "$1") is not the ACTIVE transaction (ACTIVE: '$(basename -- "$(active_snapshot)")'); refusing."
   timer_belongs_to "$1" \
-    || die 27 "the waiting ${timer_unit} was not armed for ${1}; refusing."
+    || die 27 "the waiting ${timer_unit} was not armed for $(sref "$1"); refusing."
 }
 
 mode_status() {
@@ -545,14 +551,14 @@ mode_commit() {
   take_lock 120
   resolve_snapshot "$1"
   if [[ -e "${snap}/COMMITTED" ]]; then
-    log "${snap} is already committed."
+    log "$(sref "${snap}") is already committed."
     return 0
   fi
   # Exit 20/21/22/27: rollback started or finished, timer gone or elapsed,
   # not complete, or not the ACTIVE transaction. A late commit never wins
   # against a rollback whose deadline passed.
   require_pending "${snap}"
-  [[ -e "${snap}/APPLIED" ]] || die 28 "the apply of ${snap} did not finish (no APPLIED marker); NOT committing."
+  [[ -e "${snap}/APPLIED" ]] || die 28 "the apply of $(sref "${snap}") did not finish (no APPLIED marker); NOT committing."
   # Order matters. require_pending proved the timer is waiting and the
   # transaction is ours. If the rollback service is busy or started, it was
   # already dispatched and WINS (exit 20). Otherwise COMMITTED is made durable
@@ -562,18 +568,18 @@ mode_commit() {
   # stopped and ACTIVE cleared. There is no moment with a change in place and
   # no recovery trigger.
   if service_busy || [[ -e "${snap}/ROLLBACK_STARTED" ]]; then
-    die 20 "the rollback of ${snap} was already dispatched; it wins and this commit is refused. The host may be back on its previous configuration."
+    die 20 "the rollback of $(sref "${snap}") was already dispatched; it wins and this commit is refused. The host may be back on its previous configuration."
   fi
   write_file "${snap}/COMMITTED" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     || die 1 "cannot write COMMITTED; the timer stays armed and in charge."
   systemctl stop "${timer_unit}" >/dev/null 2>&1 \
-    || log "WARN: could not stop ${timer_unit}; ${snap} is committed, so a late rollback does nothing."
+    || log "WARN: could not stop ${timer_unit}; $(sref "${snap}") is committed, so a late rollback does nothing."
   if [[ "$(active_snapshot)" == "${snap}" ]]; then rm -f -- "${active_file}" 2>/dev/null; fi
   systemctl reset-failed "${timer_unit}" "${rb_unit}" >/dev/null 2>&1 || true
   if [[ "$(systemctl show -p ActiveState --value "${timer_unit}" 2>/dev/null)" == "active" ]]; then
-    die 23 "committed ${snap}, but ${timer_unit} is still active; run 'systemctl stop ${timer_unit}'. A late rollback is a no-op."
+    die 23 "committed $(sref "${snap}"), but ${timer_unit} is still active; run 'systemctl stop ${timer_unit}'. A late rollback is a no-op."
   fi
-  log "committed ${snap}; the rollback timer is stopped."
+  log "committed $(sref "${snap}"); the rollback timer is stopped."
 }
 
 # ---- rollback helpers ------------------------------------------------------
