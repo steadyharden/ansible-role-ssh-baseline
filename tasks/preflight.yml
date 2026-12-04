@@ -302,10 +302,23 @@
 
 - name: Parse the ssh.socket Stream listener ports
   # Entries look like `[::]:22 (Stream)`, `0.0.0.0:22 (Stream)` or `22 (Stream)`;
-  # the port is the last `:`-separated field. Datagram entries are ignored.
+  # the port is the last `:`-separated field. Only INET listeners count:
+  # Datagram entries and AF_UNIX / abstract / other non-numeric-address entries
+  # (`/run/x:22`, `@x:22`) are ignored. No INET Stream entry at all fails closed
+  # in the assert below.
   ansible.builtin.set_fact:
-    sshb_socket_stream_entries: "{{ sshb_ssh_socket_listen.stdout | default('') | regex_findall('(\\S+) \\(Stream\\)') }}"
+    # Double-quoted on purpose: a folded (>-) scalar keeps the backslashes
+    # un-escaped and the INET filter then matches nothing.
+    sshb_socket_stream_raw: "{{ sshb_ssh_socket_listen.stdout | default('') | regex_findall('(\\S+) \\(Stream\\)') }}"
     sshb_socket_listen_rc: "{{ sshb_ssh_socket_listen.rc | default(1) }}"
+  no_log: true
+  when:
+    - sshb_ssh_socket_enabled | bool
+    - sshb_socket_activation == 'disable'
+
+- name: Keep the INET Stream listeners
+  ansible.builtin.set_fact:
+    sshb_socket_stream_entries: "{{ sshb_socket_stream_raw | select('match', '^(\\[[0-9A-Fa-f:.]+\\]:|[0-9.]+:)?[0-9]+$') | list }}"
   no_log: true
   when:
     - sshb_ssh_socket_enabled | bool

@@ -250,7 +250,7 @@ table below before the first run.
 | Variable | Default | Description |
 |---|---|---|
 | `sshb_admin_users` | `[]` | Admin users that must already exist with an SSH key; required, must be non-empty. |
-| `sshb_port` | `22` | TCP port sshd listens on. Must equal the port sshd currently listens on: the role refuses a run when `sshb_port` differs from it, and on socket-activated Ubuntu (ssh.socket enabled) also when any ssh.socket `ListenStream` port differs from `sshb_port` (align them, or switch to ssh.service, first). The fresh-login proof and rollback cannot safely cover an in-place port change. |
+| `sshb_port` | `22` | TCP port sshd listens on. Must equal the port sshd currently listens on: the role refuses a run when `sshb_port` differs from it, and, only on hosts where ssh.socket is enabled (`is-enabled` exactly `enabled`) and the socket switch would run (`sshb_socket_activation: disable`), also when any INET Stream listener port of the merged ssh.socket differs from `sshb_port` (align them, or switch to ssh.service, first). `sshb_port` must also be among the ports `sshd -T` reports. The fresh-login proof and rollback cannot safely cover an in-place port change. |
 | `sshb_permit_root_login` | `no` | Permit root login: `"no"`, `"prohibit-password"`, or `"yes"`. |
 | `sshb_password_authentication` | `false` | Allow password authentication. |
 | `sshb_kbd_interactive_authentication` | `false` | Allow keyboard-interactive (PAM) authentication. |
@@ -396,8 +396,9 @@ and make no claim.
   also on arm64. fail2ban comes from the stock amazonlinux repository;
   the EPEL step is skipped there.
 - ⁴ The Proxmox rollback scenario (lockout, dead man's switch restores
-  login) passed on real VMs. The current transaction design, including the
-  boot unit, has been tested on all nine Proxmox platforms (A10). The
+  login) is run on real VMs: it must pass on all nine platforms for each
+  release candidate, and the run log for a tagged release is recorded in the
+  release notes. The
   other Proxmox scenario (`proxmox`, full converge plus reboot) has no
   recorded result here.
 - The GitHub Actions workflow exists but has not run yet; its cells stay
@@ -609,8 +610,12 @@ exists), mode `0700`, with the files' own modes unchanged. It holds the live
 and, where they exist, the managed fail2ban jail (`fail2ban/`), and, when the
 restore reverts an `ssh.socket` switch, the `ssh.socket` drop-ins
 (`socket/`) and the `ssh.socket` / `ssh.service` enablement and mask links
-(`enablement/`), all copied before the restore changes them. A `MANIFEST`
-file (mode `0600`) lists them. The role never deletes it and it is not a
+(`enablement/`). It also holds whatever now sits at each path the socket
+restore will write (a regular file, link or directory an operator installed
+since the snapshot), mirrored under `replaced/` by absolute path (links kept as
+links). All of it is copied before the restore changes anything. A `MANIFEST`
+file (mode `0600`) lists only the paths actually captured (absent paths are
+not listed). The role never deletes it and it is not a
 snapshot (the helper refuses it as an argument and `LATEST` never points at
 it); delete it by hand once you have checked the restored SSH. It adds a few
 kilobytes per manual restore. The copy is made in a hidden
@@ -626,8 +631,9 @@ marker (the manual run was interrupted, or its archive failed) keeps the
 retained files and archives them instead of dropping them. If the archive copy
 fails, the retained files stay in `/etc/ssh/.sshb-restore/trash`, the marker
 stays and the restore carries on; copy `trash` elsewhere before running
-another restore, because the fixed work directory keeps the oldest retained
-tree. A rollback started by the timer or the boot unit with no marker replaces
+another restore. The retained `trash`, `MANUAL` and `CAPTURED` hold the FIRST
+capture: a later restore keeps it, so its manifest and ancillary files describe
+the first restore's scope, even if a different snapshot is restored later. A rollback started by the timer or the boot unit with no marker replaces
 the role's own failed change and does not keep a copy.
 
 A snapshot without a `COMPLETE` marker is refused. The script exits nonzero
@@ -684,9 +690,11 @@ If you hit a problem, please open a GitHub issue with the failure output
   snapshot, and the archived auto-reboot units (`<unit>.<epoch>.<random>.removed~`;
   each name is unique and an existing archive is not overwritten).
 - Staging can fail before validation (for example, the backup filesystem is
-  full); the role can then report that sshd rejected the candidate even
-  though validation never ran. The rescue covers the whole staging block, and
-  removing the stage directory afterwards is best effort.
+  full); the staging failure message then shows no `sshd -t` exit code,
+  because validation never ran. The rescue covers the whole staging block, so
+  a staging failure can happen before or during validation; when `sshd -t`
+  rejected the candidate it was discarded. The live configuration is unchanged
+  in every case, and removing the stage directory afterwards is best effort.
 - On a fresh host, check mode can fail when a template needs a directory that
   an earlier task only previewed creating.
 - Unusual layouts are refused in preflight, before any SSH change: a symlinked
@@ -721,10 +729,11 @@ If you hit a problem, please open a GitHub issue with the failure output
   admin login paths separately.
 - Recovery output in the recovery unit's journal (including
   `systemctl status` output) can include site details.
-- When a staged configuration is rejected, `sshd -t` has rejected the
-  candidate and the role has discarded it; sshd's diagnostics are withheld and
-  the live configuration is unchanged. A plain `sshd -t` on the host validates
-  the live configuration only.
+- A staging failure (the rescue covers the whole staging block) can happen
+  before or during validation. When `sshd -t` rejected the candidate, the role
+  discarded it and withheld sshd's diagnostics; the live configuration is
+  unchanged in every case. A plain `sshd -t` on the host validates the live
+  configuration only.
 - The rollback timer variable has a 30-second minimum, and commands run under
   `timeout -k` escalate to SIGKILL about five seconds after the timeout.
 - Output is reduced, not guaranteed clean: the role suppresses sshd
@@ -751,8 +760,11 @@ If you hit a problem, please open a GitHub issue with the failure output
   management, or the fresh-login probe), Ansible's normal failure output may
   include the raw system error text from that tool, which can name
   site-defined paths, unit names, users or SSH client diagnostics. The role
-  does not filter module error text (the rollback script's own commands print
-  only generic step labels).
+  does not filter module error text. The rollback script's archive and
+  snapshot commands use capture wrappers and print only generic step labels;
+  some older restore-path commands (for example the socket restore copy) still
+  run directly, and their diagnostics go to the recovery journal (a documented
+  limitation).
 - A `sshb_backup_root` whose canonical target contains whitespace is
   unsupported. Preflight runs `realpath -m -- <root>` (the root need not exist
   yet) and fails unless the output splits into exactly one whitespace-separated

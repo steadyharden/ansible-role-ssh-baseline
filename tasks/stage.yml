@@ -165,9 +165,10 @@
     - name: Fail with the validator output; no live SSH file was changed
       ansible.builtin.fail:
         msg: >-
-          sshd rejected the candidate configuration, so the SSH change was not
-          made (no snapshot, no timer, no live SSH file written; packages and role
-          helpers may already be installed).
-          (sshd -t exit code {{ sshb_stage_validate.rc | default('unknown') }};
-          the diagnostics are not printed. The candidate was rejected by sshd -t
-          and discarded; the live configuration is unchanged.)
+          Staging the candidate configuration failed, before or during
+          validation, so the SSH change was not made (no snapshot, no timer, no
+          live SSH file written; packages and role helpers may already be
+          installed).
+          (sshd -t exit code {{ sshb_stage_validate.rc | default('unknown: validation may not have run') }};
+          the diagnostics are not printed. When sshd -t rejected the candidate
+          it was discarded; the live configuration is unchanged in every case.)

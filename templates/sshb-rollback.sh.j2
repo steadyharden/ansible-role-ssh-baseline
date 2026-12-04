@@ -1007,7 +1007,8 @@ restore_config() {
 # aside or changed. Then capture_manual copies, still before they are touched,
 # the current managed fail2ban jail, the socket drop-ins and the ssh.socket /
 # ssh.service enablement links into ${work}/trash (fail2ban/, socket/,
-# enablement/, plus a MANIFEST, 0600), next to the sshd_config copies
+# enablement/, replaced/ (what now sits at every path the socket restore will
+# write), plus a MANIFEST, 0600), next to the sshd_config copies
 # restore_config puts there. The first capture wins: a resumed run keeps it.
 capture_manual() {
   ( umask 077; capture_body )
@@ -1020,6 +1021,30 @@ add_item() {
   esac
 }
 
+# Everything revert_socket will copy over /etc/systemd/system comes from the
+# snapshot tree $1 (socket/ or socket-service/, below etc/systemd/system). For
+# each saved entry the destination is looked at as it is NOW: whatever sits
+# there (regular file, symlink, directory; links are copied as links, never
+# followed) is kept under trash/replaced/, mirroring the absolute path, and
+# listed in the MANIFEST as replaced<path>. Absent destinations are not listed.
+# A saved directory only matters when a non-directory (or a link) sits where
+# the restore would put the directory; otherwise its entries are visited
+# one by one. Runs before anything is touched.
+capture_replaced() {
+  local base="$1" ent dest
+  [[ -d "${base}" ]] || return 0
+  while IFS= read -r -d '' ent; do
+    dest="/etc/systemd/system/${ent#"${base}"/}"
+    if [[ -d "${ent}" && ! -L "${ent}" ]]; then
+      [[ -L "${dest}" || ( -e "${dest}" && ! -d "${dest}" ) ]] || continue
+    else
+      [[ -e "${dest}" || -L "${dest}" ]] || continue
+    fi
+    tq "copying a path the restore replaces" cp -a --parents -- "${dest}" "${work}/trash/replaced/" || return 1
+    add_item "replaced${dest}"
+  done < <(find "${base}" -mindepth 1 -print0 2>/dev/null)
+}
+
 capture_body() {
   local trash="${work}/trash" p link target items=""
   if compgen -G "${backup_root}/.pre-restore-tmp.*" >/dev/null; then
@@ -1029,7 +1054,7 @@ capture_body() {
     log "a manual restore was started earlier; keeping the copies it captured (the oldest are the ones that matter)"
     return 0
   fi
-  rm -rf -- "${work}/CAPTURED" "${trash}/fail2ban" "${trash}/socket" "${trash}/enablement" "${trash}/MANIFEST"
+  rm -rf -- "${work}/CAPTURED" "${trash}/fail2ban" "${trash}/socket" "${trash}/enablement" "${trash}/replaced" "${trash}/MANIFEST"
   [[ -d "${work}" ]] || mkdir -m 0700 -- "${work}" || { log "ERROR: cannot create ${work}; nothing changed."; return 1; }
   [[ -d "${trash}" ]] || mkdir -m 0700 -- "${trash}" || { log "ERROR: cannot create ${trash}; nothing changed."; return 1; }
   write_file "${work}/MANUAL" "manual restore of ${snap} started $(date -u +%Y-%m-%dT%H:%M:%SZ)" \
@@ -1044,7 +1069,7 @@ capture_body() {
   # Only when revert_socket will run: the paths it overwrites or its
   # 'systemctl disable' removes (same discovery as the snapshot's record).
   if [[ -f "${snap}/${marker_name}" ]]; then
-    mkdir -m 0700 -p -- "${trash}/socket" "${trash}/enablement" \
+    mkdir -m 0700 -p -- "${trash}/socket" "${trash}/enablement" "${trash}/replaced" \
       || { log "ERROR: cannot create the socket copy directories; nothing changed."; return 1; }
     for p in "/etc/systemd/system/${service}.socket.d" \
              "/etc/systemd/system/${service}.service.requires/${service}.socket"; do
@@ -1069,11 +1094,18 @@ capture_body() {
         add_item "enablement${p}"
       fi
     done
+    # Whatever sits now at a path the socket / service-link restore will write.
+    capture_replaced "${snap}/socket/etc/systemd/system" \
+      && capture_replaced "${snap}/socket-service/etc/systemd/system" \
+      || { log "ERROR: cannot keep a copy of a path the restore replaces; nothing changed."; return 1; }
   fi
   { printf '%s\n' "# SteadyHarden: what a manual restore replaced (written before the restore changed anything)" \
       "snapshot: ${snap}" "captured: $(date -u +%Y-%m-%dT%H:%M:%SZ)" "items:"
     printf '%s' "${items}"
-    printf '%s\n' "sshd_config" "sshd_config.d"
+    # Only what restore_config will really keep (it copies what exists).
+    [[ -f "${sshd_config}" ]] && printf '%s\n' "sshd_config"
+    [[ -d "${sshd_config_d}" ]] && printf '%s\n' "sshd_config.d"
+    true
   } > "${trash}/MANIFEST" 2>/dev/null \
     && tq "protecting the manifest" chmod 0600 -- "${trash}/MANIFEST" \
     && write_file "${work}/CAPTURED" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \

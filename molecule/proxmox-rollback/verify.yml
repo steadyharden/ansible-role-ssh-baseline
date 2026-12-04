@@ -1268,6 +1268,59 @@
               restored, the default ssh.service enablement changed, or the
               snapshot has no socket-enablement.txt:
               {{ sshb_rb_enablement_stat | to_json }}
+
+        # A manual restore must keep what it displaces, also a REGULAR file an
+        # operator put where the snapshot holds a link. Replace the restored
+        # site-made ssh.service link by a marker file, restore the case B
+        # snapshot by hand, then look in the pre-restore archive.
+        - name: Replace the site-made ssh.service link by a regular marker file
+          ansible.builtin.copy:
+            content: "sshb-replaced-marker-case-b\n"
+            dest: /etc/systemd/system/sshb-test.target.wants/ssh.service
+            owner: root
+            group: root
+            mode: "0644"
+            force: true
+          become: true
+
+        - name: Restore the case B snapshot by hand
+          ansible.builtin.command: "/usr/local/sbin/sshb-rollback {{ sshb_rb_snap_b }}"
+          register: sshb_rb_b_manual
+          changed_when: true
+          become: true
+
+        - name: Read the archive of the case B manual restore
+          ansible.builtin.shell: |
+            set -o pipefail
+            d="$(ls -d /var/backups/steadyharden/ssh/pre-restore-* | tail -n 1)"
+            f="$d/replaced/etc/systemd/system/sshb-test.target.wants/ssh.service"
+            echo "archive=$d"
+            echo "marker_file=$([ -f "$f" ] && [ ! -L "$f" ] && cat "$f" || echo none)"
+            echo "manifest_lists=$(grep -cxF 'replaced/etc/systemd/system/sshb-test.target.wants/ssh.service' "$d/MANIFEST")"
+            echo "live_is_link=$([ -L /etc/systemd/system/sshb-test.target.wants/ssh.service ] && echo yes || echo no)"
+          args:
+            executable: /bin/bash
+          register: sshb_rb_b_archive
+          changed_when: false
+          become: true
+
+        - name: Assert the replaced regular file was archived and the link is back
+          ansible.builtin.assert:
+            that:
+              - sshb_rb_b_archive.stdout is search("marker_file=sshb-replaced-marker-case-b")
+              - sshb_rb_b_archive.stdout is search("manifest_lists=1")
+              - sshb_rb_b_archive.stdout is search("live_is_link=yes")
+            fail_msg: "The manual restore did not archive the replaced file: {{ sshb_rb_b_archive.stdout }}"
+
+        - name: Remove the case B pre-restore archive
+          ansible.builtin.shell: |
+            set -o pipefail
+            d="$(ls -d /var/backups/steadyharden/ssh/pre-restore-* | tail -n 1)"
+            rm -rf -- "$d"
+          args:
+            executable: /bin/bash
+          changed_when: true
+          become: true
       always:
         - name: Stop the self-heal timer
           ansible.builtin.command: "systemctl stop sshb-test-heal.timer"  # noqa: command-instead-of-module
