@@ -25,6 +25,9 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 
 ### Fixed
 
+- A manual restore (`sshb-rollback <snapshot>`) no longer deletes the configuration it replaces: it is kept at `<sshb_backup_root>/pre-restore-<UTC timestamp>` (mode 0700, never deleted by the role, refused as a snapshot argument and ignored by `LATEST`). If the copy fails the live files stay in `/etc/ssh/.sshb-restore/trash`. Timer and boot rollbacks still drop the role's own failed candidate.
+- The fail2ban jail restore treats a symlink in the snapshot as present (`cp -a` keeps the link; a dangling relative link no longer makes the rollback remove the live jail).
+- Known limitation: a rollback may report `ROLLBACK_DONE` when `ssh.socket` returns and serves a banner even if restoring a saved `ssh.service` link, or the `daemon-reload` after it, failed; the failure is logged as ERROR/WARN in the journal.
 - Rollback of a socket switch now also restores the site-made `ssh.service` enablement links (target `.wants`, `.requires`, alias links and a mask under `/etc/systemd/system`) that the revert's `systemctl disable ssh.service` could remove: they are saved in the snapshot (`socket-service/` tree, listed under `service-links:` in `socket-enablement.txt`, mode 0600) and put back after the disable. A snapshot without them restores nothing extra. The proxmox-rollback case B now also creates and asserts an extra `ssh.service` link; its old "ssh.service is not enabled" check became a check that `multi-user.target.wants/ssh.service` is absent, because the restored site link legitimately changes `is-enabled`.
 - The apply failure message for commit exit 23 now says the transaction was committed but the rollback timer could not be disarmed, instead of "NOT committed".
 - Message text: the shared `sshd -t` failure hint no longer says the candidate was "never installed"; the pending-timer hint notes the shown interval is this run's setting; the README recovery outline covers the socket branch's final step; the README opening claim about `Match` restrictions matches the implementation; the older changelog fail2ban summary notes the Amazon Linux 2023 exception to EPEL.
@@ -328,8 +331,8 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
   `/etc/ssh/sshd_config.d/00-steadyharden.conf`: key-only authentication,
   no root login, bounded auth attempts and login grace time, keepalive
   timeouts, and forwarding off by default. Optional explicit cipher/MAC
-  lists on Debian/Ubuntu via `sshb_crypto: modern` (the RedHat family keeps
-  crypto-policies). Extra settings through `sshb_extra_options`.
+  lists on Debian/Ubuntu via `sshb_crypto: modern` (Rocky and AlmaLinux keep
+  crypto-policies; Amazon Linux 2023 has none and the role writes no Ciphers/MACs there). Extra settings through `sshb_extra_options`.
 - Ubuntu 24.04+ socket-activation handling: switch from `ssh.socket` to a
   plain `ssh.service` before any config change (`sshb_socket_activation`,
   default `disable`), including cleanup of leftover socket drop-ins and

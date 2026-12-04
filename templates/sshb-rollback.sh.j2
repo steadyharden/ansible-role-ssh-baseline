@@ -65,6 +65,8 @@
 # point leaves the snapshot, the work directory and the retained live copy
 # (trash/) in place, and the next run (timer, boot unit or by hand) starts from
 # whatever is left, including a live drop-in directory that is already gone.
+# A manual restore (snapshot named by hand) keeps the config it replaced in
+# <backup root>/pre-restore-<timestamp> (0700, never deleted by the role).
 # Nothing is deleted until the restored tree is live and passes sshd -t. Only
 # then ssh is restarted, and a rollback is only DONE after a real SSH banner
 # was read from the listener. When the armed run also switched ssh.socket activation the
@@ -354,7 +356,7 @@ unban_new_bans() {
 record_fail2ban() {
   local d="$1/fail2ban"
   tq "creating the fail2ban record" mkdir -m 0700 -- "${d}" || return 1
-  if [[ -f "${jail}" ]]; then tq "copying the fail2ban jail" cp -a -- "${jail}" "${d}/steadyharden.local" || return 1; fi
+  if [[ -e "${jail}" || -L "${jail}" ]]; then tq "copying the fail2ban jail" cp -a -- "${jail}" "${d}/steadyharden.local" || return 1; fi
   if systemctl is-active fail2ban.service >/dev/null 2>&1; then : > "${d}/was-active" 2>/dev/null; fi
   if systemctl is-enabled fail2ban.service >/dev/null 2>&1; then : > "${d}/was-enabled" 2>/dev/null; fi
   # The controller's address(es): rollback always unbans these (0600, root).
@@ -878,9 +880,12 @@ restore_fail2ban() {
     return 0
   fi
   log "restoring the fail2ban state from ${f2b}"
-  if [[ -f "${f2b}/steadyharden.local" ]]; then
-    cp -a "${f2b}/steadyharden.local" "${jail}" \
-      || { log "ERROR: could not restore ${jail}"; return 1; }
+  # A symlink in the record counts as present even when its (relative) target
+  # does not resolve from here; cp -a keeps the link itself.
+  if [[ -e "${f2b}/steadyharden.local" || -L "${f2b}/steadyharden.local" ]]; then
+    tq "restoring the fail2ban jail" cp -a -- "${f2b}/steadyharden.local" "${jail}.sshb-tmp.$$" \
+      && tq "installing the fail2ban jail" mv -T -- "${jail}.sshb-tmp.$$" "${jail}" \
+      || { rm -f -- "${jail}.sshb-tmp.$$"; log "ERROR: could not restore ${jail}"; return 1; }
   else
     rm -f -- "${jail}" || { log "ERROR: could not remove ${jail}"; return 1; }
   fi
@@ -921,6 +926,7 @@ restore_fail2ban() {
 # and passes 'sshd -t'; until then nothing in it is deleted except the
 # disposable copies of the snapshot.
 work="$(dirname -- "${sshd_config}")/.sshb-restore"
+manual_restore=0
 sshd_config_d_rel="{{ sshb_sshd_config_d | relpath(sshb_sshd_config | dirname) }}"
 
 restore_config() {
@@ -992,9 +998,39 @@ restore_config() {
   return 0
 }
 
-# The restored tree is live and valid: the retained copies are no longer needed.
+# The restored tree is live and valid. For a MANUAL restore (an operator named a
+# snapshot; manual_restore=1) the config it replaced (${work}/trash) is kept for
+# good in ${backup_root}/pre-restore-<UTC timestamp>[.N] (mode 0700, never
+# removed by this script or the role): it may be newer than any snapshot. The
+# name does not start with '2', so resolve_snapshot refuses it as a snapshot,
+# and it is not stage.* either. The copy is built in a hidden temporary
+# directory (the backup root can be on another filesystem), compared with the
+# source, then renamed into place. If any step fails ${work} (with trash/) is
+# kept and the restore carries on: the live config is never lost without a
+# copy. A timer or boot rollback replaces the role's own failed candidate, which
+# is dropped as before.
 finish_restore() {
-  rm -rf -- "${work}" "$(dirname -- "${sshd_config}")"/.sshb-restore.*
+  local cfgdir keep tmp stamp n=0
+  cfgdir="$(dirname -- "${sshd_config}")"
+  if [[ "${manual_restore}" -eq 1 && -d "${work}/trash" && -n "$(ls -A -- "${work}/trash" 2>/dev/null)" ]]; then
+    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    keep="${backup_root}/pre-restore-${stamp}"
+    while [[ -e "${keep}" ]]; do n=$((n + 1)); keep="${backup_root}/pre-restore-${stamp}.${n}"; done
+    tmp="${backup_root}/.pre-restore-tmp.$$"
+    if tq "removing an old temporary pre-restore copy" rm -rf -- "${tmp}" \
+       && tq "copying the replaced configuration" cp -a -- "${work}/trash" "${tmp}" \
+       && tq "comparing the pre-restore copy" diff -r -- "${work}/trash" "${tmp}" \
+       && tq "securing the pre-restore copy" chmod -- 0700 "${tmp}" \
+       && tq "sync of the pre-restore copy" sync \
+       && tq "naming the pre-restore copy" mv -T -- "${tmp}" "${keep}"; then
+      log "the configuration this restore replaced is kept in ${keep} (mode 0700; delete it by hand once the restored SSH is verified)"
+    else
+      rm -rf -- "${tmp}" 2>/dev/null
+      log "ERROR: could not keep the replaced configuration under ${backup_root}; it stays in ${work}/trash (not deleted). Copy it elsewhere before the next restore."
+      return 0
+    fi
+  fi
+  rm -rf -- "${work}" "${cfgdir}"/.sshb-restore.*
 }
 
 # Put ssh.service back as the persistent listener when the socket cannot take
@@ -1108,6 +1144,7 @@ rollback_locked() {
     log "${snap} is not the ACTIVE transaction (ACTIVE: '$(active_snapshot)'); the timer rollback does nothing."
     return 0
   fi
+  [[ "${from_timer}" -eq 0 ]] && manual_restore=1
   [[ -e "${snap}/COMPLETE" ]] \
     || die 22 "snapshot ${snap} has no COMPLETE marker, so it may be partial; refusing to restore. If you checked it by hand, create the file COMPLETE in it and run again."
   rm -f -- "${snap}/ROLLBACK_DONE" "${snap}/ROLLBACK_FAILED"

@@ -1583,6 +1583,48 @@
           active); got {{ sshb_rb_c_owners.stdout_lines }}, ssh.socket
           {{ (sshb_rb_c_socket.status | default({})).ActiveState | default('unknown') }}.
 
+    # A MANUAL restore keeps the config it replaces in
+    # <backup root>/pre-restore-<timestamp> (0700). Debian family only: the
+    # restore restarts sshd, and the RedHat relabel path is covered elsewhere.
+    - name: Manual restore keeps the replaced configuration (pre-restore backup)
+      when: ansible_facts.os_family == 'Debian'
+      become: true
+      block:
+        - name: Add a drop-in that is newer than the snapshot
+          ansible.builtin.copy:
+            content: "# Written by the proxmox-rollback scenario: newer than the snapshot.\n"
+            dest: /etc/ssh/sshd_config.d/98-sshb-prerestore-test.conf
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Restore the case C snapshot by hand
+          ansible.builtin.command: "/usr/local/sbin/sshb-rollback {{ sshb_rb_snap_c }}"
+          register: sshb_rb_c_manual
+          changed_when: true
+
+        - name: Read the pre-restore backup and the live tree
+          ansible.builtin.shell: |
+            set -o pipefail
+            d="$(ls -d /var/backups/steadyharden/ssh/pre-restore-* | tail -n 1)"
+            echo "mode=$(stat -c %a "$d")"
+            echo "kept=$([ -f "$d/sshd_config.d/98-sshb-prerestore-test.conf" ] && echo yes || echo no)"
+            echo "live=$([ -e /etc/ssh/sshd_config.d/98-sshb-prerestore-test.conf ] && echo yes || echo no)"
+            echo "latest_is_snapshot=$(case "$(cat /var/backups/steadyharden/ssh/LATEST)" in */pre-restore-*) echo no ;; *) echo yes ;; esac)"
+          args:
+            executable: /bin/bash
+          register: sshb_rb_c_prerestore
+          changed_when: false
+
+        - name: Assert the newer drop-in is kept (0700) and gone from the live tree
+          ansible.builtin.assert:
+            that:
+              - sshb_rb_c_prerestore.stdout is search("mode=700")
+              - sshb_rb_c_prerestore.stdout is search("kept=yes")
+              - sshb_rb_c_prerestore.stdout is search("live=no")
+              - sshb_rb_c_prerestore.stdout is search("latest_is_snapshot=yes")
+            fail_msg: "The pre-restore backup is wrong: {{ sshb_rb_c_prerestore.stdout }}"
+
     - name: Assert the reboot case left nftables.service not enabled
       ansible.builtin.include_tasks: tasks/nftables_not_enabled.yml
 

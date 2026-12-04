@@ -597,6 +597,18 @@ but updating `LATEST` is best effort and can fail, so it can name an older
 snapshot or be missing; do not rely on it when you are recovering from a
 lockout.
 
+When you restore a snapshot by hand (you name it), the configuration that the
+restore replaces (the live `sshd_config` and drop-in directory, which can be
+newer than any snapshot) is kept at `<sshb_backup_root>/pre-restore-<UTC
+timestamp>` (a `.N` suffix if that name exists), mode `0700`, with the files'
+own modes unchanged. The role never deletes it and it is not a snapshot (the
+helper refuses it as an argument and `LATEST` never points at it); delete it by
+hand once you have checked the restored SSH. It holds a copy of `/etc/ssh`
+configuration, so it adds a few kilobytes per manual restore. If the copy
+cannot be made, the replaced files stay in `/etc/ssh/.sshb-restore/trash` and
+the restore carries on. A rollback started by the timer or the boot unit
+replaces the role's own failed change and does not keep that copy.
+
 A snapshot without a `COMPLETE` marker is refused. The script exits nonzero
 with a message on failure; its source lists the exact codes. The role itself
 uses these modes, all under one lock:
@@ -668,6 +680,10 @@ If you hit a problem, please open a GitHub issue with the failure output
   yourself, and check them with `sshd -T`, before you run the role again.
 - The scoped-Include check reads only the main `sshd_config`, not included
   files.
+- A rollback can report `ROLLBACK_DONE` when `ssh.socket` is back and serves a
+  banner even if restoring a saved `ssh.service` link, or the `daemon-reload`
+  after it, failed; that failure is logged as `ERROR` or `WARN` in the
+  `sshb-rollback` journal, so read it after a rollback.
 - The `ssh.socket` enablement scan records direct symlinks whose target
   basename is `ssh.socket` (and the unit's own path, for example a mask), to a
   depth of 3 under `/etc/systemd/system` only. It does not resolve differently
