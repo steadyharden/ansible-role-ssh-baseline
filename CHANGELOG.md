@@ -25,6 +25,9 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 
 ### Fixed
 
+- The ssh.socket port refusal message no longer prints the discovered listener ports; it names only the operator-supplied `sshb_port` and tells the operator to check `systemctl show ssh.socket -p Listen` on the host.
+- The apply-time snapshot lists the `ssh.socket` enablement links through a temporary file in the snapshot directory and aborts the snapshot (before the timer is armed or anything is changed) if `find` fails, as the manual capture already did.
+- Staging resets the validator result at the start of the block, so an early failure of a repeated include cannot report a stale `sshd -t` exit code.
 - A manual restore now also keeps, before it changes anything, every symlink below `/etc/systemd/system` (same depth as the ssh enablement discovery) that points at `fail2ban.service`, a mask at `/etc/systemd/system/fail2ban.service` and a regular unit file there, under `enablement/` in the pre-restore archive and listed in the `MANIFEST`, because restoring a snapshot taken while fail2ban was disabled runs `systemctl disable fail2ban.service`. Restore behavior is unchanged; the README says how to put a link back.
 - The pre-restore capture no longer loses `find`'s exit status (the walks write to a temporary list, and a `find` failure aborts the capture before anything is changed).
 - Staging failure message omits the `sshd -t exit code` label when the validator never ran; the README says a rejected candidate can remain in the stage directory but is never published.
@@ -96,6 +99,8 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 
 ### Docs
 
+- Known limitations: turning `sshb` auto-reboot off on Red Hat-family hosts disables `sshb-auto-reboot.timer` and can remove a site-added `.wants`/alias link (only unit files are backed up); a manual restore's `systemctl disable fail2ban.service` can also disable `Also=` companion units, whose links the pre-restore archive does not keep.
+- README wording: the plain-service port check only compares `sshb_port` with the `sshd -T` ports (the INET Stream listener check is socket-switch only); the recovery fallback runs after a failure to stop `ssh.service` or to bring up and verify the socket; "live files untouched" is scoped to the SSH files; check mode skips the fail2ban planning probes; Ciphers/MACs on Amazon Linux 2023 can still come from `sshb_extra_options`.
 - Known limitations: a manual restore's `cp -a` merge of saved systemd directories can change the mode or owner of an existing directory such as a `<target>.wants` directory (file contents unaffected; previous directory attributes are not archived).
 - README known limitations: Ansible's own failure output for a failed module or command task may include raw system error text naming site-defined paths, units, users or SSH diagnostics; the role does not filter it.
 - README: the apply-time comparison excludes `00-steadyharden.conf`; a second
@@ -205,7 +210,8 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
   no longer `ACTIVE`, so a hung or crashed commit can no longer leave a change
   with no recovery trigger. An already-dispatched rollback still wins (exit 20).
 - Banner and listener polls share one deadline (20 s, never past the 120 s
-  apply budget); every probe honours `timeout -k`. Banner probes use the
+  apply budget; polling starts no new attempt after the budget, but a final
+  attempt already running can finish past the deadline); every probe honours `timeout -k`. Banner probes use the
   address and port `ss` reports for the configured port.
 - EL: the fail2ban/nftables install masks both `fail2ban.service` and
   `nftables.service` (runtime) and verifies it before installing; a
@@ -347,7 +353,7 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
   no root login, bounded auth attempts and login grace time, keepalive
   timeouts, and forwarding off by default. Optional explicit cipher/MAC
   lists on Debian/Ubuntu via `sshb_crypto: modern` (Rocky and AlmaLinux keep
-  crypto-policies; Amazon Linux 2023 has none and the role writes no Ciphers/MACs there). Extra settings through `sshb_extra_options`.
+  crypto-policies; Amazon Linux 2023 has none and the role writes no Ciphers/MACs there itself; `sshb_extra_options` can still render them). Extra settings through `sshb_extra_options`.
 - Ubuntu 24.04+ socket-activation handling: switch from `ssh.socket` to a
   plain `ssh.service` before any config change (`sshb_socket_activation`,
   default `disable`), including cleanup of leftover socket drop-ins and

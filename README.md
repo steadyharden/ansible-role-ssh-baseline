@@ -167,9 +167,10 @@ transaction and the fresh-login proof.
   writes no snapshot, starts no timer and starts no service. The transaction
   itself (staging, the admin-access check, arming, the publish and restart,
   the fresh-login proof) is skipped, so a check run cannot tell you whether
-  the real run will pass those steps. The planning probes do run in check
-  mode (`tasks/plan.yml`), but they use `diff: false`, so `--diff` does not
-  print SSH configuration content for them. The task that writes the local
+  the real run will pass those steps. The SSH planning probes (`tasks/plan.yml`) do run in check
+  mode, but they use `diff: false`, so `--diff` does not
+  print SSH configuration content for them. The fail2ban planning probes are
+  skipped entirely in check mode. The task that writes the local
   fact file also uses `diff: false`, so `--diff` does not print fields an
   operator added to an existing fact file. A check run does not preview or
   validate the complete staged candidate: the `sshd -t` of the full candidate
@@ -250,7 +251,7 @@ table below before the first run.
 | Variable | Default | Description |
 |---|---|---|
 | `sshb_admin_users` | `[]` | Admin users that must already exist with an SSH key; required, must be non-empty. |
-| `sshb_port` | `22` | TCP port sshd listens on. Must equal the port sshd currently listens on: the role refuses a run when `sshb_port` differs from it, and, only on hosts where ssh.socket is enabled (`is-enabled` exactly `enabled`) and the socket switch would run (`sshb_socket_activation: disable`), also when any INET Stream listener port of the merged ssh.socket differs from `sshb_port` (a socket whose INET Stream port(s) all equal `sshb_port` is allowed, even when that is not 22; an empty or unparseable INET Stream list is refused; align them, or switch to ssh.service, first). `sshb_port` must also be among the ports `sshd -T` reports. The fresh-login proof and rollback cannot safely cover an in-place port change. |
+| `sshb_port` | `22` | TCP port sshd listens on. Must equal the port sshd currently listens on: the role refuses a run when `sshb_port` differs from it, and, only on hosts where ssh.socket is enabled (`is-enabled` exactly `enabled`) and the socket switch would run (`sshb_socket_activation: disable`), also when any INET Stream listener port of the merged ssh.socket differs from `sshb_port` (a socket whose INET Stream port(s) all equal `sshb_port` is allowed, even when that is not 22; an empty or unparseable INET Stream list is refused; align them, or switch to ssh.service, first). On the plain-service path the role only checks that `sshb_port` is among the ports `sshd -T` reports (it does not inspect live sockets); the INET Stream listener check applies only on the socket-switch path, and its refusal message does not list the discovered ports. The fresh-login proof and rollback cannot safely cover an in-place port change. |
 | `sshb_permit_root_login` | `no` | Permit root login: `"no"`, `"prohibit-password"`, or `"yes"`. |
 | `sshb_password_authentication` | `false` | Allow password authentication. |
 | `sshb_kbd_interactive_authentication` | `false` | Allow keyboard-interactive (PAM) authentication. |
@@ -503,17 +504,21 @@ effort. In outline, it (the SSH files stay untouched until the `sshd -t` re-chec
 - stages the snapshot's `sshd_config` and `sshd_config.d` next to the live
   files and, on the RedHat family, relabels them with `restorecon`. A relabel
   failure is reported; on an Enforcing host a failure on the staged files
-  stops the restore before live files are touched, but recovery is best
+  stops the restore before the live SSH files are touched (the fail2ban step
+  has already run and may have changed the jail or service), but recovery is best
   effort and a later relabel failure can leave restored files in place. On
   Debian and Ubuntu it recreates `/run/sshd`;
 - re-checks the staged configuration with `sshd -t` and does not touch the
-  live files if it fails; then swaps it in, which puts the role's
+  live SSH files if it fails (the fail2ban step above may already have changed
+  the jail or service); then swaps it in, which puts the role's
   `00-steadyharden.conf` drop-in and the `Include` line back as they were in
   the snapshot;
 - if the run had switched `ssh.socket` to `ssh.service`, reverts that switch
   (restores the saved drop-ins and enablement links, reloads systemd, then
-  enables and starts the socket), with a fallback that, if the revert fails, attempts to start and verify an
-  sshd listener (best effort). The restore is resumable: an interrupted restore is picked up by the
+  enables and starts the socket), with a fallback that runs after a failure to stop `ssh.service` or to
+  bring up and verify the socket, and attempts to start and verify an sshd
+  listener (best effort; an earlier `daemon-reload` failure returns
+  immediately, without the fallback). The restore is resumable: an interrupted restore is picked up by the
   next run (timer, boot unit or by hand), and the original snapshot stays;
 - restarts the ssh service (when the socket was switched, the socket branch
   instead starts `ssh.socket` and checks it is active) and waits for a listener
@@ -664,6 +669,16 @@ If you hit a problem, please open a GitHub issue with the failure output
 
 ## Known limitations
 
+- On Red Hat-family distros (Rocky, AlmaLinux, Amazon Linux 2023), turning
+  `sshb` auto-reboot back off disables `sshb-auto-reboot.timer`
+  (`tasks/updates_redhat.yml`). That disable can remove a site-added `.wants`
+  or alias link to the timer, and only the role's unit files are backed up, not
+  enablement links.
+- If a site's `fail2ban.service` declares `Also=` companion units, a manual
+  restore that runs `systemctl disable fail2ban.service` can also disable those
+  companions and remove their enablement links. The manual pre-restore archive
+  keeps the `fail2ban.service` unit file and links that target it, but not
+  links to companion units.
 - The role owns `/etc/ansible/facts.d/steadyharden_ssh.fact` and rewrites it
   with its own fields (`managed_by`, `role_version`, `configured_at`,
   `settings_sha256`); fields added by an operator are not kept. When the

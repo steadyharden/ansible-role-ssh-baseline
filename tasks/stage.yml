@@ -38,6 +38,10 @@
 
 - name: Stage and validate the candidate configuration
   block:
+    - name: Reset the staging validator result
+      ansible.builtin.set_fact:
+        sshb_stage_validate: {}
+
     - name: Create the staging directory
       ansible.builtin.tempfile:
         state: directory

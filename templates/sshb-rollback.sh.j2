@@ -457,6 +457,10 @@ begin_core() {
     # revert_socket disables ${service}.service, which removes them, and puts
     # them back only after that disable.
     tq "creating the service enablement backup directory" mkdir -m 0700 -- "${snap}/socket-service" || die 1 "cannot create the service enablement backup."
+    # The listing goes to a file so find's exit status is kept; a failure aborts
+    # the snapshot before the timer is armed or anything is changed.
+    tfind "listing the enablement links for the snapshot" "${snap}/.links.list" /etc/systemd/system -maxdepth 3 -type l -print0 \
+      || { rm -f -- "${snap}/.links.list"; die 1 "cannot list the enablement links."; }
     while IFS= read -r -d '' link; do
       target="$(readlink -- "${link}" 2>/dev/null)" || continue
       if [[ "${target##*/}" == "${service}.socket" ]]; then
@@ -466,7 +470,8 @@ begin_core() {
         tq "copying a service enablement link into the snapshot" cp -a --parents -- "${link}" "${snap}/socket-service/" || die 1 "cannot back up a service enablement link."
         saved_svc+="${link}"$'\n'
       fi
-    done < <(find /etc/systemd/system -maxdepth 3 -type l -print0 2>/dev/null)
+    done < "${snap}/.links.list"
+    rm -f -- "${snap}/.links.list"
     p="/etc/systemd/system/${service}.socket"
     if [[ -L "${p}" ]]; then
       tq "copying the socket unit link into the snapshot" cp -a --parents -- "${p}" "${snap}/socket/" || die 1 "cannot back up ${p}."
