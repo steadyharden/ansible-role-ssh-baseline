@@ -94,8 +94,9 @@
       pending: >-
         Wait for the timer to fire and finish (the rollback starts at the end of
         the {{ sshb_rollback_seconds }} second window; lock waits and recovery
-        steps may add time), check journalctl -u sshb-rollback.service, then run
-        the role again.
+        steps may add time; the interval shown is this run's setting, and an
+        earlier transaction may have been armed with a different one), check
+        journalctl -u sshb-rollback.service, then run the role again.
       running: >-
         A rollback may be running (wait for it to finish) or the rollback
         service may have failed (it can be shown here as running). Read

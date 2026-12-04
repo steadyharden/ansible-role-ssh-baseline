@@ -1030,6 +1030,12 @@
             dest: /etc/systemd/system/sshb-test.target.wants/ssh.socket
             state: link
 
+        - name: Create the extra ssh.service enablement link
+          ansible.builtin.file:
+            src: "{{ sshb_rb_socket_fragment.stdout | trim | regex_replace('ssh\\.socket$', 'ssh.service') }}"
+            dest: /etc/systemd/system/sshb-test.target.wants/ssh.service
+            state: link
+
         - name: Read the clock for the injection deadline
           ansible.builtin.command: "date +%s"
           register: sshb_rb_now
@@ -1225,7 +1231,6 @@
               - sshb_rb_marker_b.stat.exists
               - sshb_rb_socket_state.stdout is search("socket_active=active")
               - sshb_rb_socket_state.stdout is search("socket_enabled=enabled")
-              - sshb_rb_socket_state.stdout is not search("service_enabled=enabled")
               - ('reverting the switch') in sshb_rollback_log.stdout
             fail_msg: |-
               ssh.socket activation was not restored:
@@ -1237,6 +1242,8 @@
           loop:
             - /etc/systemd/system/sshb-test.target.wants/ssh.socket
             - "{{ sshb_rb_snap_b }}/socket-enablement.txt"
+            - /etc/systemd/system/sshb-test.target.wants/ssh.service
+            - /etc/systemd/system/multi-user.target.wants/ssh.service
           register: sshb_rb_enablement_stat
           become: true
 
@@ -1248,8 +1255,17 @@
               - sshb_rb_enablement_stat.results[0].stat.lnk_source is search("/ssh\\.socket$")
               - sshb_rb_socket_state.stdout is search("socket_enabled=enabled")
               - sshb_rb_enablement_stat.results[1].stat.exists
+              - sshb_rb_enablement_stat.results[2].stat.exists
+              - sshb_rb_enablement_stat.results[2].stat.islnk
+              - sshb_rb_enablement_stat.results[2].stat.lnk_source is search("/ssh\\.service$")
+              # The default ssh.service enablement is unchanged: on Ubuntu with
+              # socket activation ssh.service is not wanted by multi-user.target
+              # (this replaces the old "service_enabled" check, which the
+              # restored site-made link legitimately changes).
+              - not sshb_rb_enablement_stat.results[3].stat.exists
             fail_msg: |-
-              The site-made ssh.socket enablement link was not restored, or the
+              A site-made enablement link (ssh.socket or ssh.service) was not
+              restored, the default ssh.service enablement changed, or the
               snapshot has no socket-enablement.txt:
               {{ sshb_rb_enablement_stat | to_json }}
       always:
@@ -1276,6 +1292,7 @@
             state: absent
           loop:
             - /etc/systemd/system/sshb-test.target.wants/ssh.socket
+            - /etc/systemd/system/sshb-test.target.wants/ssh.service
             - /etc/systemd/system/sshb-test.target.wants
           become: true
 

@@ -25,6 +25,9 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 
 ### Fixed
 
+- Rollback of a socket switch now also restores the site-made `ssh.service` enablement links (target `.wants`, `.requires`, alias links and a mask under `/etc/systemd/system`) that the revert's `systemctl disable ssh.service` could remove: they are saved in the snapshot (`socket-service/` tree, listed under `service-links:` in `socket-enablement.txt`, mode 0600) and put back after the disable. A snapshot without them restores nothing extra. The proxmox-rollback case B now also creates and asserts an extra `ssh.service` link; its old "ssh.service is not enabled" check became a check that `multi-user.target.wants/ssh.service` is absent, because the restored site link legitimately changes `is-enabled`.
+- The apply failure message for commit exit 23 now says the transaction was committed but the rollback timer could not be disarmed, instead of "NOT committed".
+- Message text: the shared `sshd -t` failure hint no longer says the candidate was "never installed"; the pending-timer hint notes the shown interval is this run's setting; the README recovery outline covers the socket branch's final step; the README opening claim about `Match` restrictions matches the implementation; the older changelog fail2ban summary notes the Amazon Linux 2023 exception to EPEL.
 - Message, hint and doc corrections: the fail2ban refusals no longer tell the operator to delete a possibly site-managed unit path or to install packages without the start inhibit; the staging failure and README no longer imply plain `sshd -t` shows the discarded candidate's error; the rollback lock-timeout message points to the snapshot named in `ACTIVE`; the unfinished-transaction hints cover a failed rollback service, a `rolled-back` state with a busy unit, and a missing `ACTIVE`; README qualifies `sshb_auto_updates_security_only` (only the role's own origin configuration), the `timeout` wrapping (services, not file utilities), the snapshot location rule and the exact-`enabled` socket condition.
 - Snapshot and other command failure output no longer prints site-defined paths into the apply output (only a generic step label and the exit code).
 - Message and doc corrections: README and changelog qualify "security-only" updates; the staging-failure message no longer suggests the check-mode diff shows the rejected candidate and the validator hint says the candidate was not installed; README state table, socket-fallback wording and the pending-timer hint corrected.
@@ -77,6 +80,7 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
 
 ### Docs
 
+- README known limitations: Ansible's own failure output for a failed module or command task may include raw system error text naming site-defined paths, units, users or SSH diagnostics; the role does not filter it.
 - README: the apply-time comparison excludes `00-steadyharden.conf`; a second
   run reports `changed=0` only on converged, unchanged hosts, with a known
   limitation for owner/mode drift on a managed drop-in; `user@host` handling
@@ -330,7 +334,8 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
   plain `ssh.service` before any config change (`sshb_socket_activation`,
   default `disable`), including cleanup of leftover socket drop-ins and
   links.
-- fail2ban with an sshd jail (EPEL on the RedHat family).
+- fail2ban with an sshd jail (EPEL on the RedHat family, except Amazon Linux
+  2023, which uses its stock repo).
 - Automatic security updates: unattended-upgrades on Debian/Ubuntu,
   dnf-automatic on the RedHat family, security-only by default (the role limits
   only its own origin configuration; other APT or dnf-automatic fragments can

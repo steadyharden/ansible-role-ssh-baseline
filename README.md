@@ -38,13 +38,15 @@ transaction and the fresh-login proof.
   configuration is rendered into a staging directory and asked, with
   `sshd -T -C user=<admin>,...`, what it would do for every admin user. If
   the effective `AllowUsers`, `AllowGroups`, `DenyUsers` or `DenyGroups`
-  (from any drop-in or `Match` block) exclude one of them, or public-key login
+  (from any drop-in, or from the `Match` blocks that apply to one evaluated
+  connection specification per admin; see the limits below) exclude one of them, or public-key login
   or root login for `root` is switched off, the run fails before any
   snapshot, timer or SSH configuration change is made (packages and the
   rollback helpers may already be installed by then). The check asks the staged `sshd`
   (`sshd -T -C`) for the Ansible connection's source address (read from
   `SSH_CONNECTION` before any privilege escalation), or for loopback when that
-  is unknown, so `Match Address` blocks are evaluated for the controller.
+  is unknown, so `Match Address` blocks are evaluated for the controller. The
+  user and host parts are approximations of how sshd matches them.
   `Allow/DenyUsers` entries of the form `user@host` are matched on the user
   part and on the host part (against the source address: glob or IPv4 CIDR).
   *Limits:* this is a configuration check, not a login. Only the controller's
@@ -507,8 +509,10 @@ effort. In outline, it:
   enables and starts the socket), with a fallback that, if the revert fails, attempts to start and verify an
   sshd listener (best effort). The restore is resumable: an interrupted restore is picked up by the
   next run (timer, boot unit or by hand), and the original snapshot stays;
-- restarts the ssh service and waits for a listener on the SSH port that
-  answers with an SSH banner (a banner check, not a full SSH handshake).
+- restarts the ssh service (when the socket was switched, the socket branch
+  instead starts `ssh.socket` and checks it is active) and waits for a listener
+  on the SSH port that answers with an SSH banner (a banner check, not a full
+  SSH handshake).
   `ROLLBACK_DONE` is written only after that check; if the check or the write
   fails the rollback is `ROLLBACK_FAILED`.
 
@@ -704,6 +708,13 @@ If you hit a problem, please open a GitHub issue with the failure output
   checks. Listener polling stops at about the budget but can run a little
   past it; there is no hard cap, and plain file operations are not
   time-limited.
+- When an Ansible module or command task fails (for example
+  `systemd_service`/`systemctl`, `getent`/`stat` lookups during preflight, mask
+  management, or the fresh-login probe), Ansible's normal failure output may
+  include the raw system error text from that tool, which can name
+  site-defined paths, unit names, users or SSH client diagnostics. The role
+  does not filter module error text (the rollback script's own commands print
+  only generic step labels).
 - A `sshb_backup_root` whose canonical target contains whitespace is
   unsupported. Preflight runs `realpath -m -- <root>` (the root need not exist
   yet) and fails unless the output splits into exactly one whitespace-separated

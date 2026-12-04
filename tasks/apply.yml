@@ -76,12 +76,21 @@
 - name: Fail unless the commit succeeded
   ansible.builtin.fail:
     msg: >-
+      {% if sshb_commit.rc == 23 %}
+      The fresh login worked and the transaction was committed (COMMITTED was
+      recorded), but the rollback timer could not be disarmed (exit 23):
+      {{ (sshb_commit.stderr | default('') ~ sshb_commit.stdout | default('')) | trim }}
+      A late rollback does nothing for a committed transaction; check
+      'systemctl status sshb-rollback.timer' and stop the timer by hand if it
+      is still active.
+      {% else %}
       The fresh login worked, but the transaction was NOT committed (exit
       {{ sshb_commit.rc }}): {{ (sshb_commit.stderr | default('') ~ sshb_commit.stdout | default('')) | trim }}
       Exit 20 or 21 means the sshb-rollback already started, finished or passed
       its deadline, so the host may be back on its previous configuration and
       the new one is NOT confirmed. Check 'journalctl -u sshb-rollback.service',
       then run the role again.
+      {% endif %}
   when: sshb_commit.rc != 0
 
 - name: Remember that the rollback timer is disarmed

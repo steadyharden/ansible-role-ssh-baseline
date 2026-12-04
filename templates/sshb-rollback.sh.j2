@@ -433,22 +433,37 @@ begin_core() {
     # any symlink to the unit (sockets.target.wants, a site target's .wants).
     # Save every such link (never followed) plus a mask/alias link of the unit
     # itself. Best effort: search depth 3 below /etc/systemd/system only.
-    local link target enabled_state="unknown" saved=""
+    local link target enabled_state="unknown" saved="" saved_svc=""
+    # The ${service}.service links (enablement, alias, mask) go to their own tree:
+    # revert_socket disables ${service}.service, which removes them, and puts
+    # them back only after that disable.
+    tq "creating the service enablement backup directory" mkdir -m 0700 -- "${snap}/socket-service" || die 1 "cannot create the service enablement backup."
     while IFS= read -r -d '' link; do
       target="$(readlink -- "${link}" 2>/dev/null)" || continue
-      [[ "${target##*/}" == "${service}.socket" ]] || continue
-      tq "copying a socket enablement link into the snapshot" cp -a --parents -- "${link}" "${snap}/socket/" || die 1 "cannot back up a socket enablement link."
-      saved+="${link}"$'\n'
+      if [[ "${target##*/}" == "${service}.socket" ]]; then
+        tq "copying a socket enablement link into the snapshot" cp -a --parents -- "${link}" "${snap}/socket/" || die 1 "cannot back up a socket enablement link."
+        saved+="${link}"$'\n'
+      elif [[ "${target##*/}" == "${service}.service" ]]; then
+        tq "copying a service enablement link into the snapshot" cp -a --parents -- "${link}" "${snap}/socket-service/" || die 1 "cannot back up a service enablement link."
+        saved_svc+="${link}"$'\n'
+      fi
     done < <(find /etc/systemd/system -maxdepth 3 -type l -print0 2>/dev/null)
     p="/etc/systemd/system/${service}.socket"
     if [[ -L "${p}" ]]; then
       tq "copying the socket unit link into the snapshot" cp -a --parents -- "${p}" "${snap}/socket/" || die 1 "cannot back up ${p}."
       saved+="${p}"$'\n'
     fi
+    # A mask (${service}.service -> /dev/null) is a link of the unit itself.
+    p="/etc/systemd/system/${service}.service"
+    if [[ -L "${p}" ]]; then
+      tq "copying the service unit link into the snapshot" cp -a --parents -- "${p}" "${snap}/socket-service/" || die 1 "cannot back up ${p}."
+      saved_svc+="${p}"$'\n'
+    fi
     enabled_state="$(systemctl is-enabled "${service}.socket" 2>/dev/null | head -n 1)" || true
     [[ -n "${enabled_state}" ]] || enabled_state="unknown"
     { printf 'is-enabled: %s\n' "${enabled_state}"
       printf 'links:\n%s' "${saved}"
+      printf 'service-links:\n%s' "${saved_svc}"
     } > "${snap}/socket-enablement.txt" 2>/dev/null || die 1 "cannot write the socket enablement record."
     tq "protecting the socket enablement record" chmod 0600 -- "${snap}/socket-enablement.txt" || die 1 "cannot protect the socket enablement record."
     printf '%s\n' "${service}.socket was switched to ${service}.service by this run; sshb-rollback reverts the switch." \
@@ -613,7 +628,7 @@ sshd_check() {
     esac
   fi
   # The diagnostics can quote config lines: only a generic message is logged.
-  log "ERROR: 'sshd -t' failed (diagnostics not logged). The staged candidate failed validation and was not installed; sshd -t on the host validates the live configuration only."
+  log "ERROR: 'sshd -t' failed (diagnostics not logged). The configuration failed sshd validation; sshd -t on the host validates the live configuration only."
   return 1
 }
 
@@ -1021,6 +1036,18 @@ revert_socket() {
   # Port ${port} has one owner: stop the service, then bind the socket at once.
   tsys stop "${service}.service" || { log "ERROR: could not stop ${service}.service; ${service}.socket cannot take port ${port}."; service_fallback; return 1; }
   tsys disable "${service}.service" || log "WARN: could not disable ${service}.service; continuing."
+  # The disable above can remove site-made ${service}.service links (target
+  # .wants, .requires, alias, mask). Put back exactly the ones saved at begin
+  # time; a snapshot without the directory (older, or none existed) restores
+  # nothing and is not an error.
+  if [[ -d "${snap}/socket-service/etc/systemd/system" ]]; then
+    if tq "restoring the service enablement links" cp -a "${snap}/socket-service/etc/systemd/system/." /etc/systemd/system/; then
+      log "restored $(find "${snap}/socket-service/etc/systemd/system" -type l 2>/dev/null | wc -l | tr -d '[:space:]') ${service}.service link(s) from the backup"
+      tsys daemon-reload || log "WARN: systemctl daemon-reload after restoring the ${service}.service links failed; continuing."
+    else
+      log "ERROR: could not restore the ${service}.service links from ${snap}/socket-service; continuing with the unit switch."
+    fi
+  fi
   local ok=1
   if ! tsys enable "${service}.socket"; then log "ERROR: could not enable ${service}.socket."; ok=0
   elif ! tsys start "${service}.socket"; then log "ERROR: could not start ${service}.socket."; ok=0
