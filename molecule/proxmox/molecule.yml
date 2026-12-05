@@ -18,8 +18,14 @@
 #     - static IP block (example defaults: 192.0.2.0/24, gateway .1, hosts 110-119)
 #   SHB_TEST_TEMPLATE_<NAME> - source template VMID per platform,
 #     e.g. SHB_TEST_TEMPLATE_U2404 for the u2404 platform below
+#   SHB_TEST_VMID_<NAME> - clone VMID per platform (a free block of 9 VMIDs),
+#     e.g. SHB_TEST_VMID_U2404 for the u2404 platform below. Required, no
+#     default: no VMID is committed.
+#   SHB_TEST_VMID_MIN, SHB_TEST_VMID_MAX - the safety range every clone VMID
+#     must stay inside. MIN is also the lowest clone VMID (the base of the
+#     static IP offset below). Required, no default.
 # The real values live in the untracked ~/.config/steadyharden/proxmox.env,
-# lab.env and lab-templates.env files; never commit them.
+# lab.env, lab-templates.env and lab-vmids.env files; never commit them.
 
 dependency:
   name: galaxy
@@ -30,9 +36,10 @@ driver:
 
 platforms:
   # The clone VMID below doubles as the static IP offset: each platform gets
-  # SHB_TEST_FIRST + (vmid - SHB_TEST_VMID_MIN). Deriving it from the explicit VMID keeps
-  # single-platform runs (--platform-name) on their own address. The
-  # committed SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX range is a safety guard, not a lab-specific value.
+  # SHB_TEST_FIRST + (vmid - SHB_TEST_VMID_MIN). Deriving it from the explicit
+  # VMID keeps single-platform runs (--platform-name) on their own address.
+  # The SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX range is a safety guard that
+  # comes from the environment, like the VMIDs themselves.
   - name: u2404
     vmid: "${SHB_TEST_VMID_U2404}"
   - name: u2604

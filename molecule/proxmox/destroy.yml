@@ -19,13 +19,23 @@
     sshb_pool: "{{ lookup('ansible.builtin.env', 'SHB_TEST_POOL') | default('molecule-test', true) }}"
     sshb_owner_tag: shb_molecule
   tasks:
-    - name: Assert every clone VMID is inside the SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX guard range
+    - name: Assert the clone VMID inputs are set and inside the guard range
+      # The VMIDs come from SHB_TEST_VMID_<NAME> (one per platform) and the
+      # guard range from SHB_TEST_VMID_MIN / SHB_TEST_VMID_MAX; nothing is
+      # committed (see molecule/proxmox/README.md). Molecule interpolates
+      # them as strings, so each value is checked for digits before use.
       ansible.builtin.assert:
         that:
-          - sshb_vmid_guard_min <= item.vmid <= sshb_vmid_guard_max
+          - sshb_vmid_guard_min > 0
+          - sshb_vmid_guard_min <= sshb_vmid_guard_max
+          - item.vmid | string is match('^[0-9]+$')
+          - sshb_vmid_guard_min <= (item.vmid | int) <= sshb_vmid_guard_max
         fail_msg: >-
-          Clone VMID {{ item.vmid }} for platform {{ item.name }} is outside
-          the allowed test range {{ sshb_vmid_guard_min }}-{{ sshb_vmid_guard_max }}.
+          Clone VMID '{{ item.vmid }}' for platform {{ item.name }} is not a
+          number or is outside the allowed test range
+          {{ sshb_vmid_guard_min }}-{{ sshb_vmid_guard_max }}. Set
+          SHB_TEST_VMID_MIN, SHB_TEST_VMID_MAX and
+          SHB_TEST_VMID_{{ item.name | upper }}; see molecule/proxmox/README.md.
       loop: "{{ molecule_yml.platforms }}"
       loop_control:
         label: "{{ item.name }}"

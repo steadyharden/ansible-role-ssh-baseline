@@ -23,7 +23,7 @@ What the checks actually do (`verify.yml`):
   `molecule-plugins` and the `community.proxmox` collection.
 - The throwaway key pair `~/.ssh/molecule_pve` / `~/.ssh/molecule_pve.pub`
   used for the cloud-init user `molecule` on the test VMs.
-- Environment variables from three untracked files (never commit them, never
+- Environment variables from four untracked files (never commit them, never
   print their values):
   - `~/.config/steadyharden/proxmox.env` — `PROXMOX_HOST`, `PROXMOX_USER`,
     `PROXMOX_TOKEN_ID`, `PROXMOX_TOKEN_SECRET` (API auth; required, `create`
@@ -42,11 +42,23 @@ What the checks actually do (`verify.yml`):
     `SHB_TEST_TEMPLATE_ALMA10`, `SHB_TEST_TEMPLATE_ROCKY10`,
     `SHB_TEST_TEMPLATE_AL2023`; plus `SHB_TEST_POOL` (target pool for the
     clones, default `molecule-test`).
+  - `~/.config/steadyharden/lab-vmids.env` — one clone VMID per platform:
+    `SHB_TEST_VMID_U2404`, `SHB_TEST_VMID_U2604`, `SHB_TEST_VMID_D12`,
+    `SHB_TEST_VMID_D13`, `SHB_TEST_VMID_ROCKY9`, `SHB_TEST_VMID_ALMA9`,
+    `SHB_TEST_VMID_ALMA10`, `SHB_TEST_VMID_ROCKY10`, `SHB_TEST_VMID_AL2023`
+    (a free block of 9 VMIDs on the node, numbered consecutively in the
+    order listed here), plus the safety range `SHB_TEST_VMID_MIN` (the first
+    VMID of the block) and `SHB_TEST_VMID_MAX` (the last VMID you allow the
+    harness to touch; it may be higher than the ninth VMID). Every clone VMID
+    must lie between them. No VMID is committed to the repository, and there
+    are no defaults: `create` and `destroy` fail with a clear message if one
+    is unset or not a number.
 
 Inputs fall into three groups; nothing lab-specific is committed:
 
-- **Required, no default:** the four API variables and one
-  `SHB_TEST_TEMPLATE_<NAME>` per platform you run. `SHB_TEST_NET`,
+- **Required, no default:** the four API variables, one
+  `SHB_TEST_TEMPLATE_<NAME>` and one `SHB_TEST_VMID_<NAME>` per platform you
+  run, and `SHB_TEST_VMID_MIN` / `SHB_TEST_VMID_MAX`. `SHB_TEST_NET`,
   `SHB_TEST_GW`, `SHB_TEST_FIRST` and `SHB_TEST_LAST` fall back to
   documentation-range examples (`192.0.2`, `192.0.2.1`, `110`, `119`), which
   will not reach a real lab, so set them.
@@ -56,7 +68,8 @@ Inputs fall into three groups; nothing lab-specific is committed:
 - **Inherited, not set by the harness:** the storage and bridge come from the
   template (linked clones share its storage and keep its NIC), so
   `PROXMOX_STORAGE` and `PROXMOX_BRIDGE` are not read by `create.yml`. The
-  clone VMIDs (SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX guard range) are fixed in `molecule.yml`.
+  clone VMIDs and their guard range come from the `SHB_TEST_VMID_*` variables
+  above; `molecule.yml` only references them.
 
 ### VM ownership
 
@@ -276,6 +289,7 @@ set -a
 source ~/.config/steadyharden/proxmox.env
 source ~/.config/steadyharden/lab.env
 source ~/.config/steadyharden/lab-templates.env
+source ~/.config/steadyharden/lab-vmids.env
 set +a
 
 # One distro (fast loop):
@@ -293,5 +307,5 @@ molecule destroy -s proxmox
 Each platform's clone VMID doubles as its static IP offset: the address is
 `SHB_TEST_FIRST + (vmid - SHB_TEST_VMID_MIN)`, so single-platform runs
 (`--platform-name`) always get their own address. `create.yml` and
-`destroy.yml` assert the VMID stays inside the SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX guard range
-before touching anything.
+`destroy.yml` assert every VMID is a number inside the `SHB_TEST_VMID_MIN` to
+`SHB_TEST_VMID_MAX` guard range before touching anything.

@@ -20,8 +20,9 @@ driver:
 
 platforms:
   # Same platform set as molecule/proxmox: clone VMIDs double as the static
-  # IP offsets (SHB_TEST_FIRST + (vmid - SHB_TEST_VMID_MIN)); SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX is a safety
-  # guard, not a lab-specific value.
+  # IP offsets (SHB_TEST_FIRST + (vmid - SHB_TEST_VMID_MIN)). The VMIDs and
+  # the SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX safety guard come from the
+  # environment (SHB_TEST_VMID_<NAME>, see molecule/proxmox/README.md).
   - name: u2404
     vmid: "${SHB_TEST_VMID_U2404}"
   - name: u2604

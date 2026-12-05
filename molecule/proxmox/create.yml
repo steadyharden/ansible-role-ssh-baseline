@@ -2,7 +2,7 @@
 # Create the Proxmox test VMs for steadyharden.ssh_baseline (build-plan task A9).
 # API auth comes only from the PROXMOX_HOST / PROXMOX_USER / PROXMOX_TOKEN_ID /
 # PROXMOX_TOKEN_SECRET environment variables; every other lab-specific value
-# (node, pool, static IPs, template VMIDs) also comes from the environment
+# (node, pool, static IPs, clone and template VMIDs) also comes from the environment
 # (see molecule/proxmox/README.md). Nothing lab-specific is committed.
 
 - name: Create
@@ -28,13 +28,23 @@
     sshb_owner_tag: shb_molecule
     sshb_pubkey: "{{ lookup('ansible.builtin.file', sshb_ssh_dir ~ '/molecule_pve.pub') | trim }}"
   tasks:
-    - name: Assert every clone VMID is inside the SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX guard range
+    - name: Assert the clone VMID inputs are set and inside the guard range
+      # The VMIDs come from SHB_TEST_VMID_<NAME> (one per platform) and the
+      # guard range from SHB_TEST_VMID_MIN / SHB_TEST_VMID_MAX; nothing is
+      # committed (see molecule/proxmox/README.md). Molecule interpolates
+      # them as strings, so each value is checked for digits before use.
       ansible.builtin.assert:
         that:
-          - sshb_vmid_guard_min <= item.vmid <= sshb_vmid_guard_max
+          - sshb_vmid_guard_min > 0
+          - sshb_vmid_guard_min <= sshb_vmid_guard_max
+          - item.vmid | string is match('^[0-9]+$')
+          - sshb_vmid_guard_min <= (item.vmid | int) <= sshb_vmid_guard_max
         fail_msg: >-
-          Clone VMID {{ item.vmid }} for platform {{ item.name }} is outside
-          the allowed test range {{ sshb_vmid_guard_min }}-{{ sshb_vmid_guard_max }}.
+          Clone VMID '{{ item.vmid }}' for platform {{ item.name }} is not a
+          number or is outside the allowed test range
+          {{ sshb_vmid_guard_min }}-{{ sshb_vmid_guard_max }}. Set
+          SHB_TEST_VMID_MIN, SHB_TEST_VMID_MAX and
+          SHB_TEST_VMID_{{ item.name | upper }}; see molecule/proxmox/README.md.
       loop: "{{ molecule_yml.platforms }}"
       loop_control:
         label: "{{ item.name }}"
@@ -58,7 +68,7 @@
         that:
           - sshb_first <= sshb_last
           - sshb_last - sshb_first < 10
-          - sshb_first + (item.vmid - sshb_vmid_guard_min) <= sshb_last
+          - sshb_first + ((item.vmid | int) - sshb_vmid_guard_min) <= sshb_last
         fail_msg: >-
           Static IP block {{ sshb_net }}.{{ sshb_first }}-{{ sshb_last }}
           (at most 10 addresses) does not cover platform {{ item.name }}.
@@ -71,8 +81,8 @@
         sshb_platforms: >-
           {{ sshb_platforms | default([]) + [{
             'name': item.name,
-            'vmid': item.vmid,
-            'address': sshb_net ~ '.' ~ (sshb_first + (item.vmid - sshb_vmid_guard_min)),
+            'vmid': item.vmid | int,
+            'address': sshb_net ~ '.' ~ (sshb_first + ((item.vmid | int) - sshb_vmid_guard_min)),
             'template': lookup('ansible.builtin.env', 'SHB_TEST_TEMPLATE_' ~ (item.name | upper)) | int
           }] }}
       loop: "{{ molecule_yml.platforms }}"
