@@ -205,7 +205,7 @@ finished successfully.
    roles:
      - name: steadyharden.ssh_baseline
        src: https://github.com/steadyharden/ansible-role-ssh-baseline.git
-       version: main   # unreleased: no version tag exists yet; pin a tag here once one is published
+       version: v0.1.0   # pin a release tag
    ```
 
    ```bash
@@ -821,4 +821,4 @@ GitHub issues: <https://github.com/steadyharden/ansible-role-ssh-baseline/issues
 ## License
 
 [MIT](LICENSE). Copyright (c) 2026 Mackie Family Co. LLC.
-SteadyHarden is a trade name of Mackie Family Co. LLC.
+SteadyHarden™ is a trade name of Mackie Family Co. LLC.

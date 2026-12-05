@@ -7,13 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Nothing has been tagged or published yet: `v0.1.0` does not exist. All of the
-entries below, including the ones that used to sit under a dated `0.1.0`
-heading, are pre-release work towards the first release, so they live in one
-`Unreleased` section. When the release is tagged this section becomes
-`[0.1.0]` with the tag date. Some "Fixed" entries repair behaviour that was
-written earlier in the same unreleased series; they stay listed because they
-record why the current design is what it is.
+## [0.1.0] - 2026-12-04
+
+First release. The entries below cover all of the work done before it. Some
+"Fixed" entries repair behaviour that was written earlier in the same
+pre-release series; they stay listed because they record why the current
+design is what it is.
+
+Harness: the Proxmox scenarios (`molecule/proxmox` and `molecule/proxmox-rollback`) no longer commit clone VMIDs or a VMID guard range. `molecule.yml` takes each clone VMID from `SHB_TEST_VMID_<NAME>`, and `create.yml`/`destroy.yml` take the safety range from `SHB_TEST_VMID_MIN` and `SHB_TEST_VMID_MAX`, check that every value is a number inside the range and fail with a clear message when one is unset. There are no defaults. Anyone running these scenarios must now set the new variables (see `molecule/proxmox/README.md`); the role itself is unchanged.
 
 Harness: the proxmox-rollback case A now defers its assertions: the apply rescue only records the failure, the verify play writes a redacted evidence file (`/tmp/a10-r39-caseA-<platform>.txt`) and the ban helper logs timestamped ban results, then the assertions run.
 
@@ -312,7 +313,7 @@ Harness: the proxmox-rollback case C verify now waits for a new boot id (not jus
   it.
 - Proxmox VM Molecule scenario (`molecule/proxmox`, build-plan task A9):
   real VMs cloned from the lab templates as linked clones (VMIDs guarded to
-  SHB_TEST_VMID_MIN to SHB_TEST_VMID_MAX, static IPs from the lab block) and converged over real SSH.
+  a configured range, static IPs from the lab block) and converged over real SSH.
   The verify step proves a fresh key login works from the controller, that
   a password-only login is refused, and that the login still works after a
   reboot; on Ubuntu it also asserts exactly one listener process owns the
