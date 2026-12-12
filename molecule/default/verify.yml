@@ -44,16 +44,32 @@
           register: sshb_apt_config
           changed_when: false
 
-        - name: Assert a security origin is configured
+        - name: Assert a security origin is configured on Debian
+          # apt-config dump shows the origins unexpanded (as APT stores them).
+          # Debian matches on origin, codename and label via Origins-Pattern.
+          ansible.builtin.assert:
+            that:
+              - >-
+                'Unattended-Upgrade::Origins-Pattern:: "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";'
+                in sshb_apt_config.stdout
+              - >-
+                'Unattended-Upgrade::Origins-Pattern:: "origin=Debian,codename=${distro_codename},label=Debian-Security";'
+                in sshb_apt_config.stdout
+          when: ansible_facts['distribution'] == "Debian"
+
+        - name: Assert a security origin is configured on Ubuntu
           # apt-config dump shows the origins unexpanded (as APT stores them).
           ansible.builtin.assert:
             that:
-              - sshb_apt_config.stdout is search('"\${distro_id}:\${distro_codename}-security"')
+              - >-
+                'Unattended-Upgrade::Allowed-Origins:: "${distro_id}:${distro_codename}-security";'
+                in sshb_apt_config.stdout
+          when: ansible_facts['distribution'] != "Debian"
 
         - name: Assert no non-security origin slipped in
           ansible.builtin.assert:
             that:
-              - sshb_apt_config.stdout is not search('"\${distro_id}:\${distro_codename}-updates"')
+              - sshb_apt_config.stdout is not search('Unattended-Upgrade::(Origins-Pattern|Allowed-Origins)::.*(-updates|-backports|-proposed)')
 
     - name: Assert dnf-automatic applies security updates on the RedHat family
       when: ansible_facts['os_family'] == "RedHat"

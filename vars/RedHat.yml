@@ -10,11 +10,13 @@ sshb_service: sshd
 # Rocky 10.3 and AlmaLinux 10.3 container images: dnf 4.20, and no dnf5
 # packages in the EL 10 repos), and Amazon Linux 2023 ships dnf 4.14, so
 # dnf-automatic keeps the same package name, /etc/dnf/automatic.conf, and
-# dnf-automatic.timer on EL 9, EL 10, and Amazon Linux 2023.
+# dnf-automatic.timer on EL 9, EL 10, and Amazon Linux 2023. diffutils
+# provides cmp and diff for sshb-rollback (minimal EL 9 images omit it).
 # ASSUMPTION: the x86_64 EL 10 repos match the aarch64 ones checked.
 sshb_packages:
   - openssh-server
   - dnf-automatic
+  - diffutils
 # fail2ban and its systemd backend: on EL they ship in EPEL (EPEL 10
 # carries fail2ban 1.1.0 without needing CRB); Amazon Linux 2023 carries
 # both in its stock amazonlinux repo, so no extra repo is added there.

@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Inhibit reconciliation (`tasks/inhibit_reconcile.yml`) now verifies role-owned
+  `policy-rc.d` and EL runtime-mask markers via host-side SHA-256 checksums
+  from `ansible.builtin.stat` (`follow: false`, `no_log: true`) instead of
+  calling `cmp`, fixing failures on minimal Rocky Linux 9 images without
+  `diffutils` while keeping host file contents out of Ansible output and
+  ignoring symlinks or directories.
+- RedHat-family package installation (`vars/RedHat.yml`) now includes
+  `diffutils` in `sshb_packages` so `cmp` and `diff` are present for
+  `/usr/local/sbin/sshb-rollback` on minimal EL 9 hosts.
+- Molecule verification (`molecule/default/verify.yml`) now checks Debian's
+  `Unattended-Upgrade::Origins-Pattern` security entries separately from
+  Ubuntu's `Unattended-Upgrade::Allowed-Origins` entry and rejects `-updates`,
+  `-backports`, and `-proposed` origins across both.
+- `.github/dependabot.yml` now starts with the `---` document marker required
+  by `yamllint` and `ansible-lint`.
+- `meta/main.yml` now uses `versions: [all]` for `Ubuntu` so `schema[meta]`
+  passes on both `ansible-lint 25.6.1` (the `ansible-core 2.16` CI leg, whose
+  schema predates `resolute`) and current `ansible-lint`; actual support
+  remains Ubuntu 24.04 and 26.04 as enforced by `tasks/assert.yml`.
+
+### Changed
+
+- CI workflow (`.github/workflows/ci.yml`): bumped `actions/checkout` from v4
+  to v7 and `actions/setup-python` from v5 to v7 across `lint`, `molecule`,
+  and `release` jobs.
+
 ## [0.1.0] - 2026-12-04
 
 First release. The entries below cover all of the work done before it. Some

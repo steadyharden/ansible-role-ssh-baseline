@@ -188,7 +188,9 @@ transaction and the fresh-login proof.
 - `ss` (iproute2), `flock` (util-linux) and `timeout` (coreutils) on the
   target. They ship with the supported images; the role checks for them in
   preflight and fails before changing anything if one is missing. It does not
-  install them.
+  install them. On the RedHat family, `diffutils` is installed with the role's
+  required packages so `sshb-rollback` has `cmp` and `diff` on minimal EL
+  images (Debian and Ubuntu ship `diffutils` as an essential package).
 - Each admin user already exists on the target with an SSH key in
   `~/.ssh/authorized_keys`.
 

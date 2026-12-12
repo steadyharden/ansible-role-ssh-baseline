@@ -11,32 +11,21 @@
 #     /run/sshb-inhibit.<unit> exists with exactly sshb_inhibit_marker_content;
 #     the role writes that marker before it sets the mask, and only when no
 #     mask existed.
+# Ownership is verified via host-side SHA-256 checksums from
+# ansible.builtin.stat (follow: false, no_log: true): host file contents never
+# enter Ansible results, diffs or verbose output, symlinks/directories are
+# never mistaken for role markers, and no external diffutils/cmp binary is
+# required.
 
 - name: Look for a policy-rc.d
   ansible.builtin.stat:
     path: /usr/sbin/policy-rc.d
+    follow: false
+    get_checksum: true
+    checksum_algorithm: sha256
   register: sshb_rec_policy
-  when: ansible_facts['os_family'] == "Debian"
-
-# The comparison runs on the host (cmp -s against the expected content on
-# stdin, prints nothing); host file contents never enter Ansible results,
-# diffs or verbose output. Only the exit status is kept. no_log: true also
-# hides the invocation (the expected content on stdin) from task output; the
-# registered rc stays readable by the later tasks.
-# Exit 0 = identical, 1 = different. Any other status fails the task.
-- name: Check whether the policy-rc.d is the one this role wrote
-  ansible.builtin.command:
-    argv: [cmp, -s, /usr/sbin/policy-rc.d, "-"]
-    stdin: "{{ sshb_policy_rc_content }}"
-    stdin_add_newline: false
-  register: sshb_rec_policy_cmp
-  changed_when: false
-  failed_when: sshb_rec_policy_cmp.rc not in [0, 1]
-  check_mode: false
   no_log: true
-  when:
-    - ansible_facts['os_family'] == "Debian"
-    - sshb_rec_policy.stat.exists
+  when: ansible_facts['os_family'] == "Debian"
 
 - name: Remove a policy-rc.d this role left behind
   ansible.builtin.file:
@@ -44,53 +33,45 @@
     state: absent
   when:
     - ansible_facts['os_family'] == "Debian"
-    - sshb_rec_policy.stat.exists
-    - sshb_rec_policy_cmp.rc == 0
+    - (sshb_rec_policy.stat | default({})).exists | default(false)
+    - (sshb_rec_policy.stat | default({})).isreg | default(false)
+    - (sshb_rec_policy.stat | default({})).checksum | default('') == (sshb_policy_rc_content | hash('sha256'))
 
 - name: Look for runtime masks this role left behind
   ansible.builtin.stat:
     path: "/run/sshb-inhibit.{{ item }}"
+    follow: false
+    get_checksum: true
+    checksum_algorithm: sha256
   register: sshb_rec_marks
+  no_log: true
   loop: [fail2ban.service, nftables.service]
   when: ansible_facts['os_family'] == "RedHat"
 
-- name: Check whether each marker is the one this role wrote
-  ansible.builtin.command:
-    argv: [cmp, -s, "/run/sshb-inhibit.{{ item.item }}", "-"]
-    stdin: "{{ sshb_inhibit_marker_content }}"
-    stdin_add_newline: false
-  register: sshb_rec_marks_cur
+- name: Remove the runtime mask this role left behind
+  ansible.builtin.command: "systemctl unmask --runtime {{ item.item }}"  # noqa: command-instead-of-module
+  changed_when: true
   loop: "{{ sshb_rec_marks.results | default([]) }}"
   loop_control:
     label: "{{ item.item }}"
-  changed_when: false
-  failed_when: sshb_rec_marks_cur.rc not in [0, 1]
-  check_mode: false
-  no_log: true
-  when:
-    - ansible_facts['os_family'] == "RedHat"
-    - item.stat.exists | default(false)
-
-- name: Remove the runtime mask this role left behind
-  ansible.builtin.command: "systemctl unmask --runtime {{ item.item.item }}"  # noqa: command-instead-of-module
-  changed_when: true
-  loop: "{{ sshb_rec_marks_cur.results | default([]) }}"
-  loop_control:
-    label: "{{ item.item.item }}"
   when:
     - ansible_facts['os_family'] == "RedHat"
     - not ansible_check_mode
     - not (item.skipped | default(false))
-    - item.rc | default(1) == 0
+    - (item.stat | default({})).exists | default(false)
+    - (item.stat | default({})).isreg | default(false)
+    - (item.stat | default({})).checksum | default('') == (sshb_inhibit_marker_content | hash('sha256'))
 
 - name: Remove the markers of the runtime masks this role left behind
   ansible.builtin.file:
-    path: "/run/sshb-inhibit.{{ item.item.item }}"
+    path: "/run/sshb-inhibit.{{ item.item }}"
     state: absent
-  loop: "{{ sshb_rec_marks_cur.results | default([]) }}"
+  loop: "{{ sshb_rec_marks.results | default([]) }}"
   loop_control:
-    label: "{{ item.item.item }}"
+    label: "{{ item.item }}"
   when:
     - ansible_facts['os_family'] == "RedHat"
     - not (item.skipped | default(false))
-    - item.rc | default(1) == 0
+    - (item.stat | default({})).exists | default(false)
+    - (item.stat | default({})).isreg | default(false)
+    - (item.stat | default({})).checksum | default('') == (sshb_inhibit_marker_content | hash('sha256'))
