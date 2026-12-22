@@ -1036,6 +1036,22 @@
             dest: /etc/systemd/system/sshb-test.target.wants/ssh.service
             state: link
 
+        - name: Create the ssh.socket drop-in directory for the case B drop-in test
+          ansible.builtin.file:
+            path: /etc/systemd/system/ssh.socket.d
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: Create a regular ssh.socket drop-in for the case B restore test
+          ansible.builtin.copy:
+            content: "# sshb-case-b-saved-dropin\n"
+            dest: /etc/systemd/system/ssh.socket.d/99-sshb-test.conf
+            owner: root
+            group: root
+            mode: "0644"
+
         - name: Read the clock for the injection deadline
           ansible.builtin.command: "date +%s"
           register: sshb_rb_now
@@ -1269,10 +1285,10 @@
               snapshot has no socket-enablement.txt:
               {{ sshb_rb_enablement_stat | to_json }}
 
-        # A manual restore must keep what it displaces, also a REGULAR file an
-        # operator put where the snapshot holds a link. Replace the restored
-        # site-made ssh.service link by a marker file, restore the case B
-        # snapshot by hand, then look in the pre-restore archive.
+        # A manual restore must keep what it displaces: a REGULAR file an
+        # operator put where the snapshot holds a link, and a SYMLINK (plus its
+        # regular-file target's previous contents, without modifying the target)
+        # where the snapshot holds a regular drop-in.
         - name: Replace the site-made ssh.service link by a regular marker file
           ansible.builtin.copy:
             content: "sshb-replaced-marker-case-b\n"
@@ -1280,6 +1296,24 @@
             owner: root
             group: root
             mode: "0644"
+            force: true
+          become: true
+
+        - name: Create a target file outside systemd for the case B symlink test
+          ansible.builtin.copy:
+            content: "sshb-symlink-target-untouched-case-b\n"
+            dest: /tmp/sshb-case-b-symlink-target.conf
+            owner: root
+            group: root
+            mode: "0644"
+            force: true
+          become: true
+
+        - name: Replace the restored ssh.socket drop-in by a symlink to that target
+          ansible.builtin.file:
+            src: /tmp/sshb-case-b-symlink-target.conf
+            dest: /etc/systemd/system/ssh.socket.d/99-sshb-test.conf
+            state: link
             force: true
           become: true
 
@@ -1294,23 +1328,39 @@
             set -o pipefail
             d="$(ls -d /var/backups/steadyharden/ssh/pre-restore-* | tail -n 1)"
             f="$d/replaced/etc/systemd/system/sshb-test.target.wants/ssh.service"
+            dropin="/etc/systemd/system/ssh.socket.d/99-sshb-test.conf"
+            tgt_real="$(realpath -e /tmp/sshb-case-b-symlink-target.conf)"
+            l="$d/replaced${dropin}"
+            t="$d/replaced-targets${tgt_real}"
             echo "archive=$d"
             echo "marker_file=$([ -f "$f" ] && [ ! -L "$f" ] && cat "$f" || echo none)"
             echo "manifest_lists=$(grep -cxF 'replaced/etc/systemd/system/sshb-test.target.wants/ssh.service' "$d/MANIFEST")"
             echo "live_is_link=$([ -L /etc/systemd/system/sshb-test.target.wants/ssh.service ] && echo yes || echo no)"
+            echo "target_untouched=$(cat "${tgt_real}" 2>/dev/null || echo missing)"
+            echo "live_dropin_regular=$([ -f "${dropin}" ] && [ ! -L "${dropin}" ] && cat "${dropin}" || echo wrong)"
+            echo "archive_dropin_link=$([ -L "$l" ] && readlink -- "$l" || echo none)"
+            echo "archive_target=$([ -f "$t" ] && [ ! -L "$t" ] && cat "$t" || echo none)"
+            echo "manifest_lists_link=$(grep -cxF "replaced${dropin}" "$d/MANIFEST")"
+            echo "manifest_lists_target=$(grep -cxF "replaced-targets${tgt_real}" "$d/MANIFEST")"
           args:
             executable: /bin/bash
           register: sshb_rb_b_archive
           changed_when: false
           become: true
 
-        - name: Assert the replaced regular file was archived and the link is back
+        - name: Assert the replaced regular file and symlink target were archived safely
           ansible.builtin.assert:
             that:
               - sshb_rb_b_archive.stdout is search("marker_file=sshb-replaced-marker-case-b")
               - sshb_rb_b_archive.stdout is search("manifest_lists=1")
               - sshb_rb_b_archive.stdout is search("live_is_link=yes")
-            fail_msg: "The manual restore did not archive the replaced file: {{ sshb_rb_b_archive.stdout }}"
+              - sshb_rb_b_archive.stdout is search("target_untouched=sshb-symlink-target-untouched-case-b")
+              - sshb_rb_b_archive.stdout is search("live_dropin_regular=# sshb-case-b-saved-dropin")
+              - sshb_rb_b_archive.stdout is search("archive_dropin_link=/tmp/sshb-case-b-symlink-target.conf")
+              - sshb_rb_b_archive.stdout is search("archive_target=sshb-symlink-target-untouched-case-b")
+              - sshb_rb_b_archive.stdout is search("manifest_lists_link=1")
+              - sshb_rb_b_archive.stdout is search("manifest_lists_target=1")
+            fail_msg: "The manual restore did not archive the replaced entries safely: {{ sshb_rb_b_archive.stdout }}"
 
         - name: Remove the case B pre-restore archive
           ansible.builtin.shell: |
@@ -1347,10 +1397,15 @@
             - /etc/systemd/system/sshb-test.target.wants/ssh.socket
             - /etc/systemd/system/sshb-test.target.wants/ssh.service
             - /etc/systemd/system/sshb-test.target.wants
+            - /etc/systemd/system/ssh.socket.d/99-sshb-test.conf
+            - /tmp/sshb-case-b-symlink-target.conf
           become: true
 
-        - name: Remove the drop-in directory if the injection was all it held
-          ansible.builtin.command: "rmdir /etc/systemd/system/ssh.service.d"
+        - name: Remove the drop-in directories if the case B files were all they held
+          ansible.builtin.command: "rmdir {{ item }}"
+          loop:
+            - /etc/systemd/system/ssh.service.d
+            - /etc/systemd/system/ssh.socket.d
           changed_when: false
           failed_when: false
           become: true

@@ -9,6 +9,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Socket and service-link restore in `templates/sshb-rollback.sh.j2`
+  (`revert_socket()` / `restore_systemd_tree()`) now installs saved entries
+  entry by entry with `cp -a --remove-destination -T` and safe handling of
+  conflicts: destination symlinks are replaced without dereferencing (never
+  writing through a live symlink or a symlinked parent directory), while a
+  conflicting real directory at a saved non-directory path (or a conflicting
+  non-directory at a saved directory path) is moved aside to a unique
+  `<path>.sshb-displaced.<UTC timestamp>[.N]` sibling instead of deleted (with
+  a generic WARN, or left in place with an ERROR if moving aside fails).
+  Directory attributes are preserved in post-order and repeated restores remain
+  idempotent. During manual restores, `capture_replaced()` also keeps the
+  previous contents of a replaced symlink's regular-file target under
+  `replaced-targets/<canonical path>` in the pre-restore archive (listed in
+  `MANIFEST`, backward compatible with existing `replaced/` entries, skipping
+  dangling symlinks, non-regular targets, `/proc`/`/sys`/`/dev`, backup/work
+  directories, and targets over 1 MiB).
+- Restore-path commands in `templates/sshb-rollback.sh.j2` (`restore_config()`,
+  `restore_fail2ban()`, `revert_socket()` / `restore_systemd_tree()`,
+  `service_fallback()`, `capture_body()`, `capture_replaced()`,
+  `finish_restore()`, `rollback_locked()`) now run through the capture wrappers
+  (`tq`/`tcap`/`tfind`) or captured stderr with generic step labels, preventing
+  raw `cp`/`mv`/`rm`/`mkdir`/`sed` diagnostics naming site-defined paths from
+  reaching recovery output while keeping exit codes and existing log lines
+  unchanged.
+- Added offline verification `molecule/offline/restore_hardening_check.sh` and
+  extended `molecule/proxmox-rollback/verify.yml` (case B) to cover
+  symlink-safe socket restores, `replaced-targets/` archiving, dangling
+  symlinks, normal restores, and generic failure labels; updated `README.md` to
+  document the new behavior and remove the two resolved Known limitations.
 - Inhibit reconciliation (`tasks/inhibit_reconcile.yml`) now verifies role-owned
   `policy-rc.d` and EL runtime-mask markers via host-side SHA-256 checksums
   from `ansible.builtin.stat` (`follow: false`, `no_log: true`) instead of

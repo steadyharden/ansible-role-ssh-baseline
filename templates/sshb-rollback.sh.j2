@@ -96,6 +96,7 @@ self="/usr/local/sbin/sshb-rollback"
 timer_unit="sshb-rollback.timer"
 rb_unit="sshb-rollback.service"
 jail="/etc/fail2ban/jail.d/steadyharden.local"
+systemd_dir="/etc/systemd/system"
 
 log() {
   echo "sshb-rollback: $*"
@@ -448,8 +449,8 @@ begin_core() {
   if [[ "${want_socket}" -eq 1 ]]; then
     tq "creating the socket backup directory" mkdir -m 0700 -- "${snap}/socket" || die 1 "cannot create the socket backup."
     local p
-    for p in "/etc/systemd/system/${service}.socket.d" \
-             "/etc/systemd/system/${service}.service.requires/${service}.socket"; do
+    for p in "${systemd_dir}/${service}.socket.d" \
+             "${systemd_dir}/${service}.service.requires/${service}.socket"; do
       if [[ -e "${p}" || -L "${p}" ]]; then
         tq "copying a socket unit path into the snapshot" cp -a --parents -- "${p}" "${snap}/socket/" || die 1 "cannot back up ${p}."
       fi
@@ -465,7 +466,7 @@ begin_core() {
     tq "creating the service enablement backup directory" mkdir -m 0700 -- "${snap}/socket-service" || die 1 "cannot create the service enablement backup."
     # The listing goes to a file so find's exit status is kept; a failure aborts
     # the snapshot before the timer is armed or anything is changed.
-    tfind "listing the enablement links for the snapshot" "${snap}/.links.list" /etc/systemd/system -maxdepth 3 -type l -print0 \
+    tfind "listing the enablement links for the snapshot" "${snap}/.links.list" "${systemd_dir}" -maxdepth 3 -type l -print0 \
       || { rm -f -- "${snap}/.links.list"; die 1 "cannot list the enablement links."; }
     while IFS= read -r -d '' link; do
       target="$(readlink -- "${link}" 2>/dev/null)" || continue
@@ -478,13 +479,13 @@ begin_core() {
       fi
     done < "${snap}/.links.list"
     rm -f -- "${snap}/.links.list"
-    p="/etc/systemd/system/${service}.socket"
+    p="${systemd_dir}/${service}.socket"
     if [[ -L "${p}" ]]; then
       tq "copying the socket unit link into the snapshot" cp -a --parents -- "${p}" "${snap}/socket/" || die 1 "cannot back up ${p}."
       saved+="${p}"$'\n'
     fi
     # A mask (${service}.service -> /dev/null) is a link of the unit itself.
-    p="/etc/systemd/system/${service}.service"
+    p="${systemd_dir}/${service}.service"
     if [[ -L "${p}" ]]; then
       tq "copying the service unit link into the snapshot" cp -a --parents -- "${p}" "${snap}/socket-service/" || die 1 "cannot back up ${p}."
       saved_svc+="${p}"$'\n'
@@ -784,8 +785,8 @@ socket_switch() {
   tsys disable "${service}.socket" || return 1
   # ASSUMPTION: leftover socket drop-ins and the .service.requires link live
   # under /etc/systemd/system (dev-sec/ansible-collection-hardening #854/#941).
-  tq "removing the leftover socket drop-ins" rm -rf -- "/etc/systemd/system/${service}.socket.d"
-  tq "removing the leftover socket requires link" rm -f -- "/etc/systemd/system/${service}.service.requires/${service}.socket"
+  tq "removing the leftover socket drop-ins" rm -rf -- "${systemd_dir}/${service}.socket.d"
+  tq "removing the leftover socket requires link" rm -f -- "${systemd_dir}/${service}.service.requires/${service}.socket"
   tsys daemon-reload || return 1
   require_pending "${snap}"
   tsys enable "${service}.service" || return 1
@@ -913,9 +914,9 @@ restore_fail2ban() {
   if [[ -e "${f2b}/steadyharden.local" || -L "${f2b}/steadyharden.local" ]]; then
     tq "restoring the fail2ban jail" cp -a -- "${f2b}/steadyharden.local" "${jail}.sshb-tmp.$$" \
       && tq "installing the fail2ban jail" mv -T -- "${jail}.sshb-tmp.$$" "${jail}" \
-      || { rm -f -- "${jail}.sshb-tmp.$$"; log "ERROR: could not restore ${jail}"; return 1; }
+      || { tq "removing the temporary fail2ban jail" rm -f -- "${jail}.sshb-tmp.$$" || true; log "ERROR: could not restore ${jail}"; return 1; }
   else
-    rm -f -- "${jail}" || { log "ERROR: could not remove ${jail}"; return 1; }
+    tq "removing the fail2ban jail" rm -f -- "${jail}" || { log "ERROR: could not remove ${jail}"; return 1; }
   fi
   relabel "${jail}" || log "WARN: could not relabel ${jail}"
   if ! systemctl cat fail2ban.service >/dev/null 2>&1; then
@@ -958,12 +959,12 @@ manual_restore=0
 sshd_config_d_rel="{{ sshb_sshd_config_d | relpath(sshb_sshd_config | dirname) }}"
 
 restore_config() {
-  local trash="${work}/trash" cfg_check="${work}/new.check"
-  [[ -d "${work}" ]] || mkdir -m 0700 -- "${work}" || { log "ERROR: cannot create ${work}."; return 1; }
-  [[ -d "${trash}" ]] || mkdir -m 0700 -- "${trash}" || { log "ERROR: cannot create ${work}."; return 1; }
-  rm -rf -- "${work}/new.d" "${work}/new.conf" "${cfg_check}" "${work}"/.tmp.*
-  if ! cp -a -- "${snap}/sshd_config" "${work}/new.conf" \
-     || ! cp -a -- "${snap}/sshd_config.d" "${work}/new.d"; then
+  local trash="${work}/trash" cfg_check="${work}/new.check" sed_rc=0
+  [[ -d "${work}" ]] || tq "creating the restore work directory" mkdir -m 0700 -- "${work}" || { log "ERROR: cannot create ${work}."; return 1; }
+  [[ -d "${trash}" ]] || tq "creating the restore trash directory" mkdir -m 0700 -- "${trash}" || { log "ERROR: cannot create ${work}."; return 1; }
+  tq "cleaning up the restore staging files" rm -rf -- "${work}/new.d" "${work}/new.conf" "${cfg_check}" "${work}"/.tmp.*
+  if ! tq "staging the snapshot sshd configuration" cp -a -- "${snap}/sshd_config" "${work}/new.conf" \
+     || ! tq "staging the snapshot sshd drop-in directory" cp -a -- "${snap}/sshd_config.d" "${work}/new.d"; then
     log "ERROR: could not stage the snapshot; live files untouched."
     return 1
   fi
@@ -974,17 +975,23 @@ restore_config() {
   # Validate the staged tree: point the Include at the staged drop-ins.
   # (Relative operands such as 'sshd_config.d/*.conf' on an Include line are
   # pointed at it too, or sshd would read the live drop-ins instead.)
-  sed -e "s#${sshd_config_d}#${work}/new.d#g" \
-      -e "/^[[:space:]]*include[[:space:]]/I s#\([[:space:]\"']\)${sshd_config_d_rel}/#\1${work}/new.d/#g" \
-      "${work}/new.conf" > "${cfg_check}"
+  { sed -e "s#${sshd_config_d}#${work}/new.d#g" \
+        -e "/^[[:space:]]*include[[:space:]]/I s#\([[:space:]\"']\)${sshd_config_d_rel}/#\1${work}/new.d/#g" \
+        "${work}/new.conf" > "${cfg_check}"; } 2>/dev/null || sed_rc=$?
+  if [[ "${sed_rc}" -ne 0 ]]; then
+    echo "sshb-rollback: preparing the staged sshd configuration failed (exit ${sed_rc})" >&2
+    log "ERROR: could not prepare the staged snapshot configuration; live files untouched."
+    return 1
+  fi
   if ! sshd_check -f "${cfg_check}"; then
     log "ERROR: the staged snapshot configuration fails 'sshd -t'; live files untouched, NOT restarting ${service}."
     return 1
   fi
-  rm -f -- "${cfg_check}"
+  tq "removing the temporary validation configuration" rm -f -- "${cfg_check}"
   # Main file: keep a copy (atomically), then replace it by rename.
   if [[ -f "${sshd_config}" && ! -e "${trash}/sshd_config" ]]; then
-    if ! cp -a -- "${sshd_config}" "${work}/.tmp.conf" || ! mv -T -- "${work}/.tmp.conf" "${trash}/sshd_config"; then
+    if ! tq "copying the live sshd configuration" cp -a -- "${sshd_config}" "${work}/.tmp.conf" \
+       || ! tq "saving the live sshd configuration" mv -T -- "${work}/.tmp.conf" "${trash}/sshd_config"; then
       log "ERROR: could not keep a copy of ${sshd_config}; live files untouched."
       return 1
     fi
@@ -998,24 +1005,24 @@ restore_config() {
     if [[ ! -e "${trash}/sshd_config.d" ]]; then
       aside="${trash}/sshd_config.d"
     else
-      rm -rf -- "${work}/parked.d"
+      tq "removing the previous parked drop-in directory" rm -rf -- "${work}/parked.d"
       aside="${work}/parked.d"
     fi
-    mv -T -- "${sshd_config_d}" "${aside}" \
+    tq "moving the live sshd drop-in directory aside" mv -T -- "${sshd_config_d}" "${aside}" \
       || { log "ERROR: could not move ${sshd_config_d} aside; live files untouched."; return 1; }
   fi
-  if ! mv -T -- "${work}/new.d" "${sshd_config_d}"; then
+  if ! tq "installing the restored sshd drop-in directory" mv -T -- "${work}/new.d" "${sshd_config_d}"; then
     # Never leave the live directory missing in this process: put the previous
     # tree back. (A crash between the two renames is still resumed by the next
     # run, which sees the live path gone and installs the new tree.)
-    if [[ -n "${aside}" ]] && mv -T -- "${aside}" "${sshd_config_d}"; then
+    if [[ -n "${aside}" ]] && tq "restoring the previous sshd drop-in directory" mv -T -- "${aside}" "${sshd_config_d}"; then
       log "ERROR: could not install the restored ${sshd_config_d}; the previous directory was put back. The next run retries."
     else
       log "ERROR: could not install the restored ${sshd_config_d}. Everything is kept in ${work} and ${snap}; the next run resumes. Manual repair needed."
     fi
     return 1
   fi
-  if ! mv -T -- "${work}/new.conf" "${sshd_config}"; then
+  if ! tq "installing the restored sshd configuration" mv -T -- "${work}/new.conf" "${sshd_config}"; then
     log "ERROR: could not install the restored ${sshd_config}. Everything is kept in ${work} and ${snap}; the next run resumes. Manual repair needed."
     return 1
   fi
@@ -1033,7 +1040,8 @@ restore_config() {
 # the current managed fail2ban jail, the socket drop-ins and the ssh.socket /
 # ssh.service enablement links into ${work}/trash (fail2ban/, socket/,
 # enablement/, replaced/ (what now sits at every path the socket restore will
-# write), plus a MANIFEST, 0600), next to the sshd_config copies
+# write), replaced-targets/ (previous contents of regular-file targets of
+# replaced symlinks), plus a MANIFEST, 0600), next to the sshd_config copies
 # restore_config puts there. The first capture wins: a resumed run keeps it.
 capture_manual() {
   ( umask 077; capture_body )
@@ -1046,32 +1054,95 @@ add_item() {
   esac
 }
 
+# If a replaced destination is a symlink resolving to a regular file, also
+# archive the target's previous contents under replaced-targets/<real-path>
+# before the restore changes anything. Dangling symlinks, symlink loops,
+# non-regular targets (directories, /dev/null, devices), virtual filesystems
+# (/proc, /sys, /dev), paths inside the backup or work directories, and
+# unexpectedly large files (> 1 MiB) are skipped safely.
+capture_replaced_target() {
+  local dest="$1" target_real root_real work_real sz
+  [[ -L "${dest}" ]] || return 0
+  target_real="$(realpath -e -- "${dest}" 2>/dev/null)" || return 0
+  [[ -f "${target_real}" && ! -L "${target_real}" ]] || return 0
+  case "${target_real}" in
+    /proc/* | /sys/* | /dev/*) return 0 ;;
+  esac
+  root_real="$(realpath -m -- "${backup_root}" 2>/dev/null)" || root_real=""
+  work_real="$(realpath -m -- "${work}" 2>/dev/null)" || work_real=""
+  if [[ -n "${root_real}" && ( "${target_real}" == "${root_real}" || "${target_real}" == "${root_real}"/* ) ]]; then
+    return 0
+  fi
+  if [[ -n "${work_real}" && ( "${target_real}" == "${work_real}" || "${target_real}" == "${work_real}"/* ) ]]; then
+    return 0
+  fi
+  sz="$(stat -c '%s' -- "${target_real}" 2>/dev/null)" || return 0
+  if [[ "${sz}" =~ ^[0-9]+$ && "${sz}" -gt 1048576 ]]; then
+    log "WARN: skipping pre-restore target copy for a replaced symlink (target exceeds 1 MiB)"
+    return 0
+  fi
+  if [[ -e "${work}/trash/replaced-targets${target_real}" || -L "${work}/trash/replaced-targets${target_real}" ]]; then
+    add_item "replaced-targets${target_real}"
+    return 0
+  fi
+  tq "creating the replaced-target archive directory" mkdir -m 0700 -p -- "${work}/trash/replaced-targets${target_real%/*}" \
+    && tq "copying a replaced symlink target" cp -a -T -- "${target_real}" "${work}/trash/replaced-targets${target_real}" \
+    || return 1
+  add_item "replaced-targets${target_real}"
+}
+
 # Everything revert_socket will copy over /etc/systemd/system comes from the
 # snapshot tree $1 (socket/ or socket-service/, below etc/systemd/system). For
 # each saved entry the destination is looked at as it is NOW: whatever sits
 # there (regular file, symlink, directory; links are copied as links, never
 # followed) is kept under trash/replaced/, mirroring the absolute path, and
-# listed in the MANIFEST as replaced<path>. Absent destinations are not listed.
+# listed in the MANIFEST as replaced<path>. When a replaced destination is a
+# symlink resolving to a regular file, the target's previous contents are also
+# archived under trash/replaced-targets/<real-path> (listed as
+# replaced-targets<real-path>). Absent destinations are not listed.
 # A saved directory only matters when a non-directory (or a link) sits where
 # the restore would put the directory; otherwise its entries are visited
 # one by one. Runs before anything is touched.
 capture_replaced() {
-  local base="$1" ent dest list="${work}/.walk.$$"
+  local base="$1" ent rel dest list="${work}/.walk.$$" parent_ok check_p seg
+  local -a segs=()
   [[ -d "${base}" ]] || return 0
   tfind "listing the saved socket entries" "${list}" "${base}" -mindepth 1 -print0 \
-    || { rm -f -- "${list}"; return 1; }
+    || { rm -f -- "${list}" 2>/dev/null; return 1; }
   while IFS= read -r -d '' ent; do
-    dest="/etc/systemd/system/${ent#"${base}"/}"
+    rel="${ent#"${base}"/}"
+    dest="${systemd_dir}/${rel}"
+    # Skip children whose parent below systemd_dir is a symlink or non-directory
+    # (the parent itself is already replaced/captured at its own level).
+    parent_ok=1
+    if [[ "${rel}" == */* ]]; then
+      check_p="${systemd_dir}"
+      IFS='/' read -r -a segs <<< "${rel%/*}"
+      for seg in "${segs[@]}"; do
+        check_p="${check_p}/${seg}"
+        if [[ -L "${check_p}" || ! -d "${check_p}" ]]; then
+          parent_ok=0
+          break
+        fi
+      done
+    fi
+    [[ "${parent_ok}" -eq 1 ]] || continue
     if [[ -d "${ent}" && ! -L "${ent}" ]]; then
       [[ -L "${dest}" || ( -e "${dest}" && ! -d "${dest}" ) ]] || continue
     else
       [[ -e "${dest}" || -L "${dest}" ]] || continue
     fi
-    tq "copying a path the restore replaces" cp -a --parents -- "${dest}" "${work}/trash/replaced/" \
-      || { rm -f -- "${list}"; return 1; }
+    if [[ ! -e "${work}/trash/replaced${dest}" && ! -L "${work}/trash/replaced${dest}" ]]; then
+      tq "creating the replaced-path archive directory" mkdir -m 0700 -p -- "${work}/trash/replaced${dest%/*}" \
+        && tq "copying a path the restore replaces" cp -a -T -- "${dest}" "${work}/trash/replaced${dest}" \
+        || { rm -f -- "${list}" 2>/dev/null; return 1; }
+    fi
     add_item "replaced${dest}"
+    if [[ -L "${dest}" ]]; then
+      capture_replaced_target "${dest}" || { rm -f -- "${list}" 2>/dev/null; return 1; }
+    fi
   done < "${list}"
-  rm -f -- "${list}"
+  rm -f -- "${list}" 2>/dev/null
 }
 
 capture_body() {
@@ -1083,14 +1154,14 @@ capture_body() {
     log "a manual restore was started earlier; keeping the copies it captured (the oldest are the ones that matter)"
     return 0
   fi
-  rm -rf -- "${work}/CAPTURED" "${work}/.walk.$$" "${trash}/fail2ban" "${trash}/socket" "${trash}/enablement" "${trash}/replaced" "${trash}/MANIFEST"
-  [[ -d "${work}" ]] || mkdir -m 0700 -- "${work}" || { log "ERROR: cannot create ${work}; nothing changed."; return 1; }
-  [[ -d "${trash}" ]] || mkdir -m 0700 -- "${trash}" || { log "ERROR: cannot create ${trash}; nothing changed."; return 1; }
+  tq "clearing incomplete manual-restore capture" rm -rf -- "${work}/CAPTURED" "${work}/.walk.$$" "${trash}/fail2ban" "${trash}/socket" "${trash}/enablement" "${trash}/replaced" "${trash}/replaced-targets" "${trash}/MANIFEST"
+  [[ -d "${work}" ]] || tq "creating the restore work directory" mkdir -m 0700 -- "${work}" || { log "ERROR: cannot create ${work}; nothing changed."; return 1; }
+  [[ -d "${trash}" ]] || tq "creating the restore trash directory" mkdir -m 0700 -- "${trash}" || { log "ERROR: cannot create ${trash}; nothing changed."; return 1; }
   write_file "${work}/MANUAL" "manual restore of ${snap} started $(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     && tq "sync of the restore work directory" sync \
     || { log "ERROR: cannot persist the manual-restore marker in ${work}; nothing changed."; return 1; }
   if [[ -e "${jail}" || -L "${jail}" ]]; then
-    mkdir -m 0700 -p -- "${trash}/fail2ban" \
+    tq "creating the fail2ban capture directory" mkdir -m 0700 -p -- "${trash}/fail2ban" \
       && tq "copying the fail2ban jail" cp -a -- "${jail}" "${trash}/fail2ban/" \
       || { log "ERROR: cannot keep a copy of the fail2ban jail; nothing changed."; return 1; }
     add_item "fail2ban/${jail##*/}"
@@ -1105,61 +1176,64 @@ capture_body() {
   # parent is created explicitly and the link copied to its exact path
   # (cp -a on a symlink copies the link): `cp --parents` of a symlink failed on
   # Debian 12 in the proxmox-rollback scenario.
-  tfind "listing the fail2ban unit links" "${list}" /etc/systemd/system -maxdepth 3 -type l -print0 \
-    || { rm -f -- "${list}"; log "ERROR: cannot list the fail2ban unit links; nothing changed."; return 1; }
-  mkdir -m 0700 -p -- "${trash}/enablement" \
-    || { rm -f -- "${list}"; log "ERROR: cannot create the enablement copy directory; nothing changed."; return 1; }
+  tfind "listing the fail2ban unit links" "${list}" "${systemd_dir}" -maxdepth 3 -type l -print0 \
+    || { rm -f -- "${list}" 2>/dev/null; log "ERROR: cannot list the fail2ban unit links; nothing changed."; return 1; }
+  tq "creating the enablement capture directory" mkdir -m 0700 -p -- "${trash}/enablement" \
+    || { rm -f -- "${list}" 2>/dev/null; log "ERROR: cannot create the enablement copy directory; nothing changed."; return 1; }
   while IFS= read -r -d '' link; do
     target="$(readlink -- "${link}" 2>/dev/null)" || continue
     if [[ "${target##*/}" == "fail2ban.service" ]]; then
-      mkdir -m 0700 -p -- "${trash}/enablement${link%/*}" \
-        && tq "copying a fail2ban unit link" cp -a -- "${link}" "${trash}/enablement${link}" \
-        || { rm -f -- "${list}"; log "ERROR: cannot keep a copy of a fail2ban unit link; nothing changed."; return 1; }
+      tq "creating the fail2ban enablement capture directory" mkdir -m 0700 -p -- "${trash}/enablement${link%/*}" \
+        && tq "copying a fail2ban unit link" cp -a --remove-destination -T -- "${link}" "${trash}/enablement${link}" \
+        || { rm -f -- "${list}" 2>/dev/null; log "ERROR: cannot keep a copy of a fail2ban unit link; nothing changed."; return 1; }
       add_item "enablement${link}"
     fi
   done < "${list}"
-  rm -f -- "${list}"
-  p="/etc/systemd/system/fail2ban.service"
+  rm -f -- "${list}" 2>/dev/null
+  p="${systemd_dir}/fail2ban.service"
   if [[ -L "${p}" || -f "${p}" ]]; then
-    mkdir -m 0700 -p -- "${trash}/enablement${p%/*}" \
-      && tq "copying the fail2ban unit mask or file" cp -a -- "${p}" "${trash}/enablement${p}" \
+    tq "creating the fail2ban unit capture directory" mkdir -m 0700 -p -- "${trash}/enablement${p%/*}" \
+      && tq "copying the fail2ban unit mask or file" cp -a --remove-destination -T -- "${p}" "${trash}/enablement${p}" \
       || { log "ERROR: cannot keep a copy of the fail2ban unit mask or file; nothing changed."; return 1; }
     add_item "enablement${p}"
   fi
   # Only when revert_socket will run: the paths it overwrites or its
   # 'systemctl disable' removes (same discovery as the snapshot's record).
   if [[ -f "${snap}/${marker_name}" ]]; then
-    mkdir -m 0700 -p -- "${trash}/socket" "${trash}/enablement" "${trash}/replaced" \
+    tq "creating the socket capture directories" mkdir -m 0700 -p -- "${trash}/socket" "${trash}/enablement" "${trash}/replaced" \
       || { log "ERROR: cannot create the socket copy directories; nothing changed."; return 1; }
-    for p in "/etc/systemd/system/${service}.socket.d" \
-             "/etc/systemd/system/${service}.service.requires/${service}.socket"; do
+    for p in "${systemd_dir}/${service}.socket.d" \
+             "${systemd_dir}/${service}.service.requires/${service}.socket"; do
       if [[ -e "${p}" || -L "${p}" ]]; then
-        tq "copying a socket unit path" cp -a --parents -- "${p}" "${trash}/socket/" \
+        tq "creating the socket capture parent directory" mkdir -m 0700 -p -- "${trash}/socket${p%/*}" \
+          && tq "copying a socket unit path" cp -a -T -- "${p}" "${trash}/socket${p}" \
           || { log "ERROR: cannot keep a copy of a socket unit path; nothing changed."; return 1; }
         add_item "socket${p}"
       fi
     done
-    tfind "listing the enablement links" "${list}" /etc/systemd/system -maxdepth 3 -type l -print0 \
-      || { rm -f -- "${list}"; log "ERROR: cannot list the enablement links; nothing changed."; return 1; }
+    tfind "listing the enablement links" "${list}" "${systemd_dir}" -maxdepth 3 -type l -print0 \
+      || { rm -f -- "${list}" 2>/dev/null; log "ERROR: cannot list the enablement links; nothing changed."; return 1; }
     while IFS= read -r -d '' link; do
       target="$(readlink -- "${link}" 2>/dev/null)" || continue
       if [[ "${target##*/}" == "${service}.socket" || "${target##*/}" == "${service}.service" ]]; then
-        tq "copying an enablement link" cp -a --parents -- "${link}" "${trash}/enablement/" \
-          || { rm -f -- "${list}"; log "ERROR: cannot keep a copy of an enablement link; nothing changed."; return 1; }
+        tq "creating the enablement capture parent directory" mkdir -m 0700 -p -- "${trash}/enablement${link%/*}" \
+          && tq "copying an enablement link" cp -a --remove-destination -T -- "${link}" "${trash}/enablement${link}" \
+          || { rm -f -- "${list}" 2>/dev/null; log "ERROR: cannot keep a copy of an enablement link; nothing changed."; return 1; }
         add_item "enablement${link}"
       fi
     done < "${list}"
-    rm -f -- "${list}"
-    for p in "/etc/systemd/system/${service}.socket" "/etc/systemd/system/${service}.service"; do
+    rm -f -- "${list}" 2>/dev/null
+    for p in "${systemd_dir}/${service}.socket" "${systemd_dir}/${service}.service"; do
       if [[ -L "${p}" ]]; then
-        tq "copying a unit link" cp -a --parents -- "${p}" "${trash}/enablement/" \
+        tq "creating the unit link capture directory" mkdir -m 0700 -p -- "${trash}/enablement${p%/*}" \
+          && tq "copying a unit link" cp -a --remove-destination -T -- "${p}" "${trash}/enablement${p}" \
           || { log "ERROR: cannot keep a copy of a unit link; nothing changed."; return 1; }
         add_item "enablement${p}"
       fi
     done
     # Whatever sits now at a path the socket / service-link restore will write.
-    capture_replaced "${snap}/socket/etc/systemd/system" \
-      && capture_replaced "${snap}/socket-service/etc/systemd/system" \
+    capture_replaced "${snap}/socket${systemd_dir}" \
+      && capture_replaced "${snap}/socket-service${systemd_dir}" \
       || { log "ERROR: cannot keep a copy of a path the restore replaces; nothing changed."; return 1; }
   fi
   { printf '%s\n' "# SteadyHarden: what a manual restore replaced (written before the restore changed anything)" \
@@ -1208,7 +1282,7 @@ finish_restore() {
        && tq "sync of the named pre-restore copy" sync; then
       log "the configuration this restore replaced is kept in ${keep} (mode 0700; delete it by hand once the restored SSH is verified)"
     else
-      rm -rf -- "${tmp}" 2>/dev/null
+      rm -rf -- "${tmp}" >/dev/null 2>&1
       log "ERROR: could not keep the replaced configuration under ${backup_root}; it stays in ${work}/trash (not deleted; the MANUAL marker stays so a retry keeps it too). Copy it elsewhere before the next restore."
       return 0
     fi
@@ -1219,7 +1293,7 @@ finish_restore() {
       return 0
     fi
   fi
-  rm -rf -- "${work}" "${cfgdir}"/.sshb-restore.*
+  tq "cleaning up the restore work directory" rm -rf -- "${work}" "${cfgdir}"/.sshb-restore.*
 }
 
 # Put ssh.service back as the persistent listener when the socket cannot take
@@ -1230,7 +1304,7 @@ service_fallback() {
   log "restoring a listener: starting ${service}.service again"
   systemctl stop "${service}.socket" >/dev/null 2>&1 || true
   systemctl disable "${service}.socket" >/dev/null 2>&1 || true
-  rm -f -- "/etc/systemd/system/${service}.service.requires/${service}.socket"
+  tq "removing the socket requires link" rm -f -- "${systemd_dir}/${service}.service.requires/${service}.socket"
   systemctl daemon-reload >/dev/null 2>&1 || true
   systemctl reset-failed "${service}.socket" "${service}.service" >/dev/null 2>&1 || true
   systemctl enable "${service}.service" >/dev/null 2>&1 \
@@ -1245,14 +1319,91 @@ service_fallback() {
   return 1
 }
 
+# Move a conflicting live entry aside to a unique sibling name in the same
+# parent directory instead of deleting it. Never overwrites an existing name.
+# The '.sshb-displaced.<UTC timestamp>[.N]' suffix is ignored by systemd.
+displace_conflict() {
+  local dest="$1" label="$2" stamp aside n=0
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  aside="${dest}.sshb-displaced.${stamp}"
+  while [[ -e "${aside}" || -L "${aside}" ]]; do
+    n=$((n + 1))
+    aside="${dest}.sshb-displaced.${stamp}.${n}"
+  done
+  if tq "${label}" mv -T -- "${dest}" "${aside}"; then
+    log "WARN: a conflicting entry at a systemd restore destination was moved aside (not deleted)."
+    return 0
+  fi
+  log "ERROR: could not move a conflicting entry aside during systemd restore; leaving it in place."
+  return 1
+}
+
+# Copy a saved systemd tree ($1, e.g. ${snap}/socket/etc/systemd/system) into
+# ${systemd_dir} without ever following a symlink at a live destination or
+# deleting a conflicting real directory:
+#   - saved directories unlink a conflicting symlink (never a directory) or
+#     move a conflicting non-directory aside to a unique sibling name, leaving
+#     existing real directories intact so unrelated files inside them stay, and
+#     apply saved directory attributes in post-order after children are copied;
+#   - saved non-directories (regular files, symlinks) move any conflicting real
+#     directory aside to a unique sibling name (never rm -rf), then replace a
+#     live symlink or regular file without opening a symlink's target
+#     (cp -a --remove-destination -T).
+# Every filesystem command goes through tq/tcap/tfind so raw tool diagnostics
+# naming site-defined paths never leak.
+restore_systemd_tree() {
+  local base="$1" label="$2" list="" ent rel dest rc=0 i
+  local -a dirs=()
+  [[ -d "${base}" ]] || return 0
+  tcap list "creating a temporary restore list" mktemp "${backup_root}/.restore-list.XXXXXX" || return 1
+  if ! tfind "listing the saved systemd entries" "${list}" "${base}" -mindepth 1 -print0; then
+    rm -f -- "${list}" 2>/dev/null
+    return 1
+  fi
+  while IFS= read -r -d '' ent; do
+    rel="${ent#"${base}"/}"
+    dest="${systemd_dir}/${rel}"
+    if [[ -d "${ent}" && ! -L "${ent}" ]]; then
+      if [[ -L "${dest}" ]]; then
+        tq "${label}" rm -f -- "${dest}" || { rm -f -- "${list}" 2>/dev/null; return 1; }
+      elif [[ -e "${dest}" && ! -d "${dest}" ]]; then
+        displace_conflict "${dest}" "${label}" || { rm -f -- "${list}" 2>/dev/null; return 1; }
+      fi
+      if [[ ! -d "${dest}" ]]; then
+        tq "${label}" mkdir -- "${dest}" || { rm -f -- "${list}" 2>/dev/null; return 1; }
+      fi
+      dirs+=("${ent}")
+    else
+      if [[ -d "${dest}" && ! -L "${dest}" ]]; then
+        displace_conflict "${dest}" "${label}" || { rc=1; continue; }
+      fi
+      tq "${label}" cp -a --remove-destination -T -- "${ent}" "${dest}" || rc=1
+    fi
+  done < "${list}"
+  rm -f -- "${list}" 2>/dev/null
+  # Apply saved directory attributes in reverse (children before parents) so
+  # child copies do not clobber parent directory timestamps and a read-only
+  # saved mode never blocks creating children inside it.
+  for (( i={% raw %}${#dirs[@]}{% endraw %} - 1; i >= 0; i-- )); do
+    ent="${dirs[i]}"
+    rel="${ent#"${base}"/}"
+    dest="${systemd_dir}/${rel}"
+    [[ -d "${dest}" && ! -L "${dest}" ]] || continue
+    tq "${label}" chown -h --reference="${ent}" -- "${dest}" || rc=1
+    tq "${label}" chmod --reference="${ent}" -- "${dest}" || rc=1
+    tq "${label}" touch -h -r "${ent}" -- "${dest}" || rc=1
+  done
+  return "${rc}"
+}
+
 revert_socket() {
   log "backup ${snap} switched ${service}.socket activation; reverting the switch"
   # cp -a --parents preserved the paths below the backup's socket/ folder.
-  if [[ -d "${snap}/socket/etc/systemd/system" ]]; then
-    cp -a "${snap}/socket/etc/systemd/system/." /etc/systemd/system/ \
+  if [[ -d "${snap}/socket${systemd_dir}" ]]; then
+    restore_systemd_tree "${snap}/socket${systemd_dir}" "restoring the socket drop-ins and links" \
       || log "ERROR: could not restore the ${service}.socket drop-ins and links from ${snap}/socket; continuing with the unit switch."
     local nlinks
-    nlinks="$(find "${snap}/socket/etc/systemd/system" -type l 2>/dev/null | wc -l)" || nlinks=0
+    nlinks="$(find "${snap}/socket${systemd_dir}" -type l 2>/dev/null | wc -l)" || nlinks=0
     log "restored ${nlinks//[[:space:]]/} symlink(s) from the backup (includes enablement links; the daemon-reload below makes systemd re-read them)"
   else
     log "no ${service}.socket drop-ins or links in the backup; nothing to restore there"
@@ -1265,9 +1416,9 @@ revert_socket() {
   # .wants, .requires, alias, mask). Put back exactly the ones saved at begin
   # time; a snapshot without the directory (older, or none existed) restores
   # nothing and is not an error.
-  if [[ -d "${snap}/socket-service/etc/systemd/system" ]]; then
-    if tq "restoring the service enablement links" cp -a "${snap}/socket-service/etc/systemd/system/." /etc/systemd/system/; then
-      log "restored $(find "${snap}/socket-service/etc/systemd/system" -type l 2>/dev/null | wc -l | tr -d '[:space:]') ${service}.service link(s) from the backup"
+  if [[ -d "${snap}/socket-service${systemd_dir}" ]]; then
+    if restore_systemd_tree "${snap}/socket-service${systemd_dir}" "restoring the service enablement links"; then
+      log "restored $(find "${snap}/socket-service${systemd_dir}" -type l 2>/dev/null | wc -l | tr -d '[:space:]') ${service}.service link(s) from the backup"
       tsys daemon-reload || log "WARN: systemctl daemon-reload after restoring the ${service}.service links failed; continuing."
     else
       log "ERROR: could not restore the ${service}.service links from ${snap}/socket-service; continuing with the unit switch."
@@ -1343,8 +1494,8 @@ rollback_locked() {
   [[ "${from_timer}" -eq 0 || -e "${work}/MANUAL" ]] && manual_restore=1
   [[ -e "${snap}/COMPLETE" ]] \
     || die 22 "snapshot ${snap} has no COMPLETE marker, so it may be partial; refusing to restore. If you checked it by hand, create the file COMPLETE in it and run again."
-  rm -f -- "${snap}/ROLLBACK_DONE" "${snap}/ROLLBACK_FAILED"
-  date -u +%Y-%m-%dT%H:%M:%SZ > "${snap}/ROLLBACK_STARTED"
+  tq "clearing previous rollback markers" rm -f -- "${snap}/ROLLBACK_DONE" "${snap}/ROLLBACK_FAILED"
+  { date -u +%Y-%m-%dT%H:%M:%SZ > "${snap}/ROLLBACK_STARTED"; } 2>/dev/null
   if do_rollback; then
     # The marker is what tells the guard the transaction finished: if it cannot
     # be persisted the rollback is reported as failed, even though SSH may
@@ -1354,7 +1505,7 @@ rollback_locked() {
     fi
     log "ERROR: sshd was restored but ROLLBACK_DONE could not be written; reporting failure so the transaction is not taken as finished."
   fi
-  date -u +%Y-%m-%dT%H:%M:%SZ > "${snap}/ROLLBACK_FAILED"
+  { date -u +%Y-%m-%dT%H:%M:%SZ > "${snap}/ROLLBACK_FAILED"; } 2>/dev/null
   return 1
 }
 
