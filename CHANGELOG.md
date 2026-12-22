@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Socket and service-link restore in `templates/sshb-rollback.sh.j2`
+  (`revert_socket()` / `restore_systemd_tree()`) now installs saved entries
+  entry by entry with `cp -a --remove-destination -T` and safe replacement of
+  conflicting symlinks or directories, so restoring a saved drop-in or link
+  never writes through a live symlink (or a symlinked parent directory), while
+  preserving directory attributes in post-order and remaining idempotent.
+  During manual restores, `capture_replaced()` also keeps the previous contents
+  of a replaced symlink's regular-file target under
+  `replaced-targets/<canonical path>` in the pre-restore archive (listed in
+  `MANIFEST`, backward compatible with existing `replaced/` entries, skipping
+  dangling symlinks, non-regular targets, `/proc`/`/sys`/`/dev`, backup/work
+  directories, and targets over 1 MiB).
+- Restore-path commands in `templates/sshb-rollback.sh.j2` (`restore_config()`,
+  `restore_fail2ban()`, `revert_socket()` / `restore_systemd_tree()`,
+  `service_fallback()`, `capture_body()`, `capture_replaced()`,
+  `finish_restore()`, `rollback_locked()`) now run through the capture wrappers
+  (`tq`/`tcap`/`tfind`) or captured stderr with generic step labels, preventing
+  raw `cp`/`mv`/`rm`/`mkdir`/`sed` diagnostics naming site-defined paths from
+  reaching recovery output while keeping exit codes and existing log lines
+  unchanged.
+- Added offline verification `molecule/offline/restore_hardening_check.sh` and
+  extended `molecule/proxmox-rollback/verify.yml` (case B) to cover
+  symlink-safe socket restores, `replaced-targets/` archiving, dangling
+  symlinks, normal restores, and generic failure labels; updated `README.md` to
+  document the new behavior and remove the two resolved Known limitations.
 - Inhibit reconciliation (`tasks/inhibit_reconcile.yml`) now verifies role-owned
   `policy-rc.d` and EL runtime-mask markers via host-side SHA-256 checksums
   from `ansible.builtin.stat` (`follow: false`, `no_log: true`) instead of

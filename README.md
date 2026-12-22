@@ -628,9 +628,16 @@ there, because restoring a snapshot taken while fail2ban was disabled runs
 back, run `sudo cp -a <archive>/enablement/etc/systemd/system/<path> /etc/systemd/system/<path>` (create the parent `.wants` directory first if it is gone)
 for each path the `MANIFEST` lists as `enablement/etc/systemd/system/<path>`,
 then `sudo systemctl daemon-reload`. It also holds whatever now sits at each path the socket
-restore will write (a regular file, link or directory an operator installed
+and service-link restores will write (a regular file, link or directory an operator installed
 since the snapshot), mirrored under `replaced/` by absolute path (links kept as
-links). The ancillary files (fail2ban jail, socket and enablement links) are
+links). When a replaced destination is a symlink that resolves to a regular
+file (excluding virtual filesystems `/proc`, `/sys`, `/dev`, paths under the
+backup or restore work directories, and targets over 1 MiB; dangling symlinks
+are skipped cleanly), the archive also keeps that target's previous contents
+under `replaced-targets/<canonical path>` and lists it in `MANIFEST`. During
+the restore itself, saved socket drop-ins and enablement links are installed
+entry by entry without dereferencing destination symlinks, replacing a
+conflicting symlink or entry rather than writing through it. The ancillary files (fail2ban jail, socket and enablement links) are
 captured before the restore changes anything; the SSH config files are captured
 just before their own replacement, after fail2ban recovery has run. A `MANIFEST`
 file (mode `0600`) lists only the paths actually captured (absent paths are
@@ -712,10 +719,10 @@ If you hit a problem, please open a GitHub issue with the failure output
   retry.
 - A manual rollback compares current bans with the chosen snapshot, so it can
   remove bans added after the original run ended.
-- During a manual restore, the `cp -a` merge of saved systemd directories can
-  change the mode or owner of an existing directory such as a `<target>.wants`
-  directory; file contents are not affected, and the previous directory
-  attributes are not archived.
+- During a manual restore, restoring saved systemd directories applies the
+  saved mode, owner and timestamps onto an existing directory such as a
+  `<target>.wants` directory; file contents are not affected, and the previous
+  directory attributes are not archived.
 - Concurrent runs against the same host are unsupported.
 - Non-SSH file backups (`<file>.<pid>.<date>@<time>~`, `*.removed~`) are not
   restored by `sshb-rollback` and are not pruned. This includes the backups
@@ -793,21 +800,15 @@ If you hit a problem, please open a GitHub issue with the failure output
   management, or the fresh-login probe), Ansible's normal failure output may
   include the raw system error text from that tool, which can name
   site-defined paths, unit names, users or SSH client diagnostics. The role
-  does not filter module error text. The rollback script's archive and
-  snapshot commands use capture wrappers and print only generic step labels;
-  some older restore-path commands (for example the socket restore copy) still
-  run directly, and their diagnostics go to the recovery journal (a documented
-  limitation).
+  does not filter module error text. The rollback script's snapshot,
+  pre-restore archive and restore-path filesystem commands use capture wrappers
+  and print only generic step labels and exit codes.
 - A `sshb_backup_root` whose canonical target contains whitespace is
   unsupported. Preflight runs `realpath -m -- <root>` (the root need not exist
   yet) and fails unless the output splits into exactly one whitespace-separated
   word; it checks only that canonical path string, before any change. The
   refusal message names only the configured `sshb_backup_root`, not the
   resolved target.
-- During a manual `ssh.socket` restore, if a saved regular drop-in's live
-  destination is now a symlink, the restore's `cp -a` merge can overwrite the
-  symlink's target file, and the pre-restore archive keeps only the symlink,
-  not the target's previous contents.
 
 ## Want the whole baseline?
 
