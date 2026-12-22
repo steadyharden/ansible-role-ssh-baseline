@@ -637,7 +637,11 @@ are skipped cleanly), the archive also keeps that target's previous contents
 under `replaced-targets/<canonical path>` and lists it in `MANIFEST`. During
 the restore itself, saved socket drop-ins and enablement links are installed
 entry by entry without dereferencing destination symlinks, replacing a
-conflicting symlink or entry rather than writing through it. The ancillary files (fail2ban jail, socket and enablement links) are
+conflicting symlink rather than writing through it; a conflicting real
+directory at a saved file or link path (or a conflicting non-directory at a
+saved directory path) is moved aside to a unique
+`<path>.sshb-displaced.<UTC timestamp>[.N]` sibling instead of deleted, with a
+WARN logged (or left untouched with an ERROR if moving it aside fails). The ancillary files (fail2ban jail, socket and enablement links) are
 captured before the restore changes anything; the SSH config files are captured
 just before their own replacement, after fail2ban recovery has run. A `MANIFEST`
 file (mode `0600`) lists only the paths actually captured (absent paths are

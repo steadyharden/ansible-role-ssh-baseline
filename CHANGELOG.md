@@ -11,12 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Socket and service-link restore in `templates/sshb-rollback.sh.j2`
   (`revert_socket()` / `restore_systemd_tree()`) now installs saved entries
-  entry by entry with `cp -a --remove-destination -T` and safe replacement of
-  conflicting symlinks or directories, so restoring a saved drop-in or link
-  never writes through a live symlink (or a symlinked parent directory), while
-  preserving directory attributes in post-order and remaining idempotent.
-  During manual restores, `capture_replaced()` also keeps the previous contents
-  of a replaced symlink's regular-file target under
+  entry by entry with `cp -a --remove-destination -T` and safe handling of
+  conflicts: destination symlinks are replaced without dereferencing (never
+  writing through a live symlink or a symlinked parent directory), while a
+  conflicting real directory at a saved non-directory path (or a conflicting
+  non-directory at a saved directory path) is moved aside to a unique
+  `<path>.sshb-displaced.<UTC timestamp>[.N]` sibling instead of deleted (with
+  a generic WARN, or left in place with an ERROR if moving aside fails).
+  Directory attributes are preserved in post-order and repeated restores remain
+  idempotent. During manual restores, `capture_replaced()` also keeps the
+  previous contents of a replaced symlink's regular-file target under
   `replaced-targets/<canonical path>` in the pre-restore archive (listed in
   `MANIFEST`, backward compatible with existing `replaced/` entries, skipping
   dangling symlinks, non-regular targets, `/proc`/`/sys`/`/dev`, backup/work

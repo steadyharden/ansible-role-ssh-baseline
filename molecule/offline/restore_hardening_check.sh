@@ -13,10 +13,15 @@
 #   3. Normal restore (both automatic --timer and manual) preserves behavior,
 #      unrelated files, directory mode attributes, and archives no
 #      replaced-targets when no symlink is displaced.
-#   4. Restore-path command failures (revert_socket socket/service-link copies,
-#      restore_config staging/swap, fail2ban jail removal, service_fallback rm)
-#      emit only generic step labels, never raw cp/mv/rm diagnostics naming
-#      site-defined paths.
+#   4. Conflicting live real directories (at saved regular-file and symlink
+#      destinations) and conflicting regular files (at saved directory
+#      destinations) are moved aside to unique *.sshb-displaced.* siblings
+#      instead of deleted, archived recursively (without following symlinks)
+#      on manual restores, and left intact if moving aside fails.
+#   5. Restore-path command failures (revert_socket socket/service-link copies,
+#      restore_config staging/swap, fail2ban jail removal, service_fallback rm,
+#      conflicting-entry displacement) emit only generic step labels, never raw
+#      cp/mv/rm diagnostics naming site-defined paths.
 #
 # Usage: molecule/offline/restore_hardening_check.sh [TEMPLATE]
 # Needs: python3 with jinja2 and PyYAML.
@@ -446,7 +451,105 @@ fi
 rm -rf -- "${work}/backups"/pre-restore-*
 
 # ---------------------------------------------------------------------------
-# TEST 4: Restore-path command failures emit only generic labels, never raw
+# TEST 4: Conflicting live real directories and regular files are moved aside
+# (never deleted) and archived recursively on manual restore.
+# ---------------------------------------------------------------------------
+# 4a: Manual restore with a live real directory at a saved regular-file
+# destination AND a live real directory at a saved symlink destination.
+rm -rf -- "${sysd}/ssh.socket.d/override.conf" "${sysd}/sshb-test.target.wants/ssh.service"
+mkdir -p "${sysd}/ssh.socket.d/override.conf" "${sysd}/sshb-test.target.wants/ssh.service"
+printf 'keep this operator file\n' > "${sysd}/ssh.socket.d/override.conf/operator-note.txt"
+ln -s "${work}/site/victim.conf" "${sysd}/ssh.socket.d/override.conf/nested-link"
+printf 'keep this service dir file\n' > "${sysd}/sshb-test.target.wants/ssh.service/service-note.txt"
+
+if out="$("${S}" "${snap}" 2>&1)"; then
+  ok "test 4a: manual restore succeeded with conflicting real directories"
+else
+  bad "test 4a: manual restore failed with conflicting real directories: ${out}"
+fi
+
+disp_dropin="$(find "${sysd}/ssh.socket.d" -maxdepth 1 -name 'override.conf.sshb-displaced.*' -print | sort | tail -n 1)"
+disp_svc="$(find "${sysd}/sshb-test.target.wants" -maxdepth 1 -name 'ssh.service.sshb-displaced.*' -print | sort | tail -n 1)"
+arch4a="$(latest_prerestore)"
+
+if [[ -n "${disp_dropin}" && -d "${disp_dropin}" \
+      && "$(cat "${disp_dropin}/operator-note.txt" 2>/dev/null || true)" == "keep this operator file" \
+      && -L "${disp_dropin}/nested-link" \
+      && -f "${sysd}/ssh.socket.d/override.conf" && ! -L "${sysd}/ssh.socket.d/override.conf" ]] \
+   && printf '%s\n' "${out}" | grep -qF "WARN: a conflicting entry at a systemd restore destination was moved aside (not deleted)."; then
+  ok "test 4a: conflicting dir at saved regular drop-in was moved aside intact and drop-in restored"
+else
+  bad "test 4a: conflicting dir at saved regular drop-in was not preserved properly"
+fi
+
+if [[ -n "${disp_svc}" && -d "${disp_svc}" \
+      && "$(cat "${disp_svc}/service-note.txt" 2>/dev/null || true)" == "keep this service dir file" \
+      && -L "${sysd}/sshb-test.target.wants/ssh.service" ]]; then
+  ok "test 4a: conflicting dir at saved symlink was moved aside intact and symlink restored"
+else
+  bad "test 4a: conflicting dir at saved symlink was not preserved properly"
+fi
+
+if [[ -n "${arch4a}" \
+      && -d "${arch4a}/replaced${sysd}/ssh.socket.d/override.conf" \
+      && "$(cat "${arch4a}/replaced${sysd}/ssh.socket.d/override.conf/operator-note.txt" 2>/dev/null || true)" == "keep this operator file" \
+      && -L "${arch4a}/replaced${sysd}/ssh.socket.d/override.conf/nested-link" \
+      && -d "${arch4a}/replaced${sysd}/sshb-test.target.wants/ssh.service" \
+      && "$(cat "${arch4a}/replaced${sysd}/sshb-test.target.wants/ssh.service/service-note.txt" 2>/dev/null || true)" == "keep this service dir file" ]] \
+   && grep -qxF "replaced${sysd}/ssh.socket.d/override.conf" "${arch4a}/MANIFEST" \
+   && grep -qxF "replaced${sysd}/sshb-test.target.wants/ssh.service" "${arch4a}/MANIFEST"; then
+  ok "test 4a: manual pre-restore archive kept both conflicting directories recursively (symlinks preserved)"
+else
+  bad "test 4a: manual pre-restore archive missed conflicting directory contents or MANIFEST entries"
+fi
+rm -rf -- "${disp_dropin}" "${disp_svc}" "${work}/backups"/pre-restore-*
+
+# 4b: Automatic --timer restore with conflicting real directories (no pre-restore archive).
+rm -rf -- "${sysd}/ssh.socket.d/override.conf" "${sysd}/sshb-test.target.wants/ssh.service"
+mkdir -p "${sysd}/ssh.socket.d/override.conf" "${sysd}/sshb-test.target.wants/ssh.service"
+printf 'timer operator file\n' > "${sysd}/ssh.socket.d/override.conf/timer-note.txt"
+printf 'timer service file\n' > "${sysd}/sshb-test.target.wants/ssh.service/timer-svc.txt"
+rm -f -- "${snap}/ROLLBACK_STARTED" "${snap}/ROLLBACK_DONE" "${snap}/ROLLBACK_FAILED"
+
+if out="$("${S}" --timer "${snap}" 2>&1)"; then
+  disp_dropin="$(find "${sysd}/ssh.socket.d" -maxdepth 1 -name 'override.conf.sshb-displaced.*' -print | sort | tail -n 1)"
+  disp_svc="$(find "${sysd}/sshb-test.target.wants" -maxdepth 1 -name 'ssh.service.sshb-displaced.*' -print | sort | tail -n 1)"
+  if [[ -n "${disp_dropin}" && "$(cat "${disp_dropin}/timer-note.txt" 2>/dev/null || true)" == "timer operator file" \
+        && -n "${disp_svc}" && "$(cat "${disp_svc}/timer-svc.txt" 2>/dev/null || true)" == "timer service file" \
+        && -f "${sysd}/ssh.socket.d/override.conf" && ! -L "${sysd}/ssh.socket.d/override.conf" \
+        && -L "${sysd}/sshb-test.target.wants/ssh.service" ]]; then
+    ok "test 4b: --timer restore moved both conflicting directories aside intact"
+  else
+    bad "test 4b: --timer restore failed to preserve conflicting directories"
+  fi
+  rm -rf -- "${disp_dropin}" "${disp_svc}"
+else
+  bad "test 4b: --timer restore failed with conflicting directories: ${out}"
+fi
+
+# 4c: Conflicting live regular file where snapshot holds a directory (ssh.socket.d).
+rm -rf -- "${sysd}/ssh.socket.d"
+printf 'operator regular file at dir path\n' > "${sysd}/ssh.socket.d"
+if out="$("${S}" "${snap}" 2>&1)"; then
+  disp_dirfile="$(find "${sysd}" -maxdepth 1 -name 'ssh.socket.d.sshb-displaced.*' -print | sort | tail -n 1)"
+  arch4c="$(latest_prerestore)"
+  if [[ -n "${disp_dirfile}" && -f "${disp_dirfile}" \
+        && "$(cat "${disp_dirfile}")" == "operator regular file at dir path" \
+        && -d "${sysd}/ssh.socket.d" && ! -L "${sysd}/ssh.socket.d" \
+        && -f "${sysd}/ssh.socket.d/override.conf" \
+        && -f "${arch4c}/replaced${sysd}/ssh.socket.d" ]] \
+     && grep -qxF "replaced${sysd}/ssh.socket.d" "${arch4c}/MANIFEST"; then
+    ok "test 4c: conflicting regular file at saved dir path moved aside and archived"
+  else
+    bad "test 4c: conflicting regular file at saved dir path not preserved"
+  fi
+  rm -rf -- "${disp_dirfile}" "${work}/backups"/pre-restore-*
+else
+  bad "test 4c: manual restore failed with conflicting file at dir path: ${out}"
+fi
+
+# ---------------------------------------------------------------------------
+# TEST 5: Restore-path command failures emit only generic labels, never raw
 # cp/mv/rm diagnostics naming site-defined paths (Limitation B).
 # ---------------------------------------------------------------------------
 real_cp="$(command -v cp)"
@@ -477,7 +580,7 @@ SH
   chmod +x "${work}/shim/${tool}"
 }
 
-# 4a: revert_socket socket restore cp failure.
+# 5a: revert_socket socket restore cp failure.
 rm -f -- "${snap}/ROLLBACK_DONE" "${snap}/ROLLBACK_FAILED"
 install_fail_shim cp "${real_cp}" "SITE_SECRET_DROPIN_98765.conf" "cannot create regular file"
 out="$("${S}" --timer "${snap}" 2>&1 || true)"
@@ -485,13 +588,13 @@ rm -f -- "${work}/shim/cp"
 if printf '%s\n' "${out}" | grep -qF "sshb-rollback: restoring the socket drop-ins and links failed (exit 1)" \
    && ! printf '%s\n' "${out}" | grep -qF "SITE_SECRET_DROPIN_98765.conf" \
    && ! printf '%s\n' "${out}" | grep -qF "cannot create regular file"; then
-  ok "test 4a: socket restore cp failure emits generic label only (no raw path)"
+  ok "test 5a: socket restore cp failure emits generic label only (no raw path)"
 else
-  bad "test 4a: socket restore cp failure leaked diagnostics or lacked generic label"
+  bad "test 5a: socket restore cp failure leaked diagnostics or lacked generic label"
   echo "${out}"
 fi
 
-# 4b: revert_socket service-link restore cp failure.
+# 5b: revert_socket service-link restore cp failure.
 rm -f -- "${snap}/ROLLBACK_DONE" "${snap}/ROLLBACK_FAILED"
 install_fail_shim cp "${real_cp}" "SITE_SECRET_LINK_54321.service" "cannot create symbolic link"
 out="$("${S}" --timer "${snap}" 2>&1 || true)"
@@ -499,39 +602,39 @@ rm -f -- "${work}/shim/cp"
 if printf '%s\n' "${out}" | grep -qF "sshb-rollback: restoring the service enablement links failed (exit 1)" \
    && ! printf '%s\n' "${out}" | grep -qF "SITE_SECRET_LINK_54321.service" \
    && ! printf '%s\n' "${out}" | grep -qF "cannot create symbolic link"; then
-  ok "test 4b: service-link restore cp failure emits generic label only (no raw path)"
+  ok "test 5b: service-link restore cp failure emits generic label only (no raw path)"
 else
-  bad "test 4b: service-link restore cp failure leaked diagnostics or lacked generic label"
+  bad "test 5b: service-link restore cp failure leaked diagnostics or lacked generic label"
   echo "${out}"
 fi
 
-# 4c: restore_config staging cp -a failure on sshd_config.d.
+# 5c: restore_config staging cp -a failure on sshd_config.d.
 rm -f -- "${snap}/ROLLBACK_DONE" "${snap}/ROLLBACK_FAILED"
 install_fail_shim cp "${real_cp}" "${snap}/sshd_config.d" "cannot copy SITE_SECRET_SSHD_11111.conf"
 out="$("${S}" --timer "${snap}" 2>&1 || true)"
 rm -f -- "${work}/shim/cp"
 if printf '%s\n' "${out}" | grep -qF "sshb-rollback: staging the snapshot sshd drop-in directory failed (exit 1)" \
    && ! printf '%s\n' "${out}" | grep -qF "SITE_SECRET_SSHD_11111.conf"; then
-  ok "test 4c: restore_config staging cp failure emits generic label only"
+  ok "test 5c: restore_config staging cp failure emits generic label only"
 else
-  bad "test 4c: restore_config staging cp failure leaked diagnostics or lacked generic label"
+  bad "test 5c: restore_config staging cp failure leaked diagnostics or lacked generic label"
   echo "${out}"
 fi
 
-# 4d: restore_config mv -T failure moving live sshd_config.d aside.
+# 5d: restore_config mv -T failure moving live sshd_config.d aside.
 rm -f -- "${snap}/ROLLBACK_DONE" "${snap}/ROLLBACK_FAILED"
 install_fail_shim mv "${real_mv}" "sshd_config.d" "cannot move SITE_SECRET_MV_DIAG"
 out="$("${S}" --timer "${snap}" 2>&1 || true)"
 rm -f -- "${work}/shim/mv"
 if printf '%s\n' "${out}" | grep -qF "sshb-rollback: moving the live sshd drop-in directory aside failed (exit 1)" \
    && ! printf '%s\n' "${out}" | grep -qF "SITE_SECRET_MV_DIAG"; then
-  ok "test 4d: restore_config mv failure emits generic label only"
+  ok "test 5d: restore_config mv failure emits generic label only"
 else
-  bad "test 4d: restore_config mv failure leaked diagnostics or lacked generic label"
+  bad "test 5d: restore_config mv failure leaked diagnostics or lacked generic label"
   echo "${out}"
 fi
 
-# 4e: restore_fail2ban jail removal rm -f failure.
+# 5e: restore_fail2ban jail removal rm -f failure.
 mkdir -p "${snap}/fail2ban"
 : > "${snap}/fail2ban/recorded"
 rm -f -- "${snap}/fail2ban/steadyharden.local"
@@ -541,13 +644,13 @@ out="$(SSHB_INTERNAL=1 "${S}" --restore-fail2ban "${snap}" 2>&1 || true)"
 rm -f -- "${work}/shim/rm"
 if printf '%s\n' "${out}" | grep -qF "sshb-rollback: removing the fail2ban jail failed (exit 1)" \
    && ! printf '%s\n' "${out}" | grep -qF "SITE_SECRET_JAIL_RM_DIAG"; then
-  ok "test 4e: fail2ban jail rm failure emits generic label only"
+  ok "test 5e: fail2ban jail rm failure emits generic label only"
 else
-  bad "test 4e: fail2ban jail rm failure leaked diagnostics or lacked generic label"
+  bad "test 5e: fail2ban jail rm failure leaked diagnostics or lacked generic label"
   echo "${out}"
 fi
 
-# 4f: service_fallback rm -f failure when start ssh.socket fails.
+# 5f: service_fallback rm -f failure when start ssh.socket fails.
 rm -rf -- "${snap}/fail2ban"
 rm -f -- "${snap}/ROLLBACK_DONE" "${snap}/ROLLBACK_FAILED"
 : > "${work}/state/fail_socket_start"
@@ -556,13 +659,13 @@ out="$("${S}" --timer "${snap}" 2>&1 || true)"
 rm -f -- "${work}/shim/rm" "${work}/state/fail_socket_start"
 if printf '%s\n' "${out}" | grep -qF "sshb-rollback: removing the socket requires link failed (exit 1)" \
    && ! printf '%s\n' "${out}" | grep -qF "SITE_SECRET_FALLBACK_RM_DIAG"; then
-  ok "test 4f: service_fallback rm failure emits generic label only"
+  ok "test 5f: service_fallback rm failure emits generic label only"
 else
-  bad "test 4f: service_fallback rm failure leaked diagnostics or lacked generic label"
+  bad "test 5f: service_fallback rm failure leaked diagnostics or lacked generic label"
   echo "${out}"
 fi
 
-# 4g: restore_config copy of live sshd_config to trash fails.
+# 5g: restore_config copy of live sshd_config to trash fails.
 rm -f -- "${snap}/ROLLBACK_DONE" "${snap}/ROLLBACK_FAILED"
 rm -rf -- "${work}/ssh/.sshb-restore"
 install_fail_shim cp "${real_cp}" "${work}/ssh/sshd_config" "cannot copy SITE_SECRET_LIVE_CONF_DIAG"
@@ -570,9 +673,28 @@ out="$("${S}" --timer "${snap}" 2>&1 || true)"
 rm -f -- "${work}/shim/cp"
 if printf '%s\n' "${out}" | grep -qF "sshb-rollback: copying the live sshd configuration failed (exit 1)" \
    && ! printf '%s\n' "${out}" | grep -qF "SITE_SECRET_LIVE_CONF_DIAG"; then
-  ok "test 4g: restore_config live sshd_config cp failure emits generic label only"
+  ok "test 5g: restore_config live sshd_config cp failure emits generic label only"
 else
-  bad "test 4g: restore_config live sshd_config cp failure leaked diagnostics or lacked generic label"
+  bad "test 5g: restore_config live sshd_config cp failure leaked diagnostics or lacked generic label"
+  echo "${out}"
+fi
+
+# 5h: Failed move-aside on conflicting live directory leaves it intact with generic error.
+rm -rf -- "${sysd}/ssh.socket.d/override.conf"
+mkdir -p "${sysd}/ssh.socket.d/override.conf"
+printf 'precious-untouched\n' > "${sysd}/ssh.socket.d/override.conf/must-not-delete.txt"
+rm -f -- "${snap}/ROLLBACK_DONE" "${snap}/ROLLBACK_FAILED"
+install_fail_shim mv "${real_mv}" "sshb-displaced" "cannot move SITE_SECRET_DISPLACE_DIAG"
+out="$("${S}" --timer "${snap}" 2>&1 || true)"
+rm -f -- "${work}/shim/mv"
+if [[ -d "${sysd}/ssh.socket.d/override.conf" \
+      && "$(cat "${sysd}/ssh.socket.d/override.conf/must-not-delete.txt" 2>/dev/null || true)" == "precious-untouched" ]] \
+   && printf '%s\n' "${out}" | grep -qF "ERROR: could not move a conflicting entry aside during systemd restore; leaving it in place." \
+   && printf '%s\n' "${out}" | grep -qF "sshb-rollback: restoring the socket drop-ins and links failed (exit 1)" \
+   && ! printf '%s\n' "${out}" | grep -qF "SITE_SECRET_DISPLACE_DIAG"; then
+  ok "test 5h: failed displace leaves conflicting directory untouched with generic error only"
+else
+  bad "test 5h: failed displace did not preserve directory or leaked raw diagnostics"
   echo "${out}"
 fi
 

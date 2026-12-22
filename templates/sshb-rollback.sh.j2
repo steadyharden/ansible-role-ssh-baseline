@@ -1319,15 +1319,36 @@ service_fallback() {
   return 1
 }
 
+# Move a conflicting live entry aside to a unique sibling name in the same
+# parent directory instead of deleting it. Never overwrites an existing name.
+# The '.sshb-displaced.<UTC timestamp>[.N]' suffix is ignored by systemd.
+displace_conflict() {
+  local dest="$1" label="$2" stamp aside n=0
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  aside="${dest}.sshb-displaced.${stamp}"
+  while [[ -e "${aside}" || -L "${aside}" ]]; do
+    n=$((n + 1))
+    aside="${dest}.sshb-displaced.${stamp}.${n}"
+  done
+  if tq "${label}" mv -T -- "${dest}" "${aside}"; then
+    log "WARN: a conflicting entry at a systemd restore destination was moved aside (not deleted)."
+    return 0
+  fi
+  log "ERROR: could not move a conflicting entry aside during systemd restore; leaving it in place."
+  return 1
+}
+
 # Copy a saved systemd tree ($1, e.g. ${snap}/socket/etc/systemd/system) into
-# ${systemd_dir} without ever following a symlink at a live destination:
-#   - saved directories replace a conflicting symlink or non-directory at the
-#     destination (leaving existing real directories intact so unrelated files
-#     inside them stay), and have their attributes applied in post-order after
-#     their children are copied;
-#   - saved non-directories (regular files, symlinks) replace any symlink,
-#     regular file or conflicting directory at the destination without opening
-#     a symlink's target (cp -a --remove-destination -T).
+# ${systemd_dir} without ever following a symlink at a live destination or
+# deleting a conflicting real directory:
+#   - saved directories unlink a conflicting symlink (never a directory) or
+#     move a conflicting non-directory aside to a unique sibling name, leaving
+#     existing real directories intact so unrelated files inside them stay, and
+#     apply saved directory attributes in post-order after children are copied;
+#   - saved non-directories (regular files, symlinks) move any conflicting real
+#     directory aside to a unique sibling name (never rm -rf), then replace a
+#     live symlink or regular file without opening a symlink's target
+#     (cp -a --remove-destination -T).
 # Every filesystem command goes through tq/tcap/tfind so raw tool diagnostics
 # naming site-defined paths never leak.
 restore_systemd_tree() {
@@ -1343,8 +1364,10 @@ restore_systemd_tree() {
     rel="${ent#"${base}"/}"
     dest="${systemd_dir}/${rel}"
     if [[ -d "${ent}" && ! -L "${ent}" ]]; then
-      if [[ -L "${dest}" || ( -e "${dest}" && ! -d "${dest}" ) ]]; then
+      if [[ -L "${dest}" ]]; then
         tq "${label}" rm -f -- "${dest}" || { rm -f -- "${list}" 2>/dev/null; return 1; }
+      elif [[ -e "${dest}" && ! -d "${dest}" ]]; then
+        displace_conflict "${dest}" "${label}" || { rm -f -- "${list}" 2>/dev/null; return 1; }
       fi
       if [[ ! -d "${dest}" ]]; then
         tq "${label}" mkdir -- "${dest}" || { rm -f -- "${list}" 2>/dev/null; return 1; }
@@ -1352,7 +1375,7 @@ restore_systemd_tree() {
       dirs+=("${ent}")
     else
       if [[ -d "${dest}" && ! -L "${dest}" ]]; then
-        tq "${label}" rm -rf -- "${dest}" || { rc=1; continue; }
+        displace_conflict "${dest}" "${label}" || { rc=1; continue; }
       fi
       tq "${label}" cp -a --remove-destination -T -- "${ent}" "${dest}" || rc=1
     fi
