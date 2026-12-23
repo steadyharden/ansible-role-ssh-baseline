@@ -7,6 +7,7 @@ automatic updates limited to security origins in the role's own configuration
 (other APT or dnf-automatic fragments on the host can still add origins).
 
 [![CI](https://github.com/steadyharden/ansible-role-ssh-baseline/actions/workflows/ci.yml/badge.svg)](https://github.com/steadyharden/ansible-role-ssh-baseline/actions/workflows/ci.yml)
+<!-- [![Ansible Galaxy](https://img.shields.io/ansible/role/XXXXX)](https://galaxy.ansible.com/ui/standalone/roles/steadyharden/ssh_baseline/) -->
 
 ## Why another SSH role?
 
@@ -203,7 +204,7 @@ finished successfully.
      - name: steadyharden.ssh_baseline
        src: https://github.com/steadyharden/ansible-role-ssh-baseline.git
        scm: git
-       version: v0.1.0
+       version: v0.1.0   # pin a release tag
    ```
 
    ```bash

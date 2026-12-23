@@ -60,10 +60,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Made the CI badge visible in `README.md`.
-- Documented installing the role from GitHub via a `requirements.yml` snippet
-  using `scm: git` and pinned to `v0.1.0`.
-- Changed Dependabot for GitHub Actions from monthly to weekly updates.
+- `README.md`: made the CI status badge visible near the top (keeping the
+  placeholder Ansible Galaxy badge commented out), added `scm: git` to the
+  existing Quick start GitHub `requirements.yml` snippet, and removed the
+  stale note saying no release was tagged yet.
+- `.github/dependabot.yml`: switched `github-actions` updates from monthly
+  to weekly.
 - CI workflow (`.github/workflows/ci.yml`): bumped `actions/checkout` from v4
   to v7 and `actions/setup-python` from v5 to v7 across `lint`, `molecule`,
   and `release` jobs.
