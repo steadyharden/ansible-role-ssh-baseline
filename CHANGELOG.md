@@ -60,6 +60,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Made the CI badge visible in `README.md`.
+- Documented installing the role from GitHub via a `requirements.yml` snippet
+  using `scm: git` and pinned to `v0.1.0`.
+- Changed Dependabot for GitHub Actions from monthly to weekly updates.
 - CI workflow (`.github/workflows/ci.yml`): bumped `actions/checkout` from v4
   to v7 and `actions/setup-python` from v5 to v7 across `lint`, `molecule`,
   and `release` jobs.
