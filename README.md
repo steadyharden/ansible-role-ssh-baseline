@@ -6,11 +6,8 @@ and Amazon Linux 2023 servers: sshd hardening, fail2ban, and
 automatic updates limited to security origins in the role's own configuration
 (other APT or dnf-automatic fragments on the host can still add origins).
 
-<!-- Badges are added once the repository is public and CI has run; until
-then they would show false or broken status.
 [![CI](https://github.com/steadyharden/ansible-role-ssh-baseline/actions/workflows/ci.yml/badge.svg)](https://github.com/steadyharden/ansible-role-ssh-baseline/actions/workflows/ci.yml)
-[![Ansible Galaxy](https://img.shields.io/ansible/role/XXXXX)](https://galaxy.ansible.com/ui/standalone/roles/steadyharden/ssh_baseline/)
--->
+<!-- [![Ansible Galaxy](https://img.shields.io/ansible/role/XXXXX)](https://galaxy.ansible.com/ui/standalone/roles/steadyharden/ssh_baseline/) -->
 
 ## Why another SSH role?
 
@@ -200,13 +197,13 @@ transaction and the fresh-login proof.
 finished successfully.
 
 1. Install the role from GitHub (a Galaxy import is planned; installing
-   from GitHub works today). No release is tagged yet, so the example uses
-   the `main` branch. Create `requirements.yml`:
+   from GitHub works today). Create `requirements.yml`:
 
    ```yaml
    roles:
      - name: steadyharden.ssh_baseline
        src: https://github.com/steadyharden/ansible-role-ssh-baseline.git
+       scm: git
        version: v0.1.0   # pin a release tag
    ```
 
